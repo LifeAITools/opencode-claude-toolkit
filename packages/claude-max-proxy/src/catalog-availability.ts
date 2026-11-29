@@ -54,6 +54,14 @@ export interface ReportedHarness {
    * не прислали — потребитель выводит из префиксов, как раньше.
    */
   namespaces: string[]
+  /**
+   * Откуда взят список (решение фаундера 29.11.2026, голос 97090): сервер снимает модель из
+   * каталога только когда «явно пришёл ответ и их там нет». `live` — список взят у живого фронта
+   * (`/v1/models` ответил непустым). Остальные значения закрытого списка (partial | fallback |
+   * unreachable) этот отчётчик не шлёт никогда: при них отчёт не уходит вообще. Поле уходит
+   * только при включённом `fleetRead` — до выката сервера он его отбрасывает.
+   */
+  fleetRead?: 'live'
 }
 
 export interface AvailabilityReport {
@@ -98,6 +106,8 @@ export interface CatalogAvailabilityConfig {
    * совпасть с этим точно, иначе синк заведёт пару, которой нет.
    */
   modelNamespace: string
+  /** Слать `fleetRead: 'live'` в блоке программы. Включать только когда владелец каталога скажет. */
+  sendFleetRead: boolean
   intervalMs: number
 }
 
@@ -143,6 +153,7 @@ export function readCatalogAvailabilityConfig(environ: Record<string, string | u
     harness: env(environ, 'CATALOG_AVAILABILITY_HARNESS') ?? 'opencode',
     modelPrefix: env(environ, 'CATALOG_AVAILABILITY_MODEL_PREFIX') ?? '',
     modelNamespace: env(environ, 'CATALOG_AVAILABILITY_MODEL_NAMESPACE') ?? '',
+    sendFleetRead: env(environ, 'CATALOG_AVAILABILITY_FLEET_READ') === 'true',
     intervalMs: num(environ, 'CATALOG_AVAILABILITY_INTERVAL_MS', DEFAULT_INTERVAL_MS),
   }
 }
@@ -266,6 +277,8 @@ export async function buildReport(
         // на провод уходит `kiberos-go/`, в store лежит `kiberos-go`). Две формы одного
         // имени — это два источника правды; пусть на проводе будет та же, что в хранилище.
         namespaces: [cfg.modelNamespace.replace(/\/+$/, '')].filter(Boolean),
+        // Сюда доходим только с живым непустым ответом фронта (три защиты выше), поэтому `live` честен.
+        ...(cfg.sendFleetRead ? { fleetRead: 'live' as const } : {}),
         models: mine.map((id) => ({
           model: `${cfg.modelNamespace}${id}`,
           ok: true,

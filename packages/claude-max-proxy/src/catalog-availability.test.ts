@@ -127,6 +127,15 @@ describe('снимок', () => {
     })
   })
 
+  test('fleetRead: live уходит только при включённом переключателе и живом ответе', async () => {
+    const on = await buildReport(cfg({ sendFleetRead: true }), { fetchImpl: async () => modelsResponse(['m1']), readFile })
+    expect(on.report?.harnesses[0].fleetRead).toBe('live')
+    const off = await buildReport(cfg(), { fetchImpl: async () => modelsResponse(['m1']), readFile })
+    expect('fleetRead' in off.report!.harnesses[0]).toBe(false)
+    const none = await buildReport(cfg({ sendFleetRead: true }), { fetchImpl: async () => new Response('', { status: 503 }), readFile })
+    expect(none.report).toBeNull()
+  })
+
   test('«*» — осознанное «все модели этой программы»', async () => {
     const r = await buildReport(cfg({ modelPrefix: '*' }), {
       fetchImpl: async () => modelsResponse(['kiberos-go/flash', 'claude-opus-4-6']),

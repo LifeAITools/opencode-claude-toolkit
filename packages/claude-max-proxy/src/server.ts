@@ -258,6 +258,14 @@ const fleetStatusPoller = createFleetStatusPoller({
 })
 fleetStatusPoller.start()
 
+// Вытеснение по общему реестру присутствия (29.11.2026): сессию, у хозяина которой текущая уже
+// другая, не греем. Только «вытеснена» (false); незнакомое — «не знаю», греется как раньше.
+const presenceSupersede = createPresenceSupersede({
+  readPresence: contextPresenceReader(),
+  onError: (msg) => console.error(`[claude-max-proxy] реестр присутствия не прочитан — вытеснение не применяется: ${msg}`),
+})
+presenceSupersede.start()
+
 const proxyClient = new ProxyClient({
   config: {
     anthropicBaseUrl: cfg.anthropicBaseUrl,
@@ -284,7 +292,11 @@ const proxyClient = new ProxyClient({
     // Сессии без опознанного процесса (клиент за LiteLLM): флот DeepSeek Harness сам знает,
     // какие из них текущие (14.11.2026, session-f933b5aa снята живой). Не знает — часы.
     // Сначала сетевой слепок сторожа флота (прокси может стоять на другой машине), потом локальный файл.
-    isSessionAlive: firstAlive(fleetStatusPoller.isSessionAlive, fleetSessionLiveness(fleetSessionsPath())),
+    // «Жива» от любого источника сильнее «вытеснена»; вытеснение — только когда никто не поручился.
+    isSessionAlive: (sid: string) => {
+      const alive = firstAlive(fleetStatusPoller.isSessionAlive, fleetSessionLiveness(fleetSessionsPath()))(sid)
+      return alive === true ? true : presenceSupersede.isSuperseded(sid)
+    },
   },
 })
 
@@ -440,6 +452,7 @@ import { createGoDoorModule, goDoorReadiness } from './modules/go-door.js'
 import { createOpenDesignDoorModule } from './modules/open-design-door.js'
 import { anthropicOrgModelRules, providerRegistryPath } from './anthropic-org-models.js'
 import { fleetSessionLiveness, fleetSessionsPath } from './fleet-session-liveness.js'
+import { createPresenceSupersede, contextPresenceReader } from './presence-supersede.js'
 import { createFleetStatusPoller, fleetStatusConfig, firstAlive } from './fleet-status-liveness.js'
 
 // Compat version: configured value is the FLOOR; the installed Claude Code wins when

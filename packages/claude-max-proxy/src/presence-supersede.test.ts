@@ -78,4 +78,15 @@ describe('вытеснение сессии по реестру присутст
     expect(errs).toEqual(['нет реестра'])
     expect(s.isSuperseded('любая')).toBeUndefined()
   })
+
+  test('контракт рельсы no-idle-reap: ответ только false или undefined — никогда true, и без записи разговора не снимает', async () => {
+    const records = [rec('vibe_deepseek-harness_owner_01', 'e1590540')]
+    const tr = { a: { projectDir: DIR, mtimeMs: SPAWN - 1 }, b: { projectDir: DIR, mtimeMs: SPAWN + 1 } }
+    const { s } = make(records, tr)
+    await s.refresh()
+    for (const id of ['a', 'b', 'e1590540', 'нет-записи', '']) {
+      expect([false, undefined]).toContain(s.isSuperseded(id))
+    }
+    expect(s.isSuperseded('нет-записи')).toBeUndefined()
+  })
 })

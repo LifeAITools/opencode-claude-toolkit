@@ -54,6 +54,7 @@ export declare class KeepaliveEngine {
     private readonly getRateLimitInfo;
     private readonly isOwnerAlive;
     private readonly isWarmSuppressed;
+    private warmOffLogged;
     private readonly evictionBreaker;
     private lastKnownCacheTokensByModel;
     private networkState;

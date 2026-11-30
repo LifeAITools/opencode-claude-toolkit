@@ -729,6 +729,7 @@ export class KeepaliveEngine {
   private readonly getRateLimitInfo: () => RateLimitInfo
   private readonly isOwnerAlive: () => boolean
   private readonly isWarmSuppressed: () => boolean
+  private warmOffLogged = false
   /** Shared cross-engine eviction breaker (null in single-session SDK use). */
   private readonly evictionBreaker: EvictionCircuitBreaker | null
 
@@ -1568,9 +1569,12 @@ export class KeepaliveEngine {
     // Стоит ПЕРЕД выстрелом и ничего не гасит: ни регистр, ни таймер. Решение обратимо.
     try {
       if (this.isWarmSuppressed()) {
-        this.logClearDiag('warm_decided_off', { ownerCheck: 'tick' })
+        // Одна строка на смену решения, не на каждый тик: тик идёт раз в 30 с, а `off` может
+        // стоять часами (замер 01.12.2026: 3 строки за 90 с у одной сессии).
+        if (!this.warmOffLogged) { this.warmOffLogged = true; this.logClearDiag('warm_decided_off', { ownerCheck: 'tick' }) }
         return
       }
+      this.warmOffLogged = false
     } catch { /* источник решения упал — греем по своему правилу */ }
 
     // ── Layer 0b: wake-from-sleep detection ────────────────────────

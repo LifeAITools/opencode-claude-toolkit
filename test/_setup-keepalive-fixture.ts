@@ -5,7 +5,13 @@
  *
  * Wired via bunfig.toml: [test] preload = ["./test/_setup-keepalive-fixture.ts"]
  */
-import { writeFileSync } from 'fs'
+import { writeFileSync, mkdtempSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+
+// Хранилище токенов организаций — своё на прогон, не боевое (~/.claude-local/org-vault.json).
+// Ставится ДО загрузки любого модуля: путь по умолчанию читается при импорте.
+process.env.CLAUDE_ORG_VAULT_PATH ??= join(mkdtempSync(join(tmpdir(), '__test_org_vault_')), 'org-vault.json')
 
 const FIXTURE_PATH = '/tmp/__test_keepalive_fixture_global.json'
 writeFileSync(FIXTURE_PATH, JSON.stringify({

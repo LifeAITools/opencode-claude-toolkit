@@ -52,7 +52,7 @@ function mkClient(util5h: number, org = 'org-full', extra: Partial<ProxyClientOp
     credentialsProvider: { getAccessToken: async () => 'fake-token', invalidate() {} },
     upstreamFetcher: quotaUpstream(util5h, org),
     prefixHistoryPath: join(TMP, `ph-${seq++}.json`),
-    orgIdResolver: { current: () => org },
+    orgIdResolver: { current: () => org, invalidate() {} },
     rewriteBlockDumpDir: join(TMP, 'dumps'),
     proxyStartedAt: 0,
     ...extra,
@@ -102,7 +102,7 @@ describe('quota guard (e2e via handleRequest, guard enabled by fixture at 0.95)'
       credentialsProvider: { getAccessToken: async () => 'fake-token', invalidate() {} },
       upstreamFetcher: quotaUpstream(0.97, 'org-full', -60),   // сброс был минуту назад
       prefixHistoryPath: join(TMP, `ph-${seq++}.json`),
-      orgIdResolver: { current: () => 'org-full' },
+      orgIdResolver: { current: () => 'org-full', invalidate() {} },
       rewriteBlockDumpDir: join(TMP, 'dumps'),
       proxyStartedAt: 0,
     })

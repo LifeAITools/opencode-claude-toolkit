@@ -38,8 +38,15 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync, chmodSync, existsSy
 import { homedir } from 'os'
 import { join, dirname } from 'path'
 
-/** Default vault location. NOT /tmp — must survive reboots. */
-export const DEFAULT_ORG_VAULT_PATH = join(homedir(), '.claude-local', 'org-vault.json')
+/**
+ * Default vault location. NOT /tmp — must survive reboots.
+ *
+ * `CLAUDE_ORG_VAULT_PATH` переопределяет путь целиком — для испытаний (01.12.2026). До этого тесты,
+ * не передававшие свой `orgVault`, читали и ПИСАЛИ в боевое хранилище токенов: в нём осели
+ * `acct-owner`/`acct-old`, а красные тесты получали настоящий OAuth-токен вместо подставного.
+ */
+export const DEFAULT_ORG_VAULT_PATH =
+  process.env.CLAUDE_ORG_VAULT_PATH || join(homedir(), '.claude-local', 'org-vault.json')
 
 export interface OrgVaultEntry {
   orgId: string

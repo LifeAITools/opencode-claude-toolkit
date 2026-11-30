@@ -6,6 +6,7 @@ export interface KeepaliveEngineOptions {
     doFetch: (body: Record<string, unknown>, headers: Record<string, string>, signal?: AbortSignal) => AsyncGenerator<StreamEvent>;
     getRateLimitInfo: () => RateLimitInfo;
     isOwnerAlive?: () => boolean;
+    isWarmSuppressed?: () => boolean;
     evictionBreaker?: EvictionCircuitBreaker;
 }
 import { type AgentRole } from "./lineage.js";
@@ -52,6 +53,7 @@ export declare class KeepaliveEngine {
     private readonly doFetch;
     private readonly getRateLimitInfo;
     private readonly isOwnerAlive;
+    private readonly isWarmSuppressed;
     private readonly evictionBreaker;
     private lastKnownCacheTokensByModel;
     private networkState;

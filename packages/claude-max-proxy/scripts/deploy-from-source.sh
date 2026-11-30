@@ -262,6 +262,8 @@ Environment=PROVIDER_REGISTRY_PATH=$INSTALLED/config/providers.yaml
 # Сетевой слепок жизни сессий флота DeepSeek Harness (токен только на чтение — файл ~/.dsh/keys/control-token-read).
 # Нет адреса — источник выключен, работает локальный fleet-sessions.json (26.11.2026).
 Environment=DSH_FLEET_STATUS_URL=http://100.64.0.8:3107/status
+Environment=WARM_DECISION_PRESENCE_URL=http://127.0.0.1:3747/api/presence?fields=memberId,sessionId,warm
+Environment=WARM_DECISION_SECRET_FILE=%h/.synqtask-launch-reporter.env
 
 [Install]
 WantedBy=default.target

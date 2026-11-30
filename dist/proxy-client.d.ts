@@ -191,6 +191,11 @@ export declare class ProxyClient {
             util: number | null;
             resetAt: string | null;
         }>;
+        modelWeekly: Array<{
+            model: string;
+            util: number;
+            resetAt: string | null;
+        }>;
     } | {
         ok: false;
         orgId?: string;

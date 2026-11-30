@@ -3636,6 +3636,7 @@ export class ProxyClient {
       doFetch: (body, headers, signal) => this.engineDoFetch(body, headers, signal, sessionId),
       getRateLimitInfo: () => this.lastRateLimit,
       isOwnerAlive: () => this.store.isOwnerAlive(sessionId),
+      isWarmSuppressed: () => this.liveness.isWarmOff?.(sessionId) === true,
     })
   }
 

@@ -290,6 +290,11 @@ export interface ILivenessChecker {
    * через 2 ч после последнего хода, хотя прогрев держал их кэш (session-f933b5aa).
    */
   isSessionAlive?(sessionId: string): boolean | undefined
+  /**
+   * Решено ли в SynqTask НЕ греть кэш этой сессии (`member.warm.mode === 'off'`). true — не
+   * стреляем прогревом (сессию не снимаем); false/undefined/ошибка — греем по своему правилу.
+   */
+  isWarmOff?(sessionId: string): boolean
 }
 
 // ═══ Bundled: everything a ProxyClient needs from adapters ════════

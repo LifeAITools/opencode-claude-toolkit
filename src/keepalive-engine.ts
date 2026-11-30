@@ -95,6 +95,14 @@ export interface KeepaliveEngineOptions {
   isOwnerAlive?: () => boolean
 
   /**
+   * Решение «греть ли кэш этого агента» живёт в SynqTask (слово фаундера 98132/98137: решает
+   * SynqTask, флот исполняет). true — решено `off`: выстрел прогрева не делаем. Это НЕ снятие:
+   * сессия остаётся на месте, и когда решение сменится на `on`/`auto`, прогрев продолжится
+   * (если кэш ещё жив). Не ответил или бросил — греем как прежде (`auto` = «действуй по своему правилу»).
+   */
+  isWarmSuppressed?: () => boolean
+
+  /**
    * Optional SHARED cross-engine eviction circuit breaker. When this engine's
    * Layer 5 detects a server-side cold-write eviction it trips the breaker;
    * before firing, every engine consults it and HOLDS (skips the fire) while it
@@ -720,6 +728,7 @@ export class KeepaliveEngine {
   private readonly doFetch: KeepaliveEngineOptions['doFetch']
   private readonly getRateLimitInfo: () => RateLimitInfo
   private readonly isOwnerAlive: () => boolean
+  private readonly isWarmSuppressed: () => boolean
   /** Shared cross-engine eviction breaker (null in single-session SDK use). */
   private readonly evictionBreaker: EvictionCircuitBreaker | null
 
@@ -846,6 +855,7 @@ export class KeepaliveEngine {
     this.getRateLimitInfo = opts.getRateLimitInfo
     // Default: always-alive (preserve existing behavior when caller omits).
     this.isOwnerAlive = opts.isOwnerAlive ?? (() => true)
+    this.isWarmSuppressed = opts.isWarmSuppressed ?? (() => false)
     this.evictionBreaker = opts.evictionBreaker ?? null
 
     const ka = opts.config ?? {}
@@ -1553,6 +1563,15 @@ export class KeepaliveEngine {
     } catch {
       // isOwnerAlive callback errored — assume alive, do not stop.
     }
+
+    // ── Layer 0a2: решение «не греть» из SynqTask ──────────────────
+    // Стоит ПЕРЕД выстрелом и ничего не гасит: ни регистр, ни таймер. Решение обратимо.
+    try {
+      if (this.isWarmSuppressed()) {
+        this.logClearDiag('warm_decided_off', { ownerCheck: 'tick' })
+        return
+      }
+    } catch { /* источник решения упал — греем по своему правилу */ }
 
     // ── Layer 0b: wake-from-sleep detection ────────────────────────
     // On laptop wake: if cacheWrittenAt + CACHE_TTL < now, the cache we

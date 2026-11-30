@@ -64,6 +64,7 @@ export interface IOrgUsageReader {
 export interface ILivenessChecker {
     isAlive(pid: number): boolean;
     isSessionAlive?(sessionId: string): boolean | undefined;
+    isWarmOff?(sessionId: string): boolean;
 }
 export interface ProxyClientAdapters {
     credentialsProvider: ICredentialsProvider;

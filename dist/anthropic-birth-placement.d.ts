@@ -6,6 +6,7 @@ export interface OauthUsageWindow {
 export interface OauthUsage {
     five_hour?: OauthUsageWindow | null;
     seven_day?: OauthUsageWindow | null;
+    [other: string]: unknown;
 }
 export interface OrgUsageReading {
     orgId: string;
@@ -15,6 +16,11 @@ export interface OrgUsageReading {
 }
 export declare function windowIsWalled(reading: OrgUsageReading | undefined, nowMs: number): boolean;
 export declare function usageToWindows(u: OauthUsage | null | undefined): PlacementWindow[];
+export declare function modelScopedWeekly(u: OauthUsage | null | undefined): Array<{
+    model: string;
+    util: number;
+    resetAt: string | null;
+}>;
 export declare function headerSnapshotToWindows(snap: {
     utilization5h: number | null;
     utilization7d: number | null;

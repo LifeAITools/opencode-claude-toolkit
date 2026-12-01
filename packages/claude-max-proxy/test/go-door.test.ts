@@ -304,6 +304,26 @@ describe('go-door end to end (шлюз подменён)', () => {
     }
   })
 
+  test('замера квоты нет вовсе, а active: без живого пропуска — берём организацию с живым', () => {
+    const tokensPath = join(dir, 'tokens-fallback.json')
+    writeFileSync(tokensPath, JSON.stringify({ orgs: {
+      'org-b': { access_token: 'SECRET-B', expiry_ms: Date.now() - 3_600_000 },   // active, но мёртв
+      'org-a': { access_token: 'SECRET-A', expiry_ms: Date.now() + 3_600_000 },   // живая
+    } }))
+    process.env.GO_QUOTA_PATH = join(dir, 'no-such-quota.json')
+    process.env.GO_ORG_PINS_PATH = join(dir, 'pins-fallback.json')
+    try {
+      const reg = parseRegistry(REG.replaceAll('GATEWAY', 'http://127.0.0.1:1'))   // active: org-b
+      const sel = selectOrg(reg, null, { goTokensPath: tokensPath, goProviderSession: 'fixed-session' } as any, null)
+      expect(sel.org.name).toBe('org-a')
+      expect(sel.movedFrom).toBe('org-b')
+      expect(sel.movedReason).toBe('no-credential')
+    } finally {
+      delete process.env.GO_QUOTA_PATH
+      delete process.env.GO_ORG_PINS_PATH
+    }
+  })
+
   test('в дамп не попадает ни пропуск, ни тело людей', async () => {
     await flush()
     const all = readdirSync(dumpDir).map(n => readFileSync(join(dumpDir, n), 'utf8')).join('')

@@ -235,7 +235,21 @@ export function selectOrg(
     }
   }
   // Замера нет вовсе — ведём себя как раньше: `active:` реестра. «Нечего мерить» ≠ «нечего брать».
-  return { org: pickOrg(reg, null), source: 'active' }
+  //
+  // 🔴 ОДНО ИСКЛЮЧЕНИЕ (01.12.2026): `active:` без ЖИВОГО пропуска не берём. Живой случай: квота не
+  // читалась ни у одной из 16 организаций (все `unreadable`), `active:` указывал на lifeaitools с
+  // мёртвым входом, и весь «безымянный» трафик получал отказ (6221 за день). Берём первую по
+  // priority организацию консоли с живым пропуском (`has` уже учитывает срок); живых нет — прежнее
+  // поведение, отказ назовёт причину.
+  const fallback = pickOrg(reg, null)
+  if (cfg.goTokensPath && !readStoreOrgNames(cfg.goTokensPath, Date.now()).has(fallback.name)) {
+    const live = readStoreOrgNames(cfg.goTokensPath, Date.now())
+    const alt = [...reg.orgs]
+      .filter((o) => o.auth === 'console' && live.has(o.name))
+      .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) || a.name.localeCompare(b.name))[0]
+    if (alt) return { org: alt, source: 'active', movedFrom: fallback.name, movedReason: 'no-credential' }
+  }
+  return { org: fallback, source: 'active' }
 }
 /**
  * СПУЛ ТЕЛА: последнее тело вызова на сессию — единственный источник ответа «что ИМЕННО

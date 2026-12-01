@@ -275,6 +275,35 @@ describe('go-door end to end (шлюз подменён)', () => {
     }
   })
 
+  // Слово фаундера 01.12.2026: Go заново не оплачиваем, остаток добираем, а нет — «не ловимся туда».
+  // Выдача, чей пропуск ПРОСРОЧЕН (продлить нельзя), раньше удерживалась и давала 6221 отказ за день.
+  test('просроченный пропуск у закреплённой организации: не держим, сессия переезжает на живую', () => {
+    const tokensPath = join(dir, 'tokens-expired.json')
+    writeFileSync(tokensPath, JSON.stringify({ orgs: {
+      'org-a': { access_token: 'SECRET-A', expiry_ms: Date.now() - 3_600_000 },
+      'org-b': { access_token: 'SECRET-B', expiry_ms: Date.now() + 3_600_000 },
+    } }))
+    const qpath = join(dir, 'quota-expired.json')
+    writeFileSync(qpath, JSON.stringify({ accounts: {
+      'org-a': { util5h: 0.1, util7d: 0.1, utilMonth: 0.1 }, 'org-b': { util5h: 0.1, util7d: 0.1, utilMonth: 0.1 },
+    } }))
+    process.env.GO_ORG_PINS_PATH = join(dir, 'pins-expired.json')
+    process.env.GO_QUOTA_PATH = qpath
+    try {
+      restorePinsForTest([['conv-dead', { org: 'org-a', at: Date.now() }]])
+      const reg = parseRegistry(REG.replaceAll('GATEWAY', 'http://127.0.0.1:1'))
+      const sel = selectOrg(reg, null, { goTokensPath: tokensPath, goProviderSession: 'fixed-session' } as any, 'conv-dead')
+      expect(sel.org.name).toBe('org-b')
+      expect(sel.movedFrom).toBe('org-a')
+      expect(sel.movedReason).toBe('no-credential')
+      expect(sel.heldUnusable).toBeUndefined()
+    } finally {
+      delete process.env.GO_ORG_PINS_PATH
+      delete process.env.GO_QUOTA_PATH
+      restorePinsForTest([])
+    }
+  })
+
   test('в дамп не попадает ни пропуск, ни тело людей', async () => {
     await flush()
     const all = readdirSync(dumpDir).map(n => readFileSync(join(dumpDir, n), 'utf8')).join('')

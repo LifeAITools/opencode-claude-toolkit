@@ -116,6 +116,24 @@ describe('чтение отчёта квоты и хранилища', () => {
     expect([...readStoreOrgNames(p)].sort()).toEqual(['a'])
     expect(readStoreOrgNames(null).size).toBe(0)
   })
+
+  test('хранилище со сроком: просроченный пропуск не считается входом', () => {
+    const { mkdtempSync, writeFileSync } = require('node:fs')
+    const { tmpdir } = require('node:os')
+    const { join } = require('node:path')
+    const d = mkdtempSync(join(tmpdir(), 'st-'))
+    const p = join(d, 't.json')
+    const now = 1_000_000_000
+    writeFileSync(p, JSON.stringify({ orgs: {
+      live: { access_token: 'x', expiry_ms: now + 3_600_000 },
+      dead: { access_token: 'x', expiry_ms: now - 3_600_000 },
+      edge: { access_token: 'x', expiry_ms: now + 30_000 },
+      noexp: { access_token: 'x' },
+    } }))
+    expect([...readStoreOrgNames(p, now)].sort()).toEqual(['live', 'noexp'])
+    // без срока — прежнее поведение
+    expect([...readStoreOrgNames(p)].sort()).toEqual(['dead', 'edge', 'live', 'noexp'])
+  })
 })
 
 /**

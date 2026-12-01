@@ -119,7 +119,7 @@ export function selectOrg(
     const quotaPath = process.env.GO_QUOTA_PATH
       ?? (besideStore && existsSync(besideStore) ? besideStore : QUOTA_STATUS_OPENCODE_GO_JSON)
     const quotas = readOrgQuotas(quotaPath)
-    const haveToken = readStoreOrgNames(cfg.goTokensPath)
+    const haveToken = readStoreOrgNames(cfg.goTokensPath, Date.now())
     const has = (n: string) => haveToken.has(n)
     const key = (stickyKey ?? '').trim()
     if (w) {
@@ -182,7 +182,11 @@ export function selectOrg(
             pinStore(key, org.name)
             return { org, source: 'pin' }
           }
-        } else if (cfg.goOrgPinHoldOnUnusable !== false) {
+        } else if (cfg.goOrgPinHoldOnUnusable !== false && why !== 'no-credential') {
+          // 🔴 ИСКЛЮЧЕНИЕ: `no-credential` (пропуск мёртв или истёк, продлить нельзя) — НЕ держим (01.12.2026,
+          // слово фаундера: «Go заново не оплачиваем, остаток добираем, а нет — не ловимся туда»).
+          // Держали ради кэша, но у организации без входа ответа не бывает вовсе: 68 сессий получили
+          // 6221 отказ за день. Защищать нечего — переселяем, и событие называет причину.
           // 🔴 ДЕРЖИМ, А НЕ ПЕРЕСЕЛЯЕМ (слово фаундера 30.10.2026: «пускай он упрётся в 429»).
           // Живой разговор не переезжает: организация выдана один раз, и до перезапуска агента
           // она не меняется. Стоимость названа им же — ход упрётся в 429, хук это перехватит,

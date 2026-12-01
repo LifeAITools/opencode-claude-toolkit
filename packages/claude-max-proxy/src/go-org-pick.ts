@@ -110,13 +110,29 @@ function numOrNull(v: unknown): number | null {
   return null
 }
 
-/** Читает хранилище пропусков и говорит, у какой организации там есть вход. Токены не возвращает. */
-export function readStoreOrgNames(path: string | null): Set<string> {
+/** Запас до срока, при котором пропуск ещё считается живым (тот же, что у `withGoCredential`). */
+const LIVE_MARGIN_MS = 60_000
+
+/**
+ * Читает хранилище пропусков и говорит, у какой организации там есть вход. Токены не возвращает.
+ *
+ * 🔴 `nowMs` ВКЛЮЧАЕТ ПРОВЕРКУ СРОКА (01.12.2026, слово фаундера: «Go заново не оплачиваем, остаток
+ * добираем, а нет — не ловимся туда»). Раньше «есть вход» значило «непустая строка», и 16 из 17
+ * организаций с давно истёкшим пропуском считались годными: сессии держались за мёртвую организацию и
+ * получали отказ 6221 раз за день. С `nowMs` организация с просроченным пропуском в набор НЕ попадает,
+ * и выбор видит её как `no-credential`. Без `nowMs` поведение прежнее (для старых вызовов и испытаний).
+ */
+export function readStoreOrgNames(path: string | null, nowMs?: number): Set<string> {
   if (!path) return new Set()
   const names = new Set<string>()
-  const collect = (doc: { orgs?: Record<string, { access_token?: unknown }> } | null) => {
+  const collect = (doc: { orgs?: Record<string, { access_token?: unknown; expiry_ms?: unknown }> } | null) => {
     for (const [k, v] of Object.entries(doc?.orgs ?? {})) {
-      if (v && typeof v.access_token === 'string' && v.access_token !== '') names.add(k)
+      if (!v || typeof v.access_token !== 'string' || v.access_token === '') continue
+      if (nowMs !== undefined) {
+        const exp = Number(v.expiry_ms)
+        if (Number.isFinite(exp) && exp > 0 && exp - nowMs < LIVE_MARGIN_MS) continue
+      }
+      names.add(k)
     }
   }
   try { collect(JSON.parse(readFileSync(path, 'utf8'))) } catch { /* нет хранилища — нет имён */ }

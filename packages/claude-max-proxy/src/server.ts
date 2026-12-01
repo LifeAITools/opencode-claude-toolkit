@@ -273,6 +273,17 @@ const warmDecision = createWarmDecisionPoller({
 })
 warmDecision.start()
 
+// Жива ли сессия — по реестру присутствия (01.12.2026, слово фаундера TG 98347/98349): «мертва» приходит
+// только от сборщика по положительному свидетельству; «не знаю» и нет строки — греем как раньше.
+// Выключен, пока не задан SESSION_LIVENESS_URL. Номера сессий берём у самого прокси (замыкание: клиент создаётся ниже).
+let listHeldSessionIds: () => string[] = () => []
+const sessionLiveness = createSessionLivenessPoller({
+  config: sessionLivenessConfig(),
+  listSessionIds: () => listHeldSessionIds(),
+  onError: (msg) => console.error(`[claude-max-proxy] реестр жизни сессий не прочитан — «мертва» не применяется: ${msg}`),
+})
+sessionLiveness.start()
+
 const proxyClient = new ProxyClient({
   config: {
     anthropicBaseUrl: cfg.anthropicBaseUrl,
@@ -303,10 +314,16 @@ const proxyClient = new ProxyClient({
     isWarmOff: (sid: string) => warmDecision.isWarmOff(sid),
     isSessionAlive: (sid: string) => {
       const alive = firstAlive(fleetStatusPoller.isSessionAlive, fleetSessionLiveness(fleetSessionsPath()))(sid)
-      return alive === true ? true : presenceSupersede.isSuperseded(sid)
+      if (alive === true) return true
+      // «Мертва» от реестра присутствия (положительное свидетельство) сильнее вытеснения; «жива» от него
+      // тоже считаем, но вытеснение всё равно может снять: у хозяина текущая уже другая.
+      const mirror = combineLiveness(() => undefined, sessionLiveness.isSessionAlive)(sid)
+      if (mirror === false) return false
+      return presenceSupersede.isSuperseded(sid)
     },
   },
 })
+listHeldSessionIds = () => proxyClient.listSessions().map((x) => x.sessionId)
 
 // ═══ Credentials watcher ═══════════════════════════════════════════
 //
@@ -461,6 +478,7 @@ import { createOpenDesignDoorModule } from './modules/open-design-door.js'
 import { anthropicOrgModelRules, providerRegistryPath } from './anthropic-org-models.js'
 import { fleetSessionLiveness, fleetSessionsPath } from './fleet-session-liveness.js'
 import { createWarmDecisionPoller, warmDecisionConfig } from './warm-decision.js'
+import { createSessionLivenessPoller, sessionLivenessConfig, combineLiveness } from './session-liveness-mirror.js'
 import { createPresenceSupersede, contextPresenceReader } from './presence-supersede.js'
 import { createFleetStatusPoller, fleetStatusConfig, firstAlive } from './fleet-status-liveness.js'
 

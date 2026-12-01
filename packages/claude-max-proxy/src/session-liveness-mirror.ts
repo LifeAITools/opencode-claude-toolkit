@@ -1,0 +1,146 @@
+/**
+ * Жива ли сессия — по реестру присутствия (слово фаундера 01.12.2026, TG 98347/98349):
+ * «прокси опирается на реестр присутствия; каждый харнесс сам репортит о себе и помощниках;
+ * мы не гадаем по тишине». Читаем `GET /api/presence/sessions?sessions=a,b,c` — дверь владельца
+ * SynqTask, которую наполняет сборщик lat-context (выкачено 01.12, SynqTask 57c80884).
+ *
+ * 🔴 ЧТО ИЗ ОТВЕТА ЧИТАЕТСЯ И КАК (форма закрыта словом владельцев, не нашим выводом):
+ *   alive: 'dead'    → `false`  (единственное, что снимает сессию: положительное свидетельство смерти)
+ *   alive: 'alive'   → `true`
+ *   alive: 'unknown' → `undefined` («не знаю»: греем как раньше)
+ *   нет строки / known: false / слепок старый / ошибка сети → `undefined`
+ *   `current: false` (вытеснена новой сессией того же агента) НЕ читается как «мертва»:
+ *   вытеснением занимается presence-supersede.ts, у которого свой, названный факт.
+ *
+ * Рельса no-idle-reap-anthropic-sessions: по тишине не снимаем. Здесь тишине места нет:
+ * `unknown` значит «греть», а `dead` приходит только от сборщика по номеру процесса.
+ *
+ * Порт `isSessionAlive` синхронный, а сеть нет: опрос идёт в фоне и кладёт слепок в память.
+ * Спрашиваем ОДНИМ запросом по списку номеров, которые прокси держит сейчас.
+ */
+import { readFileSync } from 'node:fs'
+
+export const SESSION_LIVENESS_POLL_MS = 180_000
+/** Слепок старше этого — не опора: вердикт мог смениться. */
+export const SESSION_LIVENESS_MAX_AGE_MS = 10 * 60_000
+
+export interface SessionLivenessConfig {
+  /** Адрес двери, например http://127.0.0.1:3747/api/presence/sessions. Пусто — выключено. */
+  url: string | undefined
+  secretFile: string | undefined
+  idKey: string
+  secretKey: string
+}
+
+export function sessionLivenessConfig(env: NodeJS.ProcessEnv = process.env): SessionLivenessConfig {
+  return {
+    url: env.SESSION_LIVENESS_URL || undefined,
+    secretFile: env.SESSION_LIVENESS_SECRET_FILE || env.WARM_DECISION_SECRET_FILE || undefined,
+    idKey: env.SESSION_LIVENESS_SECRET_ID_KEY ?? env.WARM_DECISION_SECRET_ID_KEY ?? 'SYNQTASK_REPORTER_ID',
+    secretKey: env.SESSION_LIVENESS_SECRET_KEY ?? env.WARM_DECISION_SECRET_KEY ?? 'SYNQTASK_REPORTER_SECRET',
+  }
+}
+
+interface Row { sessionId?: unknown; alive?: unknown; known?: unknown }
+
+/** Чистая выжимка: номер сессии → вердикт (true/false). `unknown` и неизвестные в карту не попадают. */
+export function verdictsFromRows(rows: Row[]): Map<string, boolean> {
+  const out = new Map<string, boolean>()
+  for (const r of rows) {
+    if (typeof r.sessionId !== 'string' || r.sessionId === '') continue
+    if (r.known === false) continue
+    if (r.alive === 'dead') out.set(r.sessionId, false)
+    else if (r.alive === 'alive') out.set(r.sessionId, true)
+  }
+  return out
+}
+
+function readEnvFile(path: string, idKey: string, secretKey: string): { id: string; secret: string } | null {
+  const kv = new Map<string, string>()
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
+    if (m) kv.set(m[1], m[2].trim().replace(/^['"]|['"]$/g, ''))
+  }
+  const id = kv.get(idKey), secret = kv.get(secretKey)
+  return id && secret ? { id, secret } : null
+}
+
+export function createSessionLivenessPoller(opts: {
+  config: SessionLivenessConfig
+  /** Какие номера сессий прокси держит прямо сейчас — их и спрашиваем. */
+  listSessionIds: () => string[]
+  now?: () => number
+  fetchImpl?: typeof fetch
+  readCreds?: (cfg: SessionLivenessConfig) => { id: string; secret: string } | null
+  pollMs?: number
+  onError?: (msg: string) => void
+  onChange?: (dead: number, alive: number) => void
+}) {
+  const now = opts.now ?? Date.now
+  const doFetch = opts.fetchImpl ?? fetch
+  const readCreds = opts.readCreds ?? ((c: SessionLivenessConfig) => (c.secretFile ? readEnvFile(c.secretFile, c.idKey, c.secretKey) : null))
+  let snap: { at: number; verdicts: Map<string, boolean> } | null = null
+  let timer: ReturnType<typeof setInterval> | null = null
+  let lastErr: string | null = null
+
+  async function refresh(): Promise<string | null> {
+    const { url } = opts.config
+    if (!url) return 'disabled'
+    try {
+      const ids = opts.listSessionIds().filter((s) => s && !s.includes(','))
+      if (ids.length === 0) { snap = { at: now(), verdicts: new Map() }; return null }
+      const creds = readCreds(opts.config)
+      if (!creds) throw new Error('нет учётки для чтения присутствия')
+      const res = await doFetch(`${url}?sessions=${encodeURIComponent(ids.join(','))}`, {
+        headers: { 'X-Agent-Id': creds.id, 'X-Agent-Secret': creds.secret },
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const doc = (await res.json()) as { sessions?: Row[] }
+      if (!Array.isArray(doc.sessions)) throw new Error('нет sessions в ответе')
+      const verdicts = verdictsFromRows(doc.sessions)
+      const dead = [...verdicts.values()].filter((v) => v === false).length
+      const alive = verdicts.size - dead
+      const prevDead = snap ? [...snap.verdicts.values()].filter((v) => v === false).length : -1
+      snap = { at: now(), verdicts }
+      lastErr = null
+      if (dead !== prevDead) opts.onChange?.(dead, alive)
+      return null
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      if (msg !== lastErr) opts.onError?.(msg)
+      lastErr = msg
+      return msg
+    }
+  }
+
+  return {
+    /** Синхронно, по слепку: true — жива, false — мертва, undefined — не знаю (в том числе слепок старый). */
+    isSessionAlive(sessionId: string): boolean | undefined {
+      if (!snap || now() - snap.at > SESSION_LIVENESS_MAX_AGE_MS) return undefined
+      return snap.verdicts.get(sessionId)
+    },
+    refresh,
+    start() {
+      if (timer || !opts.config.url) return
+      void refresh()
+      timer = setInterval(() => { void refresh() }, opts.pollMs ?? SESSION_LIVENESS_POLL_MS)
+      timer.unref?.()
+    },
+    stop() { if (timer) { clearInterval(timer); timer = null } },
+  }
+}
+
+/**
+ * Склейка источников жизни: «жива» от любого сильнее; «мертва» — ТОЛЬКО если сказал реестр
+ * и никто не поручился за жизнь. Иначе «не знаю».
+ */
+export function combineLiveness(
+  alive: (sessionId: string) => boolean | undefined,
+  mirror: (sessionId: string) => boolean | undefined,
+): (sessionId: string) => boolean | undefined {
+  return (sessionId) => {
+    if (alive(sessionId) === true) return true
+    return mirror(sessionId)
+  }
+}

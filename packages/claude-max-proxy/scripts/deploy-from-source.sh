@@ -264,6 +264,10 @@ Environment=PROVIDER_REGISTRY_PATH=$INSTALLED/config/providers.yaml
 Environment=DSH_FLEET_STATUS_URL=http://100.64.0.8:3107/status
 Environment=WARM_DECISION_PRESENCE_URL=http://127.0.0.1:3747/api/presence?fields=memberId,sessionId,warm
 Environment=WARM_DECISION_SECRET_FILE=%h/.synqtask-launch-reporter.env
+# Жива ли сессия — по реестру присутствия SynqTask (01.12.2026, слово фаундера TG 98347/98349): «мертва»
+# приходит только от сборщика по положительному свидетельству; «не знаю» и нет строки — греем как раньше.
+# Нет адреса — источник выключен. Учётка та же, что у «греть ли» (читает присутствие, запись ей не нужна).
+Environment=SESSION_LIVENESS_URL=http://127.0.0.1:3747/api/presence/sessions
 
 [Install]
 WantedBy=default.target

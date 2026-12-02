@@ -134,6 +134,7 @@ export type EventKind =
   | 'GO_ORG_MOVED'
   /** Выдача на стене ОСТАВЛЕНА (не переселяем) — ход пойдёт и, возможно, упрётся в 429. */
   | 'GO_ORG_PIN_HELD'
+  | 'GO_ORG_UNKNOWN'
   /** Названная организация за стеной и сессии нет — взята годная (имя оспорено узко). */
   | 'GO_ORG_NAME_OVERRIDDEN'
   /** 429 на выданной организации — выдача снята, следующий ход возьмёт свежую. */
@@ -232,6 +233,7 @@ export const EVENT = {
   GO_GUARD_EXEMPT: 'GO_GUARD_EXEMPT',
   GO_ORG_MOVED: 'GO_ORG_MOVED',
   GO_ORG_PIN_HELD: 'GO_ORG_PIN_HELD',
+  GO_ORG_UNKNOWN: 'GO_ORG_UNKNOWN',
   GO_ORG_NAME_OVERRIDDEN: 'GO_ORG_NAME_OVERRIDDEN',
   GO_ORG_PIN_DROPPED: 'GO_ORG_PIN_DROPPED',
   GO_PREFIX_REWRITE_BLOCKED: 'GO_PREFIX_REWRITE_BLOCKED',

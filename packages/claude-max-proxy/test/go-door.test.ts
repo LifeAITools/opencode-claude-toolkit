@@ -324,6 +324,27 @@ describe('go-door end to end (шлюз подменён)', () => {
     }
   })
 
+  // Критерий 2 рельсы go-session-org-cache-triad (01.12.2026): у сессии, чья организация не определилась
+  // ни запросом, ни выдачей, ни запасом, ответ несёт НАЗВАННОЕ «не знаю» с причиной — не молчание.
+  test('конечный запас active: несёт причину «не знаю» наружу', () => {
+    const tokensPath = join(dir, 'tokens-unknown.json')
+    writeFileSync(tokensPath, JSON.stringify({ orgs: { 'org-b': { access_token: 'B', expiry_ms: Date.now() + 3_600_000 } } }))
+    process.env.GO_QUOTA_PATH = join(dir, 'absent-quota.json')
+    process.env.GO_ORG_PINS_PATH = join(dir, 'pins-unknown.json')
+    try {
+      const reg = parseRegistry(REG.replaceAll('GATEWAY', 'http://127.0.0.1:1'))   // active: org-b
+      const sel = selectOrg(reg, null, { goTokensPath: tokensPath, goProviderSession: 'fixed-session' } as any, 'conv-x')
+      expect(sel.source).toBe('active')
+      expect(sel.unknownReason).toBe('no-quota-report')
+    } finally { delete process.env.GO_QUOTA_PATH; delete process.env.GO_ORG_PINS_PATH }
+  })
+  test('названная организация и выдача по запасу НЕ помечаются как «не знаю»', () => {
+    const tokensPath = join(dir, 'tokens-known.json')
+    writeFileSync(tokensPath, JSON.stringify({ orgs: { 'org-a': { access_token: 'A', expiry_ms: Date.now() + 3_600_000 }, 'org-b': { access_token: 'B', expiry_ms: Date.now() + 3_600_000 } } }))
+    const reg = parseRegistry(REG.replaceAll('GATEWAY', 'http://127.0.0.1:1'))
+    expect(selectOrg(reg, 'org-a', { goTokensPath: tokensPath, goProviderSession: 'f' } as any, null).unknownReason).toBeUndefined()
+  })
+
   test('в дамп не попадает ни пропуск, ни тело людей', async () => {
     await flush()
     const all = readdirSync(dumpDir).map(n => readFileSync(join(dumpDir, n), 'utf8')).join('')

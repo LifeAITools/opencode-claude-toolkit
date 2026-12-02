@@ -97,6 +97,11 @@ export function selectOrg(
   movedFrom?: string
   movedReason?: string
   heldUnusable?: string
+  /**
+   * Названное «не знаю» (01.12.2026, критерий 2 рельса go-session-org-cache-triad): организацию выбрал не запрос,
+   * не выдача и не запас, а умолчание `active:`. Ложью тут было бы молчание: потребитель читал бы это как решение.
+   */
+  unknownReason?: string
   /** Истёкший пин восстановлен той же организацией — переезда нет (слово фаундера 03.11). */
   restoredExpiredPin?: boolean
   nameOverridden?: string
@@ -104,6 +109,7 @@ export function selectOrg(
 } {
   const w = (wanted ?? '').trim()
   if (w && !cfg.goTokensPath) return { org: pickOrg(reg, w), source: 'named' }
+  let lastQuotaRows = -1
   if (cfg.goTokensPath) {
     // 🔴 ОТЧЁТ КВОТЫ ЖИВЁТ РЯДОМ С РЕЕСТРОМ И ВХОДАМИ, А НЕ В `~/.claude-local`: на сервере его
     // привозит доставка в тот же смонтированный каталог (`/go/quota-status-opencode-go.json`).
@@ -119,6 +125,7 @@ export function selectOrg(
     const quotaPath = process.env.GO_QUOTA_PATH
       ?? (besideStore && existsSync(besideStore) ? besideStore : QUOTA_STATUS_OPENCODE_GO_JSON)
     const quotas = readOrgQuotas(quotaPath)
+    lastQuotaRows = quotas.length
     const haveToken = readStoreOrgNames(cfg.goTokensPath, Date.now())
     const has = (n: string) => haveToken.has(n)
     const key = (stickyKey ?? '').trim()
@@ -242,14 +249,17 @@ export function selectOrg(
   // priority организацию консоли с живым пропуском (`has` уже учитывает срок); живых нет — прежнее
   // поведение, отказ назовёт причину.
   const fallback = pickOrg(reg, null)
+  const unknownReason = !cfg.goTokensPath ? 'no-token-store'
+    : lastQuotaRows === 0 ? 'no-quota-report'
+    : 'no-org-passed-filters'
   if (cfg.goTokensPath && !readStoreOrgNames(cfg.goTokensPath, Date.now()).has(fallback.name)) {
     const live = readStoreOrgNames(cfg.goTokensPath, Date.now())
     const alt = [...reg.orgs]
       .filter((o) => o.auth === 'console' && live.has(o.name))
       .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) || a.name.localeCompare(b.name))[0]
-    if (alt) return { org: alt, source: 'active', movedFrom: fallback.name, movedReason: 'no-credential' }
+    if (alt) return { org: alt, source: 'active', movedFrom: fallback.name, movedReason: 'no-credential', unknownReason }
   }
-  return { org: fallback, source: 'active' }
+  return { org: fallback, source: 'active', unknownReason }
 }
 /**
  * СПУЛ ТЕЛА: последнее тело вызова на сессию — единственный источник ответа «что ИМЕННО
@@ -1482,6 +1492,7 @@ async function serve(req: Request, dialect: 'chat' | 'responses'): Promise<Respo
 
   let org
   let orgSource: OrgSource = 'active'
+  let unknownReason: string | null = null
   let cred
   // Якорь выдачи: настоящий номер сессии, если посредник его прокинул, иначе личность агента.
   const orgKey = (sessionId ?? agentKey(parsed) ?? '').trim()
@@ -1525,6 +1536,7 @@ async function serve(req: Request, dialect: 'chat' | 'responses'): Promise<Respo
     }
     rec.org_id = org.name
     rec.org_source = orgSource
+    unknownReason = selected.unknownReason ?? null
     rec.provider_org_ref = org.workspace
     cred = await withFreshGoCredential(org, credSrc)
   } catch (err: any) {
@@ -1570,6 +1582,12 @@ async function serve(req: Request, dialect: 'chat' | 'responses'): Promise<Respo
   rec.request.headers = redactHeaders({ ...baseHeaders, authorization: `Bearer ${cred.secret}` })
 
   ctx.emit({ level: 'info', kind: EVENT.GO_REQUEST, sessionId, org: org.name, model, stream: wantStream, callKind: kind })
+  if (unknownReason) {
+    ctx.emit({
+      level: 'info', kind: EVENT.GO_ORG_UNKNOWN, sessionId, org: org.name,
+      msg: `дверь Go: организация сессии НЕ ОПРЕДЕЛИЛАСЬ (${unknownReason}) — взято умолчание active: ${org.name}; это «не знаю», а не решение выбора`,
+    })
+  }
 
   // Не больше ДВУХ попыток и никаких циклов. 401 у организации-консоли — единственный сигнал,
   // которому верим на слово: продлеваем ОДИН раз и повторяем запрос ОДИН раз. Продление не
@@ -1662,6 +1680,8 @@ async function serve(req: Request, dialect: 'chat' | 'responses'): Promise<Respo
   passHeaders.set('x-kiberos-served-org', org.name)
   if (orgKey) passHeaders.set('x-kiberos-org-key', orgKey)
   passHeaders.set('x-kiberos-org-source', orgSource)
+  // Названное «не знаю»: источник остаётся `active` (потребители читают именно его), а причина едет рядом.
+  if (unknownReason) passHeaders.set('x-kiberos-org-unknown', unknownReason)
 
   let finished = false
   const finish = (text: string, streamed: boolean, aborted = false) => {

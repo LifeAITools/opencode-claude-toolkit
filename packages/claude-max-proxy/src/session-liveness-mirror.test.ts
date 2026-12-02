@@ -28,6 +28,23 @@ describe('verdictsFromRows — только положительное свид�
   })
 })
 
+describe('свидетельство жизни сильнее «мертва»', () => {
+  const now = 1_000_000_000
+  test('настоящий ход позже, чем реестр видел сессию → «мертва» не применяется', () => {
+    const rows = [{ sessionId: 'a', alive: 'dead', known: true, lastSeenAgeSec: 1500 }]
+    const m = verdictsFromRows(rows, { nowMs: now, lastRequestAt: () => now - 600_000 })   // ход 10 мин назад, реестр видел 25 мин назад
+    expect(m.has('a')).toBe(false)
+  })
+  test('ход старше наблюдения реестра → «мертва» остаётся', () => {
+    const rows = [{ sessionId: 'a', alive: 'dead', known: true, lastSeenAgeSec: 600 }]
+    expect(verdictsFromRows(rows, { nowMs: now, lastRequestAt: () => now - 3_000_000 }).get('a')).toBe(false)
+  })
+  test('нет данных о ходе у прокси → прежнее поведение', () => {
+    const rows = [{ sessionId: 'a', alive: 'dead', known: true, lastSeenAgeSec: 600 }]
+    expect(verdictsFromRows(rows, { nowMs: now, lastRequestAt: () => undefined }).get('a')).toBe(false)
+  })
+})
+
 describe('createSessionLivenessPoller', () => {
   const doc = (sessions: any[]) => async () =>
     new Response(JSON.stringify({ sessions }), { status: 200, headers: { 'content-type': 'application/json' } })

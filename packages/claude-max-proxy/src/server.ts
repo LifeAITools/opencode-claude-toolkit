@@ -280,6 +280,7 @@ let listHeldSessionIds: () => string[] = () => []
 const sessionLiveness = createSessionLivenessPoller({
   config: sessionLivenessConfig(),
   listSessionIds: () => listHeldSessionIds(),
+  lastRequestAt: (sid) => proxyClient.listSessions().find((x) => x.sessionId === sid)?.lastRequestAt,
   onError: (msg) => console.error(`[claude-max-proxy] реестр жизни сессий не прочитан — «мертва» не применяется: ${msg}`),
 })
 sessionLiveness.start()

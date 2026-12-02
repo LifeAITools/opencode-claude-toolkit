@@ -41,16 +41,35 @@ export function sessionLivenessConfig(env: NodeJS.ProcessEnv = process.env): Ses
   }
 }
 
-interface Row { sessionId?: unknown; alive?: unknown; known?: unknown }
+interface Row { sessionId?: unknown; alive?: unknown; known?: unknown; lastSeenAgeSec?: unknown }
 
-/** Чистая выжимка: номер сессии → вердикт (true/false). `unknown` и неизвестные в карту не попадают. */
-export function verdictsFromRows(rows: Row[]): Map<string, boolean> {
+/** Допуск между часами реестра и прокси: ход, свежее наблюдения реестра меньше чем на это, жизнью не считается. */
+export const LIFE_EVIDENCE_SLACK_MS = 60_000
+
+/**
+ * Чистая выжимка: номер сессии → вердикт (true/false). `unknown` и неизвестные в карту не попадают.
+ *
+ * 🔴 СВИДЕТЕЛЬСТВО ЖИЗНИ СИЛЬНЕЕ «МЕРТВА» (02.12.2026, живой случай a42fa9f1: роль lat-guru, помощник без
+ * записи хозяина; настоящий ход в 16:12, а в 16:13:51 прокси снял её по «мертва» и в 16:32 сторожу переписи
+ * пришлось просить согласие на 246 тысяч токенов, хотя кэш жил). Если у прокси есть НАСТОЯЩИЙ запрос от
+ * сессии позже, чем её видел реестр (`now − lastSeenAgeSec`), то «мертва» устарело или ошибочно: молчим
+ * как «не знаю», сессия греется. `lastRequestAt` отдаёт прокси; нет его — прежнее поведение.
+ */
+export function verdictsFromRows(
+  rows: Row[],
+  opts: { nowMs?: number; lastRequestAt?: (sessionId: string) => number | undefined } = {},
+): Map<string, boolean> {
   const out = new Map<string, boolean>()
   for (const r of rows) {
     if (typeof r.sessionId !== 'string' || r.sessionId === '') continue
     if (r.known === false) continue
-    if (r.alive === 'dead') out.set(r.sessionId, false)
-    else if (r.alive === 'alive') out.set(r.sessionId, true)
+    if (r.alive === 'dead') {
+      const age = typeof r.lastSeenAgeSec === 'number' && Number.isFinite(r.lastSeenAgeSec) ? r.lastSeenAgeSec : null
+      const lastReq = opts.lastRequestAt?.(r.sessionId)
+      if (opts.nowMs !== undefined && age !== null && lastReq !== undefined
+          && lastReq > opts.nowMs - age * 1000 + LIFE_EVIDENCE_SLACK_MS) continue
+      out.set(r.sessionId, false)
+    } else if (r.alive === 'alive') out.set(r.sessionId, true)
   }
   return out
 }
@@ -69,6 +88,8 @@ export function createSessionLivenessPoller(opts: {
   config: SessionLivenessConfig
   /** Какие номера сессий прокси держит прямо сейчас — их и спрашиваем. */
   listSessionIds: () => string[]
+  /** Когда у прокси был последний настоящий запрос этой сессии (мс); нет — undefined. */
+  lastRequestAt?: (sessionId: string) => number | undefined
   now?: () => number
   fetchImpl?: typeof fetch
   readCreds?: (cfg: SessionLivenessConfig) => { id: string; secret: string } | null
@@ -98,7 +119,7 @@ export function createSessionLivenessPoller(opts: {
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const doc = (await res.json()) as { sessions?: Row[] }
       if (!Array.isArray(doc.sessions)) throw new Error('нет sessions в ответе')
-      const verdicts = verdictsFromRows(doc.sessions)
+      const verdicts = verdictsFromRows(doc.sessions, { nowMs: now(), lastRequestAt: opts.lastRequestAt })
       const dead = [...verdicts.values()].filter((v) => v === false).length
       const alive = verdicts.size - dead
       const prevDead = snap ? [...snap.verdicts.values()].filter((v) => v === false).length : -1

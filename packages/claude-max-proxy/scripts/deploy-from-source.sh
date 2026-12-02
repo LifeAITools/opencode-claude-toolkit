@@ -397,6 +397,49 @@ Unit=claude-max-open-design-quota.service
 WantedBy=timers.target
 UNIT
 
+# 🔴 ДОНЕСЕНИЕ ДОСТУПНОСТИ В КАТАЛОГ ЗАПУСКА (26.10.2026; в скрипт выката перенесено 02.12.2026 —
+# до этого юнит лежал только в домашней папке systemd, и правка переключателя была бы рукой по
+# рабочей машине). Описывает МАШИНУ, ЧЕЙ :4000 dial'ят агенты (эта). Дверь — домашний SynqTask :3747.
+# 🔴 CATALOG_AVAILABILITY_FLEET_READ=true включён 02.12.2026: владелец каталога (vibe-yjs-todo-sync-owner)
+# сообщил, что сервер с кодом «снятие моделей только по явному ответу» выкачен (сборка 96ca3136),
+# и без `fleetRead:'live'` снятие ушедших моделей у отчётчика стоит. Шлётся только при живом непустом
+# ответе фронта. Откат — убрать строку и пересоздать юнит скриптом выката.
+cat > "$UNIT_DIR/catalog-availability.service" <<UNIT
+[Unit]
+Description=catalog-availability — донесение в каталог: что эта машина объявляет запускаемым
+After=network-online.target claude-max-proxy.service
+Wants=claude-max-proxy.service
+
+[Service]
+Type=oneshot
+Environment=CATALOG_AVAILABILITY_ENABLED=true
+Environment=CATALOG_AVAILABILITY_URL=http://127.0.0.1:3747/api/launch/availability
+Environment=CATALOG_AVAILABILITY_SECRET_FILE=%h/.synqtask-launch-reporter.env
+Environment=CATALOG_AVAILABILITY_MACHINE=pop-os
+Environment=CATALOG_AVAILABILITY_MODELS_URL=http://127.0.0.1:4000/v1/models
+Environment=CATALOG_AVAILABILITY_MODELS_KEY_FILE=%h/.local/share/claude-max-proxy/secrets/catalog-sync-read.local.key
+Environment=CATALOG_AVAILABILITY_HARNESS=opencode
+Environment=CATALOG_AVAILABILITY_MODEL_PREFIX=deepseek-v4.1-flash-go,muse-spark,deepseek-v4.1-flash-od,deepseek-v4.1-flash-eco-od
+Environment=CATALOG_AVAILABILITY_MODEL_NAMESPACE=kiberos-go/
+Environment=CATALOG_AVAILABILITY_FLEET_READ=true
+ExecStart=$HOME/.bun/bin/bun $INSTALLED/src/catalog-availability-cli.ts
+StandardOutput=append:$HOME/.claude/catalog-availability.log
+StandardError=append:$HOME/.claude/catalog-availability.log
+UNIT
+
+cat > "$UNIT_DIR/catalog-availability.timer" <<UNIT
+[Unit]
+Description=Донесение доступности в каталог каждые 5 минут
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=catalog-availability.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+
 # Ship the Go STATE to muid (2026-11-05, founder's word): tokens + registry stay authored on
 # THIS machine (go-refresher.timer) and are pushed to the server copy of the door. One writer,
 # one reader-copy; the server door has GO_TOKEN_REFRESH_ENABLED=false.
@@ -519,6 +562,7 @@ UNIT
 systemctl --user daemon-reload
 systemctl --user enable --now claude-max-alibaba-quota.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-alibaba-quota.timer"
 systemctl --user enable --now claude-max-open-design-quota.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-open-design-quota.timer"
+systemctl --user enable --now catalog-availability.timer >/dev/null 2>&1 || log "WARN: could not enable catalog-availability.timer"
 systemctl --user enable --now claude-max-fable-switch.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-fable-switch.timer"
 systemctl --user enable --now claude-max-quota-unified.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-quota-unified.timer"
 systemctl --user enable --now claude-max-placement-sample.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-placement-sample.timer"

@@ -803,24 +803,7 @@ export class ProxyClient {
     // Periodic reaper — every 10s, remove sessions whose owner PID is dead.
     // Keeps state clean + stops KA engines for dead consumers.
     this.reaperTimer = setInterval(() => {
-      const reaped = this.store.reapDead()
-      const reasons = this.store.lastReapReasons?.()
-      for (const sid of reaped) {
-        this.events.emit({ level: 'info', kind: 'SESSION_DEAD', sessionId: sid, reason: reasons?.get(sid) ?? 'pid_gone' })
-        // Drop this session's prefix-history (keys are `${sid}:${lineageKey}`).
-        for (const k of this.prefixHistory.keys()) {
-          if (k.startsWith(sid + ':')) this.prefixHistory.delete(k)
-        }
-        for (const k of this.lineagePrefix.keys()) {
-          if (k.startsWith(sid + ':')) this.lineagePrefix.delete(k)
-        }
-        for (const k of this.kaReviveDropped) {
-          if (k.startsWith(sid + ':')) this.kaReviveDropped.delete(k)
-        }
-        this.sessionPins.delete(sid)  // drop the per-session org/token pin
-        this.lastCcVersionBySession.delete(sid)
-        this.kaSnapshotDirty = true   // a reaped session must leave the KA file
-      }
+      this.reapSessions()
       // Session-pin GC (T4.3): age out vault pins for long-dead sessions so the
       // binding table can't grow unbounded (the 200+ `synthetic-*` /
       // `rotate-probe-test` accumulation). A reaped pid_gone session keeps its
@@ -909,6 +892,44 @@ export class ProxyClient {
   // ─── Lifecycle ─────────────────────────────────────────────────
 
   /** Clean shutdown — stops reaper, metrics collector, and all KA engines in store. */
+  /**
+   * Снять сессии, чей владелец мёртв, и убрать их состояние. Вынесено из таймера, чтобы проверяться без часов.
+   * Возвращает номера снятых сессий.
+   */
+  reapSessions(): string[] {
+    const reaped = this.store.reapDead()
+    const reasons = this.store.lastReapReasons?.()
+    for (const sid of reaped) {
+      const reapReason = reasons?.get(sid) ?? 'pid_gone'
+      this.events.emit({ level: 'info', kind: 'SESSION_DEAD', sessionId: sid, reason: reapReason })
+      // 🔴 «МЁРТВА» ОТ ВНЕШНЕГО ИСТОЧНИКА — НЕ ДОКАЗАТЕЛЬСТВО ТОГО, ЧТО ВЕРНУТЬСЯ НЕЛЬЗЯ (02.12.2026, живой
+      // случай a42fa9f1: реестр назвал её мёртвой, она вернулась через 20 минут, а прокси к тому времени
+      // стёр её историю префиксов: сторож принял живой разговор за первую запись и попросил согласие на
+      // 246k токенов). Прогрев остановлен (двигатель снят выше), но ПАМЯТЬ о линии и закрепление за
+      // организацией остаются: их убирает возрастная уборка (`gcSessionPins`) и ограничение размера, а не
+      // чужое слово. Процесс, которого нет (`pid_gone`), — прежнее: сессия не вернётся под тем же pid.
+      if (reapReason === 'owner_said_dead') {
+        this.lastCcVersionBySession.delete(sid)
+        this.kaSnapshotDirty = true
+        continue
+      }
+      // Drop this session's prefix-history (keys are `${sid}:${lineageKey}`).
+      for (const k of this.prefixHistory.keys()) {
+        if (k.startsWith(sid + ':')) this.prefixHistory.delete(k)
+      }
+      for (const k of this.lineagePrefix.keys()) {
+        if (k.startsWith(sid + ':')) this.lineagePrefix.delete(k)
+      }
+      for (const k of this.kaReviveDropped) {
+        if (k.startsWith(sid + ':')) this.kaReviveDropped.delete(k)
+      }
+      this.sessionPins.delete(sid)  // drop the per-session org/token pin
+      this.lastCcVersionBySession.delete(sid)
+      this.kaSnapshotDirty = true   // a reaped session must leave the KA file
+    }
+    return reaped
+  }
+
   stop(): void {
     clearInterval(this.reaperTimer)
     if (this.orgProactiveTimer) clearInterval(this.orgProactiveTimer)

@@ -802,6 +802,12 @@ export class SignalWire {
     // живёт оно в окружении ЭТОГО процесса opencode, а не чужого демона. Нет имени — поля нет.
     const agentName = process.env.SYNQTASK_AGENT_ID?.trim()
     if (agentName) meta.agentName = agentName
+    // 🔴 КТО ПИШЕТ — В КАЖДОМ СОБЫТИИ (просьба home-relishev-general 03.12.2026): за сутки три отказа ядра
+    // (no-agent-id, no-caller-identity, aid-not-in-seed-list) упёрлись в «кто писатель — неизвестно» и
+    // угадывались по формату номера сессии (`ses_…` писателя не доказывает). Имя адаптера и его версия —
+    // публичные, без значений окружения и без секретов. Ядро кладёт поле в журнал отказов у себя.
+    meta.adapter = 'opencode-signal-wire'
+    meta.adapterVersion = ADAPTER_VERSION
     if (this.lastQuotaUtil5h != null) meta.quotaUtil5h = this.lastQuotaUtil5h
     // 🔴 ОДИН ПЕРВОИСТОЧНИК, ОДИН ПУТЬ (слово фаундера 05.11.2026: «данные должны идти
     // только через первоисточник, иначе начинаются фолбэки и непонятные ошибки»).

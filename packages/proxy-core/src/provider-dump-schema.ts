@@ -92,6 +92,9 @@ export interface DumpRecord {
     headers: Record<string, string>
     body: unknown | null
     chunks: Array<{ t_ms: number; bytes: number; text: string }> | null
+    /** Причина конца ответа из ПОСЛЕДНЕГО куска, где поставщик её назвал (`stop`/`length`/…).
+     *  null — в потоке её не было; поле необязательное: старые записи его не несут. */
+    finish_reason?: string | null
   }
   usage_raw: unknown | null
   usage_norm: UsageNorm

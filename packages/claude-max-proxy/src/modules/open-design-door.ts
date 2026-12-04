@@ -37,7 +37,7 @@ import {
 } from '../spend-ledger.js'
 import {
   newRecord, writeDump, redactHeaders, pickQuotaSeen, sha256, classifyError,
-  extractUsageChat, usageFromSseText, bodyField,
+  extractUsageChat, usageFromSseText, finishReasonFromSseText, bodyField,
 } from '../provider-dump.js'
 
 const PROVIDER = 'open-design'
@@ -620,7 +620,7 @@ async function serve(req: Request): Promise<Response> {
     rec.timing.total_ms = Date.now() - t0
     let usage: unknown | null = null
     if (text) {
-      if (streamed) usage = usageFromSseText(text)
+      if (streamed) { usage = usageFromSseText(text); rec.response.finish_reason = finishReasonFromSseText(text) }
       else {
         try {
           const j = JSON.parse(text)

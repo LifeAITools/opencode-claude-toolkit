@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseRegistry, pickOrg, GoOrgError, GoRegistryError } from '../src/go-registry.js'
 import { withGoCredential, GoCredentialError } from '../src/go-credentials.js'
-import { extractUsageChat, extractUsageResponses, usageFromSseText, classifyError } from '../src/provider-dump.js'
+import { extractUsageChat, extractUsageResponses, usageFromSseText, finishReasonFromSseText, classifyError } from '../src/provider-dump.js'
 import { createGoDoorModule, goDoorReadiness, selectOrg, restorePinsForTest } from '../src/modules/go-door.js'
 
 const REG = `
@@ -128,6 +128,17 @@ describe('usage extractors', () => {
   test('usage из SSE-текста', () => {
     const t = 'data: {"choices":[]}\n\ndata: {"usage":{"prompt_tokens":7,"completion_tokens":1}}\n\ndata: [DONE]\n\n'
     expect((usageFromSseText(t) as any).prompt_tokens).toBe(7)
+  })
+  test('finish_reason из SSE-текста: берётся из ПОСЛЕДНЕГО куска, где он назван', () => {
+    const t = 'data: {"choices":[{"delta":{"content":"a"},"finish_reason":null}]}\n\n'
+      + 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+      + 'data: {"usage":{"completion_tokens":117}}\n\ndata: [DONE]\n\n'
+    expect(finishReasonFromSseText(t)).toBe('length')
+  })
+  test('finish_reason: нет в потоке — null, а не выдуманное «stop»', () => {
+    const t = 'data: {"choices":[{"delta":{"content":"a"},"finish_reason":null}]}\n\ndata: [DONE]\n\n'
+    expect(finishReasonFromSseText(t)).toBeNull()
+    expect(finishReasonFromSseText('')).toBeNull()
   })
   test('классы ошибок', () => {
     expect(classifyError(429, false)?.kind).toBe('quota')

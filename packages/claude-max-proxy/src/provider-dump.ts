@@ -152,6 +152,26 @@ export function usageFromSseText(text: string): unknown | null {
   return found
 }
 
+/**
+ * `finish_reason` из SSE-текста: берётся из ПОСЛЕДНЕГО куска, который его назвал не-null.
+ * Нет в потоке — null (не выдуманное `stop`): отсутствие и «закончилось штатно» — разные вещи.
+ */
+export function finishReasonFromSseText(text: string): string | null {
+  let found: string | null = null
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('data:')) continue
+    const payload = line.slice(5).trim()
+    if (!payload || payload === '[DONE]') continue
+    try {
+      const j = JSON.parse(payload)
+      for (const c of Array.isArray(j?.choices) ? j.choices : []) {
+        if (typeof c?.finish_reason === 'string' && c.finish_reason) found = c.finish_reason
+      }
+    } catch { /* не JSON — пропускаем */ }
+  }
+  return found
+}
+
 export function classifyError(status: number | null, networkFailure: boolean): DumpRecord['error'] {
   if (networkFailure) return { kind: 'network', provider_type: null }
   if (status === null || status < 400) return null

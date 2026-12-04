@@ -1763,6 +1763,67 @@ export class ProxyClient {
   /** Только для испытаний: что реально лежит в памяти запасов после старта. */
   _getOrgUsage(orgId: string): OrgUsageReading | undefined { return this.orgUsage.get(orgId) }
 
+  /**
+   * 🔴 ПРОГРЕВ ПЕРЕПИСАЛ КЭШ, КОТОРЫЙ ДОЛЖЕН БЫЛ ТОЛЬКО ОСВЕЖИТЬ (04.12.2026, вопрос фаундера TG 101087
+   * «наша сторона или Anthropic»). Раньше событие писало только числа, а тело запроса прокси хранит
+   * минуты, так что к моменту вопроса сравнивать было нечего. Теперь рядом с событием остаётся дамп:
+   * тело, которое отправил прогрев, и то, что прокси знал о ветке (последний настоящий ход, хеши
+   * префикса). Формат и каталог — те же, что у блокировок сторожа перезаписи. Поведение прогрева
+   * не меняется: это только запись.
+   */
+  private onKaPartialRewrite(sessionId: string, info: {
+    lineageKey: string; role?: string | null; cacheRead: number; cacheWrite: number
+    msSinceLastRealRequest: number; at: number; sentBody?: string; snapshotTokens?: number
+  }): void {
+    let dumpPath: string | null = null
+    try {
+      let sent: unknown = null
+      try { sent = info.sentBody ? JSON.parse(info.sentBody) : null } catch { /* тело не JSON — дамп без него */ }
+      const entry = this.prefixHistory.get(`${sessionId}:${info.lineageKey}`)
+      const prefix = sent && typeof sent === 'object'
+        ? { system: (sent as any).system, tools: (sent as any).tools } : null
+      dumpPath = writeRewriteBlockDump(this.rewriteBlockDumpDir, {
+        sessionId,
+        lineageKey: info.lineageKey,
+        rewriteClass: 'ka-partial-rewrite',
+        predictedTokens: info.cacheWrite,
+        signals: {
+          systemChanged: false, toolsChanged: false, orgChanged: false,
+          idleMs: Number.isFinite(info.msSinceLastRealRequest) ? Math.round(info.msSinceLastRealRequest) : null,
+          ttlMs: 0,
+        },
+        blockedRequest: sent,
+        previousPrefix: prefix,
+        sessionState: {
+          sessionOnRecord: !!entry,
+          lineageOnRecord: !!entry,
+          siblingLineages: entry ? [{ lineageKey: info.lineageKey, lastReqAgeMs: entry.lastReqAt ? info.at - entry.lastReqAt : null }] : [],
+          historyEntriesTotal: this.prefixHistory.size,
+          proxyStartedAt: this.proxyStartedAt || null,
+          spansProxyRestart: false,
+        },
+      })
+    } catch { /* дамп — наблюдение, не условие */ }
+    this.events.emit({
+      level: 'error',
+      kind: 'KA_PARTIAL_REWRITE',
+      sessionId,
+      lineageKey: info.lineageKey,
+      role: info.role ?? null,
+      cacheRead: info.cacheRead,
+      cacheWrite: info.cacheWrite,
+      msSinceLastRealRequest: Number.isFinite(info.msSinceLastRealRequest) ? Math.round(info.msSinceLastRealRequest) : null,
+      dumpPath,
+      msg: `KA rewrote a cache it was supposed to only refresh — session ${sessionId.slice(0, 8)}, `
+        + `lineage ${info.lineageKey}: kept ${info.cacheRead} read, PAID ${info.cacheWrite} write`
+        + (Number.isFinite(info.msSinceLastRealRequest)
+          ? `, last real turn ${Math.round(info.msSinceLastRealRequest / 1000)}s ago`
+          : ', no real turn on record')
+        + (dumpPath ? `, body saved: ${dumpPath}` : '')
+        + ' — this spend bypasses the rewrite guard, which only sees real turns',
+    })
+  }
+
   /** Агентов на организации для выбора при рождении — ТОЛЬКО работающие (04.12.2026, TG 100618). */
   private workingAgentsNow(now: number): Map<string, number> {
     return workingAgentsByOrg(this.sessionPins, this.lastRealTurnAt, now, ACTIVE_LOAD_WINDOW_MS)
@@ -1774,6 +1835,8 @@ export class ProxyClient {
   }
   /** Test seam — что выбор организации видит как число агентов по организациям. */
   _workingAgentsNow(now = Date.now()): Map<string, number> { return this.workingAgentsNow(now) }
+  /** Test seam — вызвать обработчик события «прогрев переписал кэш» напрямую. */
+  _onKaPartialRewriteForTest(sessionId: string, info: Parameters<ProxyClient['onKaPartialRewrite']>[1]): void { this.onKaPartialRewrite(sessionId, info) }
 
   /**
    * Организация для НОВОЙ сессии (нет пина ни в памяти, ни в хранилище). `null` — оставить
@@ -3589,23 +3652,7 @@ export class ProxyClient {
         // прогревом, никто не останавливает и никто не считает. Событие не
         // решает, что с этим делать — оно делает трату видимой, чтобы решение
         // опиралось на числа, а не на память о том, что «кажется, дорого».
-        onPartialRewrite: (info) => this.events.emit({
-          level: 'error',
-          kind: 'KA_PARTIAL_REWRITE',
-          sessionId,
-          lineageKey: info.lineageKey,
-          role: info.role ?? null,
-          cacheRead: info.cacheRead,
-          cacheWrite: info.cacheWrite,
-          msSinceLastRealRequest: Number.isFinite(info.msSinceLastRealRequest)
-            ? Math.round(info.msSinceLastRealRequest) : null,
-          msg: `KA rewrote a cache it was supposed to only refresh — session ${sessionId.slice(0, 8)}, `
-            + `lineage ${info.lineageKey}: kept ${info.cacheRead} read, PAID ${info.cacheWrite} write`
-            + (Number.isFinite(info.msSinceLastRealRequest)
-              ? `, last real turn ${Math.round(info.msSinceLastRealRequest / 1000)}s ago`
-              : ', no real turn on record')
-            + ' — this spend bypasses the rewrite guard, which only sees real turns',
-        }),
+        onPartialRewrite: (info) => this.onKaPartialRewrite(sessionId, info),
         // Прогрев по сессии не вооружился — с названной причиной.
         //
         // 🔴 ПРОСЬБА ФАУНДЕРА 04.09.2026: «если вдруг мы по какой-то причине не

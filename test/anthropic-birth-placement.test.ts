@@ -9,7 +9,7 @@
  *  (г) решать нечем — прежнее поведение (активная организация), и это названо.
  */
 import { describe, test, expect } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'fs'
+import { mkdtempSync, writeFileSync, readFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { chooseBirthOrg, chooseNonWalledFallback, usageToWindows } from '../src/anthropic-birth-placement.js'
@@ -975,6 +975,44 @@ describe('ProxyClient — агентов на организации счита�
     const m = c._workingAgentsNow(now)
     expect(m.get('org-a')).toBe(2)
     expect(m.get('org-b')).toBe(1)
+    c.stop()
+  })
+})
+
+// ── Прогрев переписал кэш: рядом с событием остаётся дамп отправленного тела (04.12.2026, TG 101087) ──
+// Вопрос фаундера «наша сторона или Anthropic» упёрся в то, что тело запроса прокси хранит минуты.
+describe('ProxyClient — прогрев переписал кэш: событие несёт путь к дампу тела', () => {
+  test('KA_PARTIAL_REWRITE содержит dumpPath, файл существует и в нём тело, отправленное прогревом', () => {
+    const events: any[] = []
+    const c = (() => {
+      const vault = new OrgVault(join(TMP, `vault-${seq++}.json`))
+      const exp = Date.now() + 3 * H
+      vault.upsert({ orgId: 'org-a', accessToken: 'tok-a', refreshToken: null, expiresAt: exp, capturedAt: Date.now() })
+      writeActiveCreds('tok-a', exp)
+      return new ProxyClient({
+        config: { kaCacheTtlSec: 1 },
+        credentialsProvider: { getAccessToken: async () => 'tok-a', invalidate() {}, currentExpiresAt: () => exp },
+        upstreamFetcher: { fetch: async () => new Response(SSE, { status: 200, headers: { 'content-type': 'text/event-stream' } }) },
+        orgUsageReader: { read: async () => null },
+        prefixHistoryPath: join(TMP, `ph-${seq++}.json`),
+        orgIdResolver: { current: () => 'org-a', invalidate() {} },
+        rewriteBlockDumpDir: join(TMP, 'dumps-ka'), proxyStartedAt: 0, orgVault: vault, ...ISOLATED,
+        eventEmitter: { emit: (e: any) => events.push(e) },
+      } as ProxyClientOptions)
+    })()
+    const sent = JSON.stringify({ model: 'claude-sonnet-5-5', system: [{ type: 'text', text: 'SYS' }], tools: [{ name: 't1' }], messages: [{ role: 'user', content: 'hello' }] })
+    c._onKaPartialRewriteForTest('session-xyz', {
+      lineageKey: 'L1', role: 'main', cacheRead: 44708, cacheWrite: 265728,
+      msSinceLastRealRequest: 1_637_000, at: Date.now(), sentBody: sent, snapshotTokens: 310440,
+    })
+    const ev = events.find(e => e.kind === 'KA_PARTIAL_REWRITE')
+    expect(ev).toBeDefined()
+    expect(ev.cacheWrite).toBe(265728)
+    expect(typeof ev.dumpPath).toBe('string')
+    const dump = JSON.parse(readFileSync(ev.dumpPath, 'utf8'))
+    expect(dump.sessionId).toBe('session-xyz')
+    expect(dump.verdict.rewriteClass).toBe('ka-partial-rewrite')
+    expect(dump.blockedRequest.messages[0].content).toBe('hello')       // тело, которое ушло от прогрева
     c.stop()
   })
 })

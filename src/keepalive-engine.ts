@@ -673,7 +673,7 @@ export class KeepaliveEngine {
     onHeld?: (info: { reason: string; at: number; holdMs: number; regSize: number }) => void
     /** A fire kept the shared head of its prefix and paid for the tail again —
      *  invisible to the eviction test, and 57% of the spend it exists to catch. */
-    onPartialRewrite?: (info: { lineageKey: string; role?: AgentRole; cacheRead: number; cacheWrite: number; msSinceLastRealRequest: number; at: number }) => void
+    onPartialRewrite?: (info: { lineageKey: string; role?: AgentRole; cacheRead: number; cacheWrite: number; msSinceLastRealRequest: number; at: number; /** Тело, которое прогрев отправил (снимок реестра) — чтобы потом можно было ответить «наша сторона или Anthropic». */ sentBody?: string; /** Сколько токенов контекста снимок считал (inputTokens реестра). */ snapshotTokens?: number }) => void
     /** Прогрев по этой сессии НЕ вооружился — и вот почему.
      *
      *  🔴 ПРОСЬБА ФАУНДЕРА 04.09.2026: «если вдруг мы по какой-то причине не
@@ -2095,6 +2095,8 @@ export class KeepaliveEngine {
             cacheWrite: cw,
             msSinceLastRealRequest: msSinceReal,
             at: Date.now(),
+            sentBody: best.body,
+            snapshotTokens: best.inputTokens,
           })
         } catch { /* observer best-effort */ }
       }

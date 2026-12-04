@@ -959,3 +959,22 @@ describe('modelScopedWeekly — недельный счётчик по моде�
     expect(modelScopedWeekly({ limits: [{ kind: 'weekly_scoped', percent: 'x', scope: { model: { display_name: 'Fable' } } }, { kind: 'weekly_scoped', percent: 5, scope: null }] } as any)).toEqual([])
   })
 })
+
+// ── Число агентов для выбора — работающие, а не закреплённые (слово фаундера 04.12.2026, TG 100618) ──
+// Замер того дня: на relishev закреплено 152, по реестру присутствия живы 22, ходили за 30 минут 11.
+// Мёртвые закрепления раздували число агентов, а модель делит на него скорость расхода окна.
+describe('ProxyClient — агентов на организации считаем по работающим', () => {
+  test('закреплённая сессия с давним ходом (или без хода) не считается агентом организации', () => {
+    const { c } = setup()
+    const now = Date.now()
+    c._seedSessionForTest('live-a', 'org-a', now - 60_000)
+    c._seedSessionForTest('live-b', 'org-a', now - 14 * 60_000)
+    c._seedSessionForTest('stale', 'org-a', now - 40 * 60_000)    // ход старше окна 15 мин
+    c._seedSessionForTest('never', 'org-a', null)                 // отметки хода нет вовсе
+    c._seedSessionForTest('other', 'org-b', now - 30_000)
+    const m = c._workingAgentsNow(now)
+    expect(m.get('org-a')).toBe(2)
+    expect(m.get('org-b')).toBe(1)
+    c.stop()
+  })
+})

@@ -78,7 +78,7 @@ import type { StreamEvent, TokenUsage } from './types.js'
 import { ANTHROPIC_API_BASE } from './anthropic-endpoints.js'
 import { chooseBirthOrg, chooseNonWalledFallback, usageToWindows, modelScopedWeekly, headerSnapshotToWindows, type OrgUsageReading, type OauthUsage } from './anthropic-birth-placement.js'
 import { getCompatVersion } from './subscription-compat.js'
-import { PlacementController, loadPlacementControl, loadModelAllowlist, activeLoadByOrg } from './placement-control.js'
+import { PlacementController, loadPlacementControl, loadModelAllowlist, activeLoadByOrg, workingAgentsByOrg } from './placement-control.js'
 import { orgsAllowedForModel, parseModelAllowlist, type ModelAllowlist } from './org-model-allowlist.js'
 import { sessionClass } from './placement-pid.js'
 
@@ -1763,6 +1763,18 @@ export class ProxyClient {
   /** Только для испытаний: что реально лежит в памяти запасов после старта. */
   _getOrgUsage(orgId: string): OrgUsageReading | undefined { return this.orgUsage.get(orgId) }
 
+  /** Агентов на организации для выбора при рождении — ТОЛЬКО работающие (04.12.2026, TG 100618). */
+  private workingAgentsNow(now: number): Map<string, number> {
+    return workingAgentsByOrg(this.sessionPins, this.lastRealTurnAt, now, ACTIVE_LOAD_WINDOW_MS)
+  }
+  /** Test seam — закрепить сессию за организацией и отметить её последний настоящий ход. */
+  _seedSessionForTest(sessionId: string, orgId: string, lastTurnAt: number | null): void {
+    this.sessionPins.set(sessionId, { orgId } as any)
+    if (lastTurnAt !== null) this.lastRealTurnAt.set(sessionId, lastTurnAt)
+  }
+  /** Test seam — что выбор организации видит как число агентов по организациям. */
+  _workingAgentsNow(now = Date.now()): Map<string, number> { return this.workingAgentsNow(now) }
+
   /**
    * Организация для НОВОЙ сессии (нет пина ни в памяти, ни в хранилище). `null` — оставить
    * прежний выбор (активная организация машины). Живая сессия сюда не попадает никогда.
@@ -1833,10 +1845,10 @@ export class ProxyClient {
       const util = (o: string) => Math.max(0, ...(this.orgUsage.get(o)?.windows ?? []).map(w => w.util ?? 0))
       return [...live].sort((a, b) => util(a.orgId) - util(b.orgId))[0]!.orgId
     }
-    const pinsByOrg = new Map<string, number>()
-    for (const p of this.sessionPins.values()) {
-      if (p.orgId) pinsByOrg.set(p.orgId, (pinsByOrg.get(p.orgId) ?? 0) + 1)
-    }
+    // 🔴 АГЕНТОВ СЧИТАЕМ ПО РАБОТАЮЩИМ, А НЕ ПО ЗАКРЕПЛЁННЫМ (слово фаундера 04.12.2026, TG 100618):
+    // мёртвые закрепления делали организацию «многолюдной» (relishev: 152 закреплено, ходили 11).
+    // Критерий тот же, что у регулятора ниже — последний настоящий ход не старше ACTIVE_LOAD_WINDOW_MS.
+    const pinsByOrg = this.workingAgentsNow(Date.now())
     // ПИД поверх выбора (ручка ~/.claude/placement.json; выключен — веса нет, выбор прежний).
     const ctl = loadPlacementControl(this.placementConfigPath)
     let weights: Map<string, { weight: number; mode: string; reason: string }> | undefined

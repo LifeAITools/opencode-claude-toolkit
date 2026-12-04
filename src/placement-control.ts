@@ -102,6 +102,31 @@ export function activeLoadByOrg(
   return out
 }
 
+/**
+ * 🔴 ЧИСЛО АГЕНТОВ НА ОРГАНИЗАЦИИ ДЛЯ ВЫБОРА — ТОЛЬКО РАБОТАЮЩИЕ (слово фаундера 04.12.2026,
+ * TG 100618: «закреплены могут быть старые сессии, которые уже не живые — считать надо только
+ * текущие»). Замер того же дня: на relishev закреплено 152, по реестру присутствия живы 22,
+ * ходили за 30 минут 11. Выбор организации делил скорость расхода на число ЗАКРЕПЛЁННЫХ и
+ * видел «много народа» там, где стоят мёртвые закрепления. Критерий «работающая» один и тот же,
+ * что у регулятора (`activeLoadByOrg`: последний настоящий ход не старше `windowMs`), чтобы два
+ * счёта не расходились. Чистая функция: время и отметки — параметрами.
+ */
+export function workingAgentsByOrg(
+  pins: Iterable<[string, { orgId?: string | null }]>,
+  lastTurnAt: ReadonlyMap<string, number>,
+  nowMs: number,
+  windowMs: number,
+): Map<string, number> {
+  const out = new Map<string, number>()
+  const since = nowMs - windowMs
+  for (const [sid, p] of pins) {
+    if (!p.orgId) continue
+    if ((lastTurnAt.get(sid) ?? 0) < since) continue
+    out.set(p.orgId, (out.get(p.orgId) ?? 0) + 1)
+  }
+  return out
+}
+
 export const DEFAULT_PLACEMENT_CONFIG_PATH = join(homedir(), '.claude', 'placement.json')
 
 const num = (v: unknown, d: number, lo: number, hi: number) =>

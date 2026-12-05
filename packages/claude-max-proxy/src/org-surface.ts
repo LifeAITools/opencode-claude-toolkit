@@ -20,6 +20,7 @@
  */
 
 import { readFileSync } from 'fs'
+import { ORG_USAGE_MAX_AGE_MS } from '@life-ai-tools/claude-code-sdk'
 import { QUOTA_STATUS_JSON } from './quota-paths.js'
 
 /** The orgs array shape orgSurface returns (identity + token state). */
@@ -76,17 +77,36 @@ export function indexRoster(
 export function enrichOrgSurface<T extends OrgSurface>(
   surface: T,
   roster: Map<string, Record<string, unknown>> = readRoster(),
+  nowMs: number = Date.now(),
 ): T {
   if (roster.size === 0) return surface
   const seen = new Set<string>()
   const orgs: OrgSurfaceOrg[] = surface.orgs.map((o) => {
     seen.add(o.orgId)
     const row = roster.get(o.orgId)
-    return row ? { ...o, ...row } : o
+    return withAge(row ? { ...o, ...row } : o, nowMs)
   })
   for (const [orgId, row] of roster) {
     if (seen.has(orgId)) continue
-    orgs.push(row as OrgSurfaceOrg)
+    orgs.push(withAge(row as OrgSurfaceOrg, nowMs))
   }
   return { ...surface, orgs }
+}
+
+/**
+ * 🔴 Число без возраста неотличимо от правды (рельса number-carries-subject-and-age).
+ * Каждой строке с окнами квоты витрина добавляет возраст замера (`windowsAgeSec`) и признак
+ * «устарело» (`windowsStale`): перенесённое (carried) окно или замер старше предела свежести
+ * выбора организации. Нет даты — возраст `null` («неизвестно»), не ноль. Выбор организации
+ * этим полем не пользуется: он берёт собственный замер прокси, это только показ.
+ */
+function withAge(o: OrgSurfaceOrg, nowMs: number): OrgSurfaceOrg {
+  const at = typeof o.windowsAt === 'string' ? Date.parse(o.windowsAt) : NaN
+  if (!Number.isFinite(at)) return { ...o, windowsAgeSec: null, windowsStale: null }
+  const ageMs = Math.max(0, nowMs - at)
+  return {
+    ...o,
+    windowsAgeSec: Math.round(ageMs / 1000),
+    windowsStale: o.windowsSource === 'carried' || ageMs > ORG_USAGE_MAX_AGE_MS,
+  }
 }

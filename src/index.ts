@@ -153,6 +153,8 @@ export type {
 
 // KA snapshot persistence — revive the keepalive registry across a proxy
 // restart so idle sessions keep their prompt cache warm.
+// Предел свежести показания запаса организации — один на выбор и на витрину (/admin/orgs).
+export { ORG_USAGE_MAX_AGE_MS } from './token-cadence.js'
 export {
   loadKaSnapshots,
   saveKaSnapshots,

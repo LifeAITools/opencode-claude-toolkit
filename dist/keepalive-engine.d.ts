@@ -168,6 +168,8 @@ export declare class KeepaliveEngine {
             cacheWrite: number;
             msSinceLastRealRequest: number;
             at: number;
+            sentBody?: string;
+            snapshotTokens?: number;
         }) => void;
         onNotArmed?: (info: {
             reason: string;

@@ -129,6 +129,7 @@ export declare class ProxyClient {
         kaIntervalSec: number | undefined;
     }>;
     get cacheMetricsSnapshot(): import("./cache-metrics.js").MetricsSummary;
+    reapSessions(): string[];
     stop(): void;
     setHumanMode(sessionId: string, mode: "auto" | "away-until" | "off", until?: number | null): {
         ok: true;
@@ -206,6 +207,11 @@ export declare class ProxyClient {
     _ageOrgUsageStart(ms: number): void;
     _setOrgUsage(r: OrgUsageReading): void;
     _getOrgUsage(orgId: string): OrgUsageReading | undefined;
+    private onKaPartialRewrite;
+    private workingAgentsNow;
+    _seedSessionForTest(sessionId: string, orgId: string, lastTurnAt: number | null): void;
+    _workingAgentsNow(now?: number): Map<string, number>;
+    _onKaPartialRewriteForTest(sessionId: string, info: Parameters<ProxyClient["onKaPartialRewrite"]>[1]): void;
     private modelRules;
     private sessionRanOnOrg;
     private chooseOrgForNewSession;

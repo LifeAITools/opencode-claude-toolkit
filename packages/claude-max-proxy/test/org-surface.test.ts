@@ -56,6 +56,40 @@ describe('enrichOrgSurface — roster overlay (S1/D1)', () => {
     expect(enrichOrgSurface(s, new Map())).toBe(s)
   })
 
+  // 🔴 Число без возраста неотличимо от правды (рельса number-carries-subject-and-age).
+  // Замер 03.12: oeliseva показывала неделю 59% по окну двухдневной давности (carried),
+  // а поставщик уже отказывал при 100%. Витрина обязана нести возраст и признак «устарело».
+  test('every row with windows carries its age; a carried or old reading is marked stale', () => {
+    const NOW = Date.parse('2026-12-05T09:00:00Z')
+    const roster = indexRoster([
+      { orgId: ORG_A, status: 'active', windowsSource: 'carried', windowsAt: '2026-12-03T09:00:00Z', util7d: 0.59 },
+      { orgId: ORG_B, status: 'active', windowsSource: 'measured', windowsAt: '2026-12-05T08:55:00Z', util7d: 0.5 },
+    ])
+    const out = enrichOrgSurface(surface(), roster, NOW)
+    const a = out.orgs.find((o) => o.orgId === ORG_A)!
+    const b = out.orgs.find((o) => o.orgId === ORG_B)!
+    expect(a.windowsAgeSec).toBe(2 * 24 * 3600)
+    expect(a.windowsStale).toBe(true)
+    expect(b.windowsAgeSec).toBe(300)
+    expect(b.windowsStale).toBe(false)
+  })
+
+  test('a measured reading older than the freshness limit is stale too', () => {
+    const NOW = Date.parse('2026-12-05T09:00:00Z')
+    const roster = indexRoster([
+      { orgId: ORG_A, windowsSource: 'measured', windowsAt: '2026-12-05T07:00:00Z', util7d: 0.3 },
+    ])
+    const a = enrichOrgSurface(surface(), roster, NOW).orgs.find((o) => o.orgId === ORG_A)!
+    expect(a.windowsStale).toBe(true)
+  })
+
+  test('no windows or no date: age is null (unknown), never zero', () => {
+    const roster = indexRoster([{ orgId: ORG_A, windowsSource: 'unknown', windowsAt: null, util7d: null }])
+    const a = enrichOrgSurface(surface(), roster, Date.now()).orgs.find((o) => o.orgId === ORG_A)!
+    expect(a.windowsAgeSec).toBeNull()
+    expect(a.windowsStale).toBeNull()
+  })
+
   test('sessions pass through untouched', () => {
     const roster = indexRoster([{ orgId: ORG_A, status: 'active' }])
     expect(enrichOrgSurface(surface(), roster).sessions).toEqual(surface().sessions)

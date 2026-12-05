@@ -860,6 +860,37 @@ async function serve(req: Request): Promise<Response> {
     'x-kiberos-served-org': chosen.email,
   }
 
+  /**
+   * 🔴 403 «нет права на модель» — ВРЕМЕННЫЙ сбой права, а не отказ по существу (05.12.2026:
+   * аккаунт hello@kiberos.app дважды получил `tier_request_kind_not_entitled` в 10:16:53Z,
+   * а через минуты снова обслуживал; адаптер клиента не повторяет 403 и подагент падал
+   * целиком). Отдаём ТОЛЬКО этот код как повторяемую 503 с паузой. На другой аккаунт НЕ
+   * перекидываем: живую сессию между организациями не переключаем (кэш принадлежит
+   * организации). Любой другой 403 уходит клиенту как есть. Тело отказа пишем в дамп всегда:
+   * оно короткое и без данных пользователя, а без него причину не установить.
+   */
+  if (upstream.status === 403) {
+    const text = await readWithin(upstream.text(), odUpstreamIdleTimeoutMs(), () => upstreamCtl.abort())
+      .catch(() => '')
+    const entitlement = text.includes('tier_request_kind_not_entitled')
+    try { rec.response.body = JSON.parse(text) } catch { rec.response.body = text.slice(0, 2_000) }
+    ctx.emit({
+      level: 'error', kind: EVENT.GO_ERROR, sessionId, model, status: 403, durationMs: Date.now() - t0,
+      msg: `дверь OpenDesign: ${chosen.email} → 403${entitlement ? ' tier_request_kind_not_entitled (временный сбой права, отдаём повторяемую 503)' : ''}`,
+    })
+    finish(null)
+    releaseSlot?.()
+    if (!entitlement) return new Response(text, { status: 403, headers: passHeaders })
+    const retryAfter = 5
+    return new Response(JSON.stringify({
+      error: {
+        type: 'entitlement_flap',
+        message: `OpenDesign временно отказал аккаунту ${chosen.email} в праве на модель (403). `
+          + `Это не конец: тот же аккаунт обычно возвращается за минуты. Повторите через ${retryAfter}с.`,
+      },
+    }), { status: 503, headers: { 'content-type': 'application/json', 'retry-after': String(retryAfter) } })
+  }
+
   if (parsed?.stream !== true || !upstream.body) {
     const text = await readWithin(upstream.text(), odUpstreamIdleTimeoutMs(), () => upstreamCtl.abort())
       .catch(() => '')

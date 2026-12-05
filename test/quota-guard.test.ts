@@ -143,7 +143,7 @@ describe('quota guard (e2e via handleRequest, guard enabled by fixture at 0.95)'
     expect(j.error.consent.marker).toBe('[quota-ok]')
     expect(j.error.consent.http).toContain('qg-fields')
     expect(j.error.consent.http).toContain('/admin/quota-ok')
-    expect(j.error.message).toContain('cache stays warm')
+    // Что сказано про кэш, зависит от настоящего тепла сессии — см. describe ниже.
     await c.stop()
   })
 
@@ -232,6 +232,53 @@ describe('quota guard (e2e via handleRequest, guard enabled by fixture at 0.95)'
     await first.text()
     const second = await c.handleRequest(body('b'), {}, { sessionId: 'qg-grant-once' })
     expect(second.status).toBe(400)
+    await c.stop()
+  })
+})
+
+// 🔴 Замер 06.12.2026: 19 сессий berezovskaya сняты с прогрева (quota_outlives_cache), а отказ сторожа
+// продолжал писать «прогрев держит кэш тёплым» — читатель слал «продолжай» в мёртвый кэш.
+// Ответ с настоящим числом токенов: без него прогрев «не вооружается» (ход меньше порога).
+const BIG_SSE = 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":1,"cache_read_input_tokens":150000,"cache_creation_input_tokens":0}}}\n\n'
+  + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+function warmClient(util5h: number) {
+  return mkClient(util5h, 'org-full', {
+    upstreamFetcher: {
+      fetch: async () => new Response(BIG_SSE, {
+        status: 200,
+        headers: {
+          'content-type': 'text/event-stream',
+          'anthropic-organization-id': 'org-full',
+          'anthropic-ratelimit-unified-5h-utilization': String(util5h),
+          'anthropic-ratelimit-unified-5h-reset': String(Math.floor(Date.now() / 1000) + 1800),
+          'anthropic-ratelimit-unified-status': 'allowed_warning',
+        },
+      }),
+    } as any,
+  })
+}
+
+describe('quota guard refusal text follows the real warmth of the session', () => {
+  test('armed and freshly warmed session: the refusal promises a warm cache', async () => {
+    const c = warmClient(0.97)
+    await prime(c, 'qg-warm-text')
+    const r = await c.handleRequest(body('second'), {}, { sessionId: 'qg-warm-text' })
+    const j: any = await r.json()
+    expect(j.error.message).toContain('Your cache stays warm')
+    expect(j.error.message).not.toContain('NEW session')
+    await c.stop()
+  })
+
+  test('session the keepalive has disarmed: the refusal says the cache is dead and asks for a new session', async () => {
+    const c = warmClient(0.97)
+    await prime(c, 'qg-dead-text')
+    c.disarmSessions('test: quota_outlives_cache', 'qg-dead-text')
+    const r = await c.handleRequest(body('second'), {}, { sessionId: 'qg-dead-text' })
+    const j: any = await r.json()
+    expect(j.error.type).toBe('quota_guard')
+    expect(j.error.message.startsWith('Quota guard')).toBe(true)
+    expect(j.error.message).toContain('NEW session')
+    expect(j.error.message).not.toContain('Your cache stays warm')
     await c.stop()
   })
 })

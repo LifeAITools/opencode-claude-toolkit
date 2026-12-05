@@ -2633,6 +2633,14 @@ export class ProxyClient {
           || consumeConsent(qGuard.consentGrantPath, sessionId)
           || this.humanAllowsSpend(sessionId)
         if (!consented) {
+          // 🔴 Прежний текст обещал «прогрев держит кэш» ВСЕГДА. У сессии, которую прогрев уже
+          // снял (quota_outlives_cache, замер 06.12.2026: 19 сессий berezovskaya), кэш мёртв, и
+          // отказ вводил читателя в заблуждение — он писал «продолжай» и упирался в сторож кэша.
+          // Тепло берём у самого движка: вооружён ли прогрев и не вышел ли срок последнего.
+          const warmth = session.engine._warmth
+          const cacheAlive = warmth.armed
+            && warmth.lastWarmedAt !== null
+            && warmth.lastWarmedAt + warmth.ttlMs > Date.now()
           const resetAt = orgReading?.resetAt ?? null
           const resetsInSec = resetAt ? Math.max(0, resetAt * 1000 - Date.now()) / 1000 : null
           // Local wall-clock, because "resumes in 2412 seconds" is a number a
@@ -2656,7 +2664,9 @@ export class ProxyClient {
               + `is at ${(util5h * 100).toFixed(0)}% of its 5h window (threshold `
               + `${(stop.line * 100).toFixed(0)}%)`
               + (resetLocal ? `, resets ${resetLocal}` : '')
-              + ' — keepalive keeps warming this session, so its cache survives the wall',
+              + (cacheAlive
+                ? ' — keepalive keeps warming this session, so its cache survives the wall'
+                : ' — keepalive is NOT warming this session and its cache has expired: continuing would re-write the whole context'),
           })
           return jsonResponse(400, {
             error: {
@@ -2688,8 +2698,10 @@ export class ProxyClient {
                 + (resetLocal ? `, and it resets at ${resetLocal}` : '')
                 + '. This turn is held back so the account does not hit Anthropic\'s own 429 — '
                 + 'which would refuse KEEPALIVE too and let every cached session on this account '
-                + 'expire, costing a full re-cache each. Your cache stays warm while you wait: '
-                + 'resume after the reset and it is a read, not a rewrite. '
+                + 'expire, costing a full re-cache each. '
+                + (cacheAlive
+                  ? 'Your cache stays warm while you wait: resume after the reset and it is a read, not a rewrite. '
+                  : 'Keepalive is NOT warming this session and its cache has already expired, so resuming it after the reset would re-write the whole context: start a NEW session instead. ')
                 + `To spend anyway, include ${qGuard.overrideMarker} in your next message, `
                 + `or grant out-of-band: POST /admin/quota-ok {"sessionId":"${sessionId}"} `
                 + `to the proxy's control port. `

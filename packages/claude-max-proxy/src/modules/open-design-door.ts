@@ -132,12 +132,13 @@ interface OdWaiter {
   timer: ReturnType<typeof setTimeout> | null
 }
 
-interface OdSlotState { inFlight: number; queue: OdWaiter[] }
+interface OdHolder { id: number; takenAt: number; sessionId: string | null; release: () => void }
+interface OdSlotState { inFlight: number; queue: OdWaiter[]; holders: OdHolder[] }
 const slots = new Map<string, OdSlotState>()
 
 function slotState(email: string): OdSlotState {
   let s = slots.get(email)
-  if (!s) { s = { inFlight: 0, queue: [] }; slots.set(email, s) }
+  if (!s) { s = { inFlight: 0, queue: [], holders: [] }; slots.set(email, s) }
   return s
 }
 
@@ -157,19 +158,23 @@ export function odSlotFree(email: string): boolean {
  * Занять слот немедленно. `null` — все слоты заняты; ждать нужно через `acquireOdSlot`.
  * Возвращённая функция освобождает слот ровно один раз (повторные вызовы — no-op).
  */
-export function tryAcquireOdSlot(email: string): (() => void) | null {
+export function tryAcquireOdSlot(email: string, sessionId: string | null = null): (() => void) | null {
   const st = slotState(email)
   if (st.inFlight >= odSlotCap()) return null
   st.inFlight++
-  return makeRelease(email)
+  return makeRelease(email, sessionId)
 }
 
-function makeRelease(email: string): () => void {
+let holderSeq = 0
+function makeRelease(email: string, sessionId: string | null = null): () => void {
   let released = false
-  return () => {
+  const holder: OdHolder = { id: ++holderSeq, takenAt: Date.now(), sessionId, release: () => {} }
+  slotState(email).holders.push(holder)
+  const release = () => {
     if (released) return
     released = true
     const st = slotState(email)
+    st.holders = st.holders.filter(h => h.id !== holder.id)
     st.inFlight = Math.max(0, st.inFlight - 1)
     // Слот уходит ПРЯМО следующему в очереди, а не «в общий пул»: иначе проснувшиеся
     // разом увидят свободный слот и снова переполнят аккаунт.
@@ -177,9 +182,41 @@ function makeRelease(email: string): () => void {
     if (next) {
       if (next.timer) clearTimeout(next.timer)
       st.inFlight++
-      next.handoff(makeRelease(email))
+      next.handoff(makeRelease(email, next.sessionId))
     }
   }
+  holder.release = release
+  return release
+}
+
+/**
+ * 🔴 СТОРОЖ ЗАВИСШИХ СЛОТОВ (05.12.2026). С ~23:19Z все 48 слотов (6 аккаунтов по 8) оказались заняты
+ * без единого живого вызова под ними: соединений к поставщику у прокси ноль, завершений ноль, а каждый
+ * новый вызов ждал 30 с и получал 503. Слот, взятый и не отпущенный, не освободит никто, кроме нас,
+ * поэтому по таймеру слот старше `maxHoldMs` освобождается ПРИНУДИТЕЛЬНО, а в журнал пишется, чей он
+ * был и сколько держался — по этим записям видно, какой путь не отдаёт слот. Предел заведомо выше
+ * любого живого ответа: тишина в потоке режется на 120 с, заголовки на 180 с (замер 12.11).
+ * Возвращает освобождённые слоты. Чистая функция от времени: «сейчас» приходит параметром.
+ */
+export function sweepStuckOdSlots(
+  nowMs: number,
+  maxHoldMs: number,
+): Array<{ account: string; sessionId: string | null; heldMs: number }> {
+  const freed: Array<{ account: string; sessionId: string | null; heldMs: number }> = []
+  for (const [email, st] of slots) {
+    for (const h of [...st.holders]) {
+      const held = nowMs - h.takenAt
+      if (held > maxHoldMs) {
+        freed.push({ account: email, sessionId: h.sessionId, heldMs: held })
+        h.release()
+      }
+    }
+  }
+  return freed
+}
+export function odSlotMaxHoldMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.OD_SLOT_MAX_HOLD_MS ?? 20 * 60_000)
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 20 * 60_000
 }
 
 /**
@@ -193,7 +230,7 @@ export async function acquireOdSlot(
   const st = slotState(email)
   if (st.inFlight < odSlotCap()) {
     st.inFlight++
-    return makeRelease(email)
+    return makeRelease(email, meta.sessionId)
   }
   const maxWait = odQueueMaxWaitMs()
   return await new Promise<() => void>((resolve, reject) => {
@@ -710,7 +747,7 @@ async function serve(req: Request): Promise<Response> {
    * поставщика считает ЖИВЫЕ вызовы, поэтому отпускать раньше конца потока значило бы
    * снова выпустить одиннадцатого в ту же секунду.
    */
-  let releaseSlot: (() => void) | null = tryAcquireOdSlot(chosen.email)
+  let releaseSlot: (() => void) | null = tryAcquireOdSlot(chosen.email, sessionId)
   if (!releaseSlot) {
     const waitStarted = Date.now()
     try {
@@ -923,7 +960,26 @@ export function createOpenDesignDoorModule(): ProxyModule {
   const routes: RouteDefinition[] = [
     { method: 'POST', path: '/od/chat/completions', handler: (req) => serve(req) },
   ]
-  return { name: 'open-design-door', routes, init(c) { ctx = c } }
+  let sweeper: ReturnType<typeof setInterval> | null = null
+  return {
+    name: 'open-design-door', routes,
+    init(c) {
+      ctx = c
+      // Раз в минуту: слот, занятый дольше предела, освобождается принудительно и называется в журнале.
+      sweeper = setInterval(() => {
+        try {
+          for (const f of sweepStuckOdSlots(Date.now(), odSlotMaxHoldMs())) {
+            ctx.emit({
+              level: 'error', kind: EVENT.OD_SLOT_FORCED, sessionId: f.sessionId ?? undefined,
+              msg: `дверь OpenDesign: слот на ${f.account} держался ${Math.round(f.heldMs / 60000)} мин и освобождён принудительно (сессия ${f.sessionId ?? 'неизвестна'}) — вызов под ним не завершался`,
+            })
+          }
+        } catch { /* сторож — не условие работы двери */ }
+      }, 60_000)
+      ;(sweeper as any)?.unref?.()
+    },
+    cleanup() { if (sweeper) clearInterval(sweeper); sweeper = null },
+  }
 }
 
 /** Для испытаний: сброс пинов между проверками. */

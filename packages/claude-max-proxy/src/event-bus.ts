@@ -116,6 +116,8 @@ export type EventKind =
   | 'OD_SLOT_WAIT'
   /** Слот не дождались: отказ названный, с `retry-after`, а не 400 поставщика. */
   | 'OD_SLOT_TIMEOUT'
+  /** Слот держался дольше предела без завершения вызова — освобождён принудительно сторожем. */
+  | 'OD_SLOT_FORCED'
 
   // Go door (OpenCode Go orgs — provider layer, /go/*)
   | 'GO_REQUEST'
@@ -223,6 +225,7 @@ export const EVENT = {
   OD_ABORTED: 'OD_ABORTED',
   OD_SLOT_WAIT: 'OD_SLOT_WAIT',
   OD_SLOT_TIMEOUT: 'OD_SLOT_TIMEOUT',
+  OD_SLOT_FORCED: 'OD_SLOT_FORCED',
   GO_REQUEST: 'GO_REQUEST',
   GO_COMPLETE: 'GO_COMPLETE',
   GO_ERROR: 'GO_ERROR',

@@ -7,7 +7,7 @@
  */
 import { describe, test, expect, beforeEach } from 'bun:test'
 import {
-  tryAcquireOdSlot, acquireOdSlot, sweepStuckOdSlots, resetOdSlotsForTest, odSlotSnapshot, odSlotCap,
+  tryAcquireOdSlot, type ReleaseFn, acquireOdSlot, sweepStuckOdSlots, resetOdSlotsForTest, odSlotSnapshot, odSlotCap,
 } from '../src/modules/open-design-door.js'
 
 beforeEach(() => resetOdSlotsForTest())
@@ -59,5 +59,25 @@ describe('sweepStuckOdSlots', () => {
     expect(sweepStuckOdSlots(t0 + 19 * 60_000, 20 * 60_000)).toEqual([])
     expect(odSlotSnapshot().accounts['a@x']?.inFlight).toBe(1)
     expect(odSlotSnapshot().accounts['b@x']?.inFlight).toBe(1)
+  })
+
+  // Замечание владельца dsh (05.12, tg 101221): «20 минут» должно быть про ТИШИНУ, а не про возраст слота.
+  test('живой поток, который идёт дольше предела и присылает куски, слот не теряет', () => {
+    const t0 = Date.now()
+    const rel = tryAcquireOdSlot('a@x', 'long-live')! as ReleaseFn
+    // куски идут каждые 5 минут; между отметкой и сторожем меньше предела
+    const realNow = Date.now
+    for (const m of [5, 10, 15, 20, 25]) {
+      Date.now = () => t0 + m * 60_000
+      rel.touch?.()
+    }
+    Date.now = realNow
+    // 26 минут от взятия, но 1 минута от последнего куска
+    expect(sweepStuckOdSlots(t0 + 26 * 60_000, 20 * 60_000)).toEqual([])
+    expect(odSlotSnapshot().accounts['a@x']?.inFlight).toBe(1)
+    // замолчал на 21 минуту после последнего куска — тогда забирается
+    const freed = sweepStuckOdSlots(t0 + 25 * 60_000 + 21 * 60_000, 20 * 60_000)
+    expect(freed.length).toBe(1)
+    expect(freed[0]!.sessionId).toBe('long-live')
   })
 })

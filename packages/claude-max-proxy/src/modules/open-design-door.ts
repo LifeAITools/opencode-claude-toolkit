@@ -132,7 +132,7 @@ interface OdWaiter {
   timer: ReturnType<typeof setTimeout> | null
 }
 
-interface OdHolder { id: number; takenAt: number; sessionId: string | null; release: () => void }
+interface OdHolder { id: number; takenAt: number; lastActivityAt: number; sessionId: string | null; release: () => void }
 interface OdSlotState { inFlight: number; queue: OdWaiter[]; holders: OdHolder[] }
 const slots = new Map<string, OdSlotState>()
 
@@ -168,7 +168,8 @@ export function tryAcquireOdSlot(email: string, sessionId: string | null = null)
 let holderSeq = 0
 function makeRelease(email: string, sessionId: string | null = null): () => void {
   let released = false
-  const holder: OdHolder = { id: ++holderSeq, takenAt: Date.now(), sessionId, release: () => {} }
+  const now0 = Date.now()
+  const holder: OdHolder = { id: ++holderSeq, takenAt: now0, lastActivityAt: now0, sessionId, release: () => {} }
   slotState(email).holders.push(holder)
   const release = () => {
     if (released) return
@@ -186,8 +187,12 @@ function makeRelease(email: string, sessionId: string | null = null): () => void
     }
   }
   holder.release = release
+  // Живой поток отмечает активность: «20 минут» — это тишина, а не возраст слота (замечание владельца
+  // dsh, 05.12): длинный вывод или долгое рассуждение с кусками не должны терять слот посреди выдачи.
+  ;(release as ReleaseFn).touch = () => { holder.lastActivityAt = Date.now() }
   return release
 }
+export type ReleaseFn = (() => void) & { touch?: () => void }
 
 /**
  * 🔴 СТОРОЖ ЗАВИСШИХ СЛОТОВ (05.12.2026). С ~23:19Z все 48 слотов (6 аккаунтов по 8) оказались заняты
@@ -206,7 +211,8 @@ export function sweepStuckOdSlots(
   for (const [email, st] of slots) {
     for (const h of [...st.holders]) {
       const held = nowMs - h.takenAt
-      if (held > maxHoldMs) {
+      const quiet = nowMs - h.lastActivityAt
+      if (quiet > maxHoldMs) {
         freed.push({ account: email, sessionId: h.sessionId, heldMs: held })
         h.release()
       }
@@ -838,6 +844,7 @@ async function serve(req: Request): Promise<Response> {
   }
 
   clearTimeout(headersTimer)
+  ;(releaseSlot as ReleaseFn | null)?.touch?.()
   rec.timing.ttfb_ms = Date.now() - t0
   rec.response.status = upstream.status
   const respHeaders = redactHeaders(upstream.headers)
@@ -921,6 +928,7 @@ async function serve(req: Request): Promise<Response> {
         }
         if (value) {
           if (arrivals.length < 2000) arrivals.push(Date.now())
+          ;(releaseSlot as ReleaseFn | null)?.touch?.()
           if (keptBytes < STREAM_CAP_BYTES) {
             kept += decoder.decode(value, { stream: true })
             keptBytes += value.byteLength

@@ -36,6 +36,7 @@ import {
   applyCompactResults,
   applyChatHintResults,
   applyBlockResults,
+  applyToolInputResults,
   writeThoughtFile,
 } from './hook-listener'
 import { startQuotaWatcher, type QuotaWatcherHandle } from './quota-watcher'
@@ -1410,6 +1411,8 @@ export default {
           const results = await signalWireEngine.evaluateHook(event)
           if (results.length > 0) {
             const blockReason = applyBlockResults(results, output ?? { args: {} }, input?.tool)
+            // Подмена входа — ТОЛЬКО то, что вернул сервер (adapter-never-decides); после блока не применяется.
+            const inputSet = output ? applyToolInputResults(results, output) : 0
             logStep('HOOK_FIRED', {
               hook: 'tool.execute.before',
               tool: input?.tool,
@@ -1417,6 +1420,7 @@ export default {
               matched: results.length,
               blocked: Boolean(blockReason),
               blockReason: blockReason ?? undefined,
+              toolInputSet: inputSet,
             })
           }
         } catch (e: any) {

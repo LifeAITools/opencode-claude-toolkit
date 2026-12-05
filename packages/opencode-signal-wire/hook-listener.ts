@@ -127,7 +127,13 @@ export function normalizeToolBefore(
     payload: {
       tool: input.tool,
       callID: input.callID,
-      args: output.args,
+      // 🔴 ДВЕ ФОРМЫ ОДНОГО ВХОДА (задача 2d98d375): плоские поля — как читают прежние правила, и
+      // `toolInput` — форма живого хука Claude Code, из которой ядро строит подмену входа
+      // (`tool_input_set` без неё отвечает «no-tool-input»). Копия, а не ссылка: подмена не должна
+      // менять событие, которое уже ушло на вычисление.
+      args: output.args && typeof output.args === 'object' && !Array.isArray(output.args)
+        ? { ...(output.args as Record<string, unknown>), toolInput: { ...(output.args as Record<string, unknown>) } }
+        : output.args,
       // Match payload.tool conventions used by other consumers (wake/legacy):
       // some rule matchers may key off `payload.toolName`.
       toolName: input.tool,
@@ -496,6 +502,41 @@ export function applyBlockResults(
     }
   }
   return null
+}
+
+/**
+ * Подмена входа инструмента ПО СЛОВУ СЕРВЕРА (задача 2d98d375, 05.12.2026).
+ *
+ * Ядро возвращает `type:'tool_input_set'` с `updatedInput` — входом вызова ЦЕЛИКОМ с дописанными
+ * полями (подвал письма и меню — два правила, каждое отдаёт свой объект). Адаптер ничего не
+ * решает и не выдумывает: кладёт ровно то, что вернул сервер; нет `updatedInput` (пропуск с
+ * причиной `toolInputSkipped`, неуспех, не объект) — вход НЕ трогается. Результаты склеиваются
+ * объединением по порядку; поля, которых сервер не называл, остаются как были у агента.
+ *
+ * Блокировка сильнее: после `applyBlockResults` вход уже заменён пустым — подменять нечего, и
+ * этот вызов вернёт 0 (иначе подвал воскресил бы вход, который запретили).
+ *
+ * Возвращает число применённых результатов.
+ */
+export function applyToolInputResults(
+  results: EmitResult[],
+  output: { args: unknown },
+): number {
+  if (results.some(r => r.type === 'block' && r.blocked === true)) return 0
+  let merged: Record<string, unknown> | null = null
+  let applied = 0
+  for (const r of results) {
+    if (r.type !== 'tool_input_set' || r.success !== true) continue
+    const u = (r as { updatedInput?: unknown }).updatedInput
+    if (!u || typeof u !== 'object' || Array.isArray(u)) continue
+    merged = { ...(merged ?? {}), ...(u as Record<string, unknown>) }
+    applied++
+  }
+  if (merged === null) return 0
+  const base = output.args && typeof output.args === 'object' && !Array.isArray(output.args)
+    ? (output.args as Record<string, unknown>) : {}
+  output.args = { ...base, ...merged }
+  return applied
 }
 
 /**

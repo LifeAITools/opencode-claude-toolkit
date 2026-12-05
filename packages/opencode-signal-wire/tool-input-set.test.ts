@@ -74,3 +74,39 @@ describe('normalizeToolBefore — вход в двух формах', () => {
     expect(out.args).toEqual({ text: 'x', threadId: 1 })
   })
 })
+
+describe('runtimeMeta на tool.execute.before — то, чего ждёт правило подвала', () => {
+  // Правило подвала (ядро) молчит намеренно без измеренного contextPercent и названной model.
+  // Контракт адаптера: на событии tool.before эти поля ЕСТЬ, когда состояние уже измерено, и их
+  // НЕТ (а не 0 и не «unknown»), пока оно не измерено.
+  const { mkdtempSync, writeFileSync } = require('node:fs') as typeof import('node:fs')
+  const { tmpdir } = require('node:os') as typeof import('node:os')
+  const { join } = require('node:path') as typeof import('node:path')
+  process.env.SW_EXEC_OFF = '1'
+  const dir = mkdtempSync(join(tmpdir(), 'oc-tool-meta-'))
+  const rulesPath = join(dir, 'rules.json')
+  writeFileSync(rulesPath, JSON.stringify({ rules: [] }))
+
+  test('измерено: model и contextPercent попадают в событие tool.before', async () => {
+    const { SignalWire } = await import('./signal-wire')
+    const { normalizeToolBefore } = await import('./hook-listener')
+    const sw = new SignalWire({ serverUrl: 'http://127.0.0.1:0', sessionId: 'ses_meta', rulesPath, platform: 'opencode' })
+    sw.trackModel('claude-opus-5-5')
+    ;(sw as any).lastContextWindow = 1_000_000
+    sw.trackTokens({ inputTokens: 310_000 })
+    const ev = normalizeToolBefore({ tool: 'telegram-surface_tg_send', sessionID: 'ses_meta', callID: 'c' }, { args: { text: 'x' } })
+    await sw.evaluateHook(ev)
+    expect((ev.runtimeMeta as any).model).toBe('claude-opus-5-5')
+    expect((ev.runtimeMeta as any).contextPercent).toBe(31)
+  })
+
+  test('не измерено: полей contextPercent и model нет вовсе, а не 0', async () => {
+    const { SignalWire } = await import('./signal-wire')
+    const { normalizeToolBefore } = await import('./hook-listener')
+    const sw = new SignalWire({ serverUrl: 'http://127.0.0.1:0', sessionId: 'ses_meta2', rulesPath, platform: 'opencode' })
+    const ev = normalizeToolBefore({ tool: 'telegram-surface_tg_send', sessionID: 'ses_meta2', callID: 'c' }, { args: { text: 'x' } })
+    await sw.evaluateHook(ev)
+    expect('contextPercent' in (ev.runtimeMeta as any)).toBe(false)
+    expect('model' in (ev.runtimeMeta as any)).toBe(false)
+  })
+})

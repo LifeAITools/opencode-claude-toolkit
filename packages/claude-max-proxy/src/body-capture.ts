@@ -105,11 +105,12 @@ function redactHeaders(h: Record<string, string>): Record<string, string> {
   return out
 }
 
-/** Periodic TTL sweep — deletes files older than CAPTURE_TTL_HOURS. Runs every 30min. */
+/** Periodic TTL + size-cap sweep. Interval is SWEEP_INTERVAL_MS: at ~20 MB/min of dumps a 30-min pass let the dir reach 1.3 GB against a 500 MB cap (measured 06.12.2026), so the cap is only as hard as the pass is frequent. */
+export const SWEEP_INTERVAL_MS = 60 * 1000
 export function startCaptureCleanup(): () => void {
   if (!captureEnabled()) return () => {}
   ensureDir(captureDir())
-  const sweepIntervalMs = 30 * 60 * 1000
+  const sweepIntervalMs = SWEEP_INTERVAL_MS
   const ttlMs = CAPTURE_TTL_HOURS * 60 * 60 * 1000
 
   const capBytes = CAPTURE_MAX_MB > 0 ? CAPTURE_MAX_MB * 1024 * 1024 : 0

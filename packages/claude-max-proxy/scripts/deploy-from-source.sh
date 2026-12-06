@@ -243,8 +243,11 @@ RestartSec=2
 # (the 20.09 cause was already unrecoverable three days later). systemd hands the verdict
 # to ExecStopPost; we append it to OUR log, where the reader of the outage will look.
 ExecStopPost=/bin/sh -c 'echo "\$(date -u +%%H:%%M:%%S) INFO  PROXY_EXITED           result=\$SERVICE_RESULT code=\$EXIT_CODE status=\$EXIT_STATUS" >> $HOME/.claude/claude-max-proxy.log'
-StandardOutput=append:$HOME/.claude/claude-max-proxy.log
-StandardError=append:$HOME/.claude/claude-max-proxy.log
+# stdout/stderr -> journal, NOT the log file: the in-process rotator (logger.ts) renames and gzips that file,
+# and an append: stream from systemd keeps the OLD inode open forever (06.12.2026: 500 MB deleted-but-held,
+# 4 fds). One owner per file: the proxy writes claude-max-proxy.log itself; ExecStopPost appends by path.
+StandardOutput=journal
+StandardError=journal
 Environment=LOG_LEVEL=info
 Environment=LOG_FORMAT=both
 # Dump retention = 24h (proxy body-capture + SDK body-dumps).

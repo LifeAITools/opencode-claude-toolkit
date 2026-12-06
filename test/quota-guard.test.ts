@@ -94,6 +94,23 @@ describe('quota guard (e2e via handleRequest, guard enabled by fixture at 0.95)'
     await c.stop()
   })
 
+  // Справка для карточки человеку: «аккаунт у линии» (прогноз) и «этот ход отбит» (факт) — разные
+  // ответы, и различает их lastRefusedAt (запрос vibe-telegram-mcp-service-owner, 06.12.2026).
+  test('lastRefusedAt is null until the guard actually refuses a turn of THIS session, then holds the time', async () => {
+    const c = mkClient(0.97)
+    await prime(c, 'qg-refused-at')
+    expect(c.quotaHoldFor('qg-refused-at').holding).toBe(true)
+    expect(c.quotaHoldFor('qg-refused-at').lastRefusedAt).toBeNull()
+    const before = Date.now()
+    const r = await c.handleRequest(body('second'), {}, { sessionId: 'qg-refused-at' })
+    expect(r.status).toBe(400)
+    const at = c.quotaHoldFor('qg-refused-at').lastRefusedAt
+    expect(at).not.toBeNull()
+    expect(at as number).toBeGreaterThanOrEqual(before)
+    expect(c.quotaHoldFor('qg-other-session').lastRefusedAt).toBeNull()
+    await c.stop()
+  })
+
   // 🔴 Замер 26.09.2026 (b86b8146): отказ «95%, сброс в 21:10» пришёл через
   // минуту ПОСЛЕ сброса — сторож верил числу окна, которого уже не было.
   test('after the window reset time the old reading no longer holds turns', async () => {

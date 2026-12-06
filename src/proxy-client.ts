@@ -672,6 +672,10 @@ export class ProxyClient {
   private readonly orgRotateConsent: Set<string> = new Set()
   /** Per-session org actually served by Anthropic (response header evidence). */
   private readonly lastServedOrg: Map<string, string> = new Map()
+  /** Когда сторож запаса в последний раз ОТБИЛ настоящий ход этой сессии (мс). Только отказ,
+   *  а не прогноз: по нему читатель отличает «аккаунт у линии» от «этот ход уже отбит».
+   *  Память процесса — после перезапуска прокси пусто, и это честнее выдуманного времени. */
+  private readonly lastQuotaRefusalAt: Map<string, number> = new Map()
   /** Last rate-limit reading PER ACCOUNT, keyed by the org Anthropic named as
    *  the server of that response.
    *
@@ -1499,6 +1503,9 @@ export class ProxyClient {
     resetInSec: number | null
     resetAt7d: number | null
     enabled: boolean
+    /** Время (мс) последнего ОТКАЗА сторожа запаса этой сессии; null — не отбивал с запуска
+     *  прокси (после перезапуска память пуста: null значит «не знаю», а не «ни разу»). */
+    lastRefusedAt: number | null
   } {
     const qGuard = loadKeepaliveConfig().quotaGuard
     const orgId = this.lastServedOrg.get(sessionId)
@@ -1520,6 +1527,7 @@ export class ProxyClient {
       resetInSec: resetAt ? Math.max(0, Math.round((resetAt * 1000 - now) / 1000)) : null,
       resetAt7d: reading?.resetAt7d ?? null,
       enabled: qGuard.enabled,
+      lastRefusedAt: this.lastQuotaRefusalAt.get(sessionId) ?? null,
     }
   }
 
@@ -2648,6 +2656,7 @@ export class ProxyClient {
           const resetLocal = resetAt
             ? new Date(resetAt * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
             : null
+          this.lastQuotaRefusalAt.set(sessionId, Date.now())
           this.events.emit({
             level: 'error',
             kind: 'QUOTA_GUARD_BLOCKED',

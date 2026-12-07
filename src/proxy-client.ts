@@ -4003,6 +4003,7 @@ export class ProxyClient {
         status?: number
         resetAt?: number | null     // epoch SECONDS (Anthropic convention) — engine multiplies by 1000
         retryAfterSec?: number | null
+        quotaEvidence?: { source: string; util5h: number | null; reset5hAt: number | null; util7d: number | null; reset7dAt: number | null }
       } = new Error(`HTTP ${response.status}: ${text.slice(0, 200)}`)
       err.status = response.status
       if (response.status === 401) this.credentials.invalidate()
@@ -4019,6 +4020,12 @@ export class ProxyClient {
         // took another 429 per session, and only then let the lineages go.
         err.resetAt = quotaReturnsAtSec(rl, Date.now() / 1000)
         err.retryAfterSec = rl.retryAfter
+        // Откуда взялся срок и что лежало в окнах — уходит в событие о снятии прогрева.
+        err.quotaEvidence = {
+          source: quotaReturnsSource(rl, Date.now() / 1000),
+          util5h: rl.utilization5h ?? null, reset5hAt: rl.resetAt ?? null,
+          util7d: rl.utilization7d ?? null, reset7dAt: rl.resetAt7d ?? null,
+        }
         this.events.emit({
           level: 'error',
           kind: 'UPSTREAM_RATE_LIMITED',
@@ -4788,6 +4795,24 @@ export function quotaReturnsAtSec(
   if (rl.retryAfter && rl.retryAfter > 0) candidates.push(Math.ceil(nowSec + rl.retryAfter))
   if (candidates.length > 0) return Math.max(...candidates)
   return rl.resetAt ?? null
+}
+
+/**
+ * Какое показание решило, когда вернётся запас (для журнала снятий прогрева). Решение берёт
+ * `quotaReturnsAtSec`; это — его ИМЯ: без него разбор «почему снят прогрев» упирался в голое
+ * число (07.12.2026: 17 сессий берёзовской, срок 5,9 мин против кэша 31,5 мин — и нечем было
+ * проверить, какое окно и какой заголовок дали эти 5,9 минут).
+ */
+export function quotaReturnsSource(
+  rl: Pick<RateLimitSnapshot, 'resetAt' | 'resetAt7d' | 'utilization5h' | 'utilization7d' | 'retryAfter'>,
+  nowSec: number,
+): 'retry_after' | 'window_5h' | 'window_7d' | 'fallback_5h_reset' | 'none' {
+  const at = quotaReturnsAtSec(rl, nowSec)
+  if (at === null) return 'none'
+  if (rl.retryAfter && rl.retryAfter > 0 && Math.ceil(nowSec + rl.retryAfter) === at) return 'retry_after'
+  if ((rl.utilization7d ?? 0) >= 1 && rl.resetAt7d && rl.resetAt7d === at) return 'window_7d'
+  if ((rl.utilization5h ?? 0) >= 1 && rl.resetAt && rl.resetAt === at) return 'window_5h'
+  return 'fallback_5h_reset'
 }
 
 export function parseRateLimitHeaders(headers: Headers): RateLimitSnapshot {

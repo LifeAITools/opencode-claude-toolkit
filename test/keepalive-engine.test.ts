@@ -1504,6 +1504,42 @@ describe('KeepaliveEngine public API', () => {
     e.stop()  // cleanup
   })
 
+  // 07.12.2026: журнал снятия обязан нести ИСТОЧНИК срока и показания окон (17 сессий берёзовской
+  // нечем было проверить: срок 5,9 мин против кэша 31,5 мин, а прогрев всё-таки снят).
+  test('снятие по 429 несёт источник срока и показания окон', () => {
+    let info: { reason: string; detail?: Record<string, number> } | null = null
+    const e = mkEngine({ minTokens: 100, onDisarmed: (i) => { info = i } })
+    e.notifyRealRequestStart('m', { messages: [] }, {})
+    e.notifyRealRequestComplete({ inputTokens: 5000, outputTokens: 1 })
+    e._setCacheWrittenAt(Date.now() - 240_000)
+    const entry = Array.from(e._registry.values())[0]!
+    e._testHandleQuotaRateLimit(entry, {
+      resetAt: Math.floor((Date.now() + 600_000) / 1000), retryAfterSec: null,
+      quotaEvidence: { source: 'window_7d', util5h: 0.12, reset5hAt: Math.floor((Date.now() + 100_000) / 1000), util7d: 1, reset7dAt: Math.floor((Date.now() + 600_000) / 1000) },
+    })
+    const d = (info as { detail?: Record<string, number> } | null)?.detail
+    expect(d?.sourceCode).toBe(3)                 // window_7d
+    expect(d?.util5h).toBeCloseTo(0.12, 5)
+    expect(d?.util7d).toBe(1)
+    expect(d?.reset7dInMs).toBeGreaterThan(9 * 60_000)
+    expect(d?.reset5hInMs).toBeLessThan(2 * 60_000)
+  })
+
+  // Пропорция случая берёзовской 07.12 (кэш жив ещё ~31 мин, запас вернётся через ~6 мин, т.е.
+  // срок возврата в 5 раз КОРОЧЕ жизни кэша): прогрев обязан встать на ПАУЗУ, а не сниматься.
+  // У тест-двигателя TTL 5 мин, поэтому масштаб другой (кэш ~4 мин, возврат ~50 с), а отношение то же.
+  test('срок возврата в 5 раз короче жизни кэша → ПАУЗА, снятия нет (закрепляет верность сравнения)', () => {
+    let disarm: string | null = null
+    const e = mkEngine({ minTokens: 100, onDisarmed: (i) => { disarm = i.reason } })
+    e.notifyRealRequestStart('m', { messages: [] }, {})
+    e.notifyRealRequestComplete({ inputTokens: 5000, outputTokens: 1 })
+    e._setCacheWrittenAt(Date.now() - 30_000)         // TTL 300 с, кэш ещё жив ~255 с (с запасом 15 с)
+    const entry = Array.from(e._registry.values())[0]!
+    e._testHandleQuotaRateLimit(entry, { resetAt: Math.floor((Date.now() + 50_000) / 1000), retryAfterSec: null })  // возврат через ~50 с
+    expect(e._quotaPauseTimer).not.toBeNull()
+    expect(disarm).toBeNull()
+  })
+
   test('429 with quota outliving cache → DISARM (no pause, reason="quota_outlives_cache")', () => {
     // Cache 4min old (240s in, 300s TTL → 60s left, minus 15s margin = 45s).
     // Reset is 600s away → cache dies LONG before quota recovers.

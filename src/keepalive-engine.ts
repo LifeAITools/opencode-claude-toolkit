@@ -2338,7 +2338,7 @@ export class KeepaliveEngine {
    */
   private handleQuotaRateLimit(
     entry: { body: string; headers: Record<string, string>; model: string; inputTokens: number; lineageKey: string },
-    err: { resetAt?: number | null; retryAfterSec?: number | null },
+    err: { resetAt?: number | null; retryAfterSec?: number | null; quotaEvidence?: { source: string; util5h: number | null; reset5hAt: number | null; util7d: number | null; reset7dAt: number | null } },
   ): void {
     const now = Date.now()
 
@@ -2369,11 +2369,22 @@ export class KeepaliveEngine {
     if (cacheDiesAt < resetAtMs) {
       // Cache won't survive — disarm now, save the cold cache_write that would
       // happen on next fire after reset.
-      const decision = {
+      const ev = err.quotaEvidence
+      const decision: Record<string, number> = {
         cacheDiesInMs: cacheDiesAt - now,
         quotaResetsInMs: waitMs,
         gapMs: resetAtMs - cacheDiesAt,
         cacheTtlMs: this.cacheTtlMs,
+        // 🔴 ЧЕМ ПОДКРЕПЛЕНО РЕШЕНИЕ (07.12.2026): без показаний окон срок был голым числом, и по
+        // нему нельзя было сказать, прав ли прогрев. Числа, не строки: detail — Record<string, number>.
+        ...(ev ? {
+          sourceCode: ({ retry_after: 1, window_5h: 2, window_7d: 3, fallback_5h_reset: 4, none: 0 } as Record<string, number>)[ev.source] ?? -1,
+          ...(ev.util5h !== null ? { util5h: ev.util5h } : {}),
+          ...(ev.reset5hAt !== null ? { reset5hInMs: ev.reset5hAt * 1000 - now } : {}),
+          ...(ev.util7d !== null ? { util7d: ev.util7d } : {}),
+          ...(ev.reset7dAt !== null ? { reset7dInMs: ev.reset7dAt * 1000 - now } : {}),
+        } : {}),
+        ...(err.retryAfterSec ? { retryAfterSec: err.retryAfterSec } : {}),
       }
       this.logClearDiag('quota_outlives_cache', decision)
       this.clearRegistry()

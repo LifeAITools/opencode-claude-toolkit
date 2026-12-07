@@ -101,3 +101,25 @@ describe('время возврата запаса — по окну, котор
     c.stop()
   })
 })
+
+// ── 07.12.2026: журнал снятий прогрева обязан называть ИСТОЧНИК срока и показания окон.
+// Без них 17 сессий берёзовской (срок 5,9 мин против кэша 31,5 мин) нечем было проверить.
+import { quotaReturnsSource } from '../src/proxy-client.js'
+describe('quotaReturnsSource — какое показание решило срок возврата', () => {
+  const now = 1_000_000
+  test('окно 5ч на пределе — источник window_5h', () => {
+    expect(quotaReturnsSource({ resetAt: now + 300, resetAt7d: now + 9e5, utilization5h: 1, utilization7d: 0.4, retryAfter: null }, now)).toBe('window_5h')
+  })
+  test('неделя на пределе — источник window_7d, а не 5ч', () => {
+    expect(quotaReturnsSource({ resetAt: now + 300, resetAt7d: now + 9e5, utilization5h: 0.12, utilization7d: 1, retryAfter: null }, now)).toBe('window_7d')
+  })
+  test('retry-after самый поздний — источник retry_after', () => {
+    expect(quotaReturnsSource({ resetAt: now + 300, resetAt7d: null, utilization5h: 1, utilization7d: 0.4, retryAfter: 5000 }, now)).toBe('retry_after')
+  })
+  test('ни одно окно не на пределе и retry-after нет — запасной сброс 5ч (как у берёзовской 07.12)', () => {
+    expect(quotaReturnsSource({ resetAt: now + 351, resetAt7d: now + 9e5, utilization5h: 0.96, utilization7d: 0.9, retryAfter: null }, now)).toBe('fallback_5h_reset')
+  })
+  test('нет вообще ничего — none', () => {
+    expect(quotaReturnsSource({ resetAt: null, resetAt7d: null, utilization5h: null, utilization7d: null, retryAfter: null }, now)).toBe('none')
+  })
+})

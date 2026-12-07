@@ -2101,12 +2101,22 @@ export class ProxyClient {
 
   /** Org surface snapshot for /admin/orgs — tokens redacted. */
   orgSurface(): {
-    orgs: Array<{ orgId: string; orgName?: string; accountEmail?: string; expiresAt: number | null; hasRefreshToken: boolean; capturedAt: number; lastVerifiedAt?: number }>
+    orgs: Array<{ orgId: string; orgName?: string; accountEmail?: string; expiresAt: number | null; hasRefreshToken: boolean; capturedAt: number; lastVerifiedAt?: number
+      /** Собственный замер запаса ЭТОГО прокси (справочный вызов раз в час или заголовки ходов) —
+       *  тот, по которому выбирается организация. Витрина берёт из двух источников свежее. */
+      usage?: { measuredAt: number; exhausted: boolean; windows: Array<{ name: string; util: number | null; resetAt: number | null }> } }>
     sessions: Array<{ sessionId: string; pinnedOrg: string | null; servedOrg: string | null }>
   } {
     const orgs = this.orgVault.list().map(e => ({
       orgId: e.orgId, orgName: e.orgName, accountEmail: e.accountEmail, expiresAt: e.expiresAt,
       hasRefreshToken: !!e.refreshToken, capturedAt: e.capturedAt, lastVerifiedAt: e.lastVerifiedAt,
+      ...(this.orgUsage.get(e.orgId)
+        ? { usage: {
+            measuredAt: this.orgUsage.get(e.orgId)!.measuredAt,
+            exhausted: this.orgUsage.get(e.orgId)!.exhausted === true,
+            windows: this.orgUsage.get(e.orgId)!.windows.map(w => ({ name: w.name, util: w.util, resetAt: w.resetAt })),
+          } }
+        : {}),
     }))
     const ids = new Set<string>([...this.sessionPins.keys(), ...this.lastServedOrg.keys()])
     const sessions = [...ids].map(sid => ({

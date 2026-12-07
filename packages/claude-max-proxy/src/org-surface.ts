@@ -84,13 +84,50 @@ export function enrichOrgSurface<T extends OrgSurface>(
   const orgs: OrgSurfaceOrg[] = surface.orgs.map((o) => {
     seen.add(o.orgId)
     const row = roster.get(o.orgId)
-    return withAge(row ? { ...o, ...row } : o, nowMs)
+    return withAge(applyLiveUsage(row ? { ...o, ...row } : o), nowMs)
   })
   for (const [orgId, row] of roster) {
     if (seen.has(orgId)) continue
     orgs.push(withAge(row as OrgSurfaceOrg, nowMs))
   }
   return { ...surface, orgs }
+}
+
+/**
+ * 🔴 ДВА ИСТОЧНИКА ОКОН, И ВИТРИНА ОБЯЗАНА БРАТЬ СВЕЖЕЕ (слово фаундера 07.12.2026: «откуда у нас
+ * были старые замеры… это надо починить»). Файл замеров сторожа (`roster`) обновляется только
+ * заголовками настоящих ходов, поэтому у организации без ходов он замирает на последнем ходе
+ * (relishev и elisevruslan показывали 58% и 75% недели с 05.12, когда собственный замер прокси
+ * по `/api/oauth/usage` уже час как говорил 100%). Выбор организации читал собственный замер и
+ * был прав, а витрина — файл и врала. Теперь, если собственный замер прокси (`usage`) новее
+ * окон строки, окна и признак «исчерпана» берутся из него, а источник назван.
+ * Своего замера нет или он старее — строка не тронута.
+ */
+export function applyLiveUsage(o: OrgSurfaceOrg): OrgSurfaceOrg {
+  const u = o.usage as
+    | { measuredAt: number; exhausted: boolean; windows: Array<{ name: string; util: number | null; resetAt: number | null }> }
+    | undefined
+  if (!u || !Number.isFinite(u.measuredAt) || !Array.isArray(u.windows) || u.windows.length === 0) return o
+  const rowAt = typeof o.windowsAt === 'string' ? Date.parse(o.windowsAt) : NaN
+  if (Number.isFinite(rowAt) && rowAt >= u.measuredAt) return o
+  const w5 = u.windows.find((w) => w.name === '5h')
+  const w7 = u.windows.find((w) => w.name === 'week')
+  const iso = (ms: number | null | undefined) => (typeof ms === 'number' ? new Date(ms).toISOString() : null)
+  const out: OrgSurfaceOrg = {
+    ...o,
+    windowsSource: 'measured',
+    windowsSourceDetail: 'proxy-usage-poll',
+    windowsAt: new Date(u.measuredAt).toISOString(),
+    util5h: w5?.util ?? null,
+    util7d: w7?.util ?? null,
+    reset5hAt: iso(w5?.resetAt),
+    reset7dAt: iso(w7?.resetAt),
+  }
+  if (u.exhausted && o.status !== 'token_expired') {
+    out.status = 'exhausted'
+    out.level = 'critical'
+  }
+  return out
 }
 
 /**

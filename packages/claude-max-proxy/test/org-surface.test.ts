@@ -95,3 +95,53 @@ describe('enrichOrgSurface — roster overlay (S1/D1)', () => {
     expect(enrichOrgSurface(surface(), roster).sessions).toEqual(surface().sessions)
   })
 })
+
+// 🔴 Слово фаундера 07.12.2026: витрина показывала неделю 58%/75% по замеру двухдневной давности,
+// пока собственный замер прокси (справочный вызов) час как говорил 100%. Витрина берёт свежее.
+describe('enrichOrgSurface — собственный замер прокси новее файла сторожа', () => {
+  const at = (iso: string) => Date.parse(iso)
+  const windows = (u5: number, u7: number) => [
+    { name: '5h', util: u5, resetAt: null },
+    { name: 'week', util: u7, resetAt: at('2026-12-10T20:00:00Z') },
+  ]
+
+  test('замер прокси новее окон строки — окна и источник берутся из него', () => {
+    const s = surface()
+    ;(s.orgs[0] as any).usage = { measuredAt: at('2026-12-07T08:00:00Z'), exhausted: false, windows: windows(0, 1) }
+    const roster = indexRoster([
+      { orgId: ORG_A, status: 'active', windowsSource: 'carried', windowsAt: '2026-12-05T09:55:15Z', util5h: 0, util7d: 0.58 },
+    ])
+    const a = enrichOrgSurface(s, roster, at('2026-12-07T08:30:00Z')).orgs.find((o) => o.orgId === ORG_A)!
+    expect(a.util7d).toBe(1)
+    expect(a.windowsSource).toBe('measured')
+    expect(a.windowsAt).toBe('2026-12-07T08:00:00.000Z')
+    expect(a.windowsAgeSec).toBe(1800)
+    expect(a.windowsStale).toBe(false)
+    expect(a.reset7dAt).toBe('2026-12-10T20:00:00.000Z')
+  })
+
+  test('замер прокси СТАРШЕ окон строки — строка не тронута', () => {
+    const s = surface()
+    ;(s.orgs[0] as any).usage = { measuredAt: at('2026-12-05T01:00:00Z'), exhausted: false, windows: windows(0, 0.1) }
+    const roster = indexRoster([
+      { orgId: ORG_A, status: 'active', windowsSource: 'measured', windowsAt: '2026-12-07T08:00:00Z', util5h: 0.4, util7d: 0.6 },
+    ])
+    const a = enrichOrgSurface(s, roster, at('2026-12-07T08:30:00Z')).orgs.find((o) => o.orgId === ORG_A)!
+    expect(a.util7d).toBe(0.6)
+  })
+
+  test('поставщик уже отказал (exhausted) — витрина говорит «исчерпана», а не «active»', () => {
+    const s = surface()
+    ;(s.orgs[0] as any).usage = { measuredAt: at('2026-12-07T08:00:00Z'), exhausted: true, windows: windows(0.1, 0.99) }
+    const roster = indexRoster([{ orgId: ORG_A, status: 'active', windowsAt: '2026-12-05T09:55:15Z', util7d: 0.58 }])
+    const a = enrichOrgSurface(s, roster, at('2026-12-07T08:30:00Z')).orgs.find((o) => o.orgId === ORG_A)!
+    expect(a.status).toBe('exhausted')
+    expect(a.level).toBe('critical')
+  })
+
+  test('своего замера нет — строка не тронута', () => {
+    const roster = indexRoster([{ orgId: ORG_A, status: 'active', windowsAt: '2026-12-05T09:55:15Z', util7d: 0.58 }])
+    const a = enrichOrgSurface(surface(), roster, at('2026-12-07T08:30:00Z')).orgs.find((o) => o.orgId === ORG_A)!
+    expect(a.util7d).toBe(0.58)
+  })
+})

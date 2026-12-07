@@ -1,0 +1,1 @@
+{"write-guard":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"python3 /tmp/agy-hook-probe/guard.py","timeout":10}]}]}}

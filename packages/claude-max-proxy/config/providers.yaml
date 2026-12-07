@@ -98,6 +98,14 @@ providers:
       # фаундер прислал отдельно, сохранён рядом как open-design-6-founder.key.
       - email: hello@uniclowd.com
         key_env: OPEN_DESIGN_API_KEY_6
+      # Седьмая организация (07.12.2026): вход устройством дал аккаунт elisevruslan@gmail.com
+      # (accountId jyvoy1lrl0a0xxsh2v2bvzcc, workspace yys19uvkj4dxuq23xy66m65a, план go,
+      # неделя 0/150000), контрольный ключ — ~/.secrets/open-design-control-7.json. В производство
+      # взят ключ ИЗ САМОГО ВХОДА (runtimeKey → ~/.secrets/open-design-7.key, владелец доказан
+      # выдачей); ключ, который фаундер прислал отдельно, сохранён рядом как
+      # open-design-7-founder.key — он ДРУГОЙ строкой, принадлежность без счётчика не доказана.
+      - email: elisevruslan@gmail.com
+        key_env: OPEN_DESIGN_API_KEY_7
     models:
       - deepseek-v4.1-flash-od
       - deepseek-v4.1-flash-eco-od

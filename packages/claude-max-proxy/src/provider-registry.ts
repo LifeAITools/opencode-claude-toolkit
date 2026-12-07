@@ -37,6 +37,15 @@ export interface ProviderDecl {
    * второго списка нет.
    */
   orgModels?: Array<{ org: string; name?: string; models: string[] }>
+  /**
+   * 🔴 МОЖНО ЛИ ПЕРЕСАЖИВАТЬ ЖИВУЮ СЕССИЮ НА ДРУГУЮ ОРГАНИЗАЦИЮ ЭТОГО ПРОВАЙДЕРА (слово фаундера
+   * 07.12.2026). Решает КЭШ ПОСТАВЩИКА: у Open Design он не привязан к организации (575 смен за
+   * 4 дня — кэш читался 100% до и после, замер 07.12), поэтому пересадка бесплатна. У Anthropic и
+   * OpenCode Go кэш принадлежит организации: пересадка = холодная перезапись всего контекста, и
+   * живую сессию туда-обратно не двигаем ни при каких условиях. Умолчание — `false`: провайдер,
+   * про который кэш не измерен, не пересаживается. Включается ТОЛЬКО замером, не догадкой.
+   */
+  sessionReseat?: boolean
 }
 
 export interface ModelPreference {
@@ -93,6 +102,7 @@ export function parseProviderRegistry(text: string): ProviderRegistry {
             .map((k: any) => ({ email: str(k?.email), keyEnv: str(k?.key_env) }))
             .filter((k: { email: string; keyEnv: string }) => k.email && k.keyEnv)
         : undefined,
+      sessionReseat: p.session_reseat === true,
       quota: p.quota && typeof p.quota === 'object' ? { adapter: str(p.quota.adapter), ...p.quota } : undefined,
       orgModels: Array.isArray(p.org_models)
         ? p.org_models.flatMap((o: any) => {
@@ -198,6 +208,11 @@ export function resolveModel(reg: ProviderRegistry, model: string): ResolvedPref
  * Переменная окружения с ключом конкретного аккаунта. `null` — аккаунт объявлен в квоте,
  * но ключа для него нет, и идти его именем нельзя: отказ, а не догадка о ключе соседа.
  */
+/** Можно ли пересаживать живую сессию провайдера на другую организацию. Нет записи — НЕЛЬЗЯ. */
+export function canReseatSession(reg: ProviderRegistry, provider: string): boolean {
+  return reg.providers.find(p => p.id === provider)?.sessionReseat === true
+}
+
 export function keyEnvFor(reg: ProviderRegistry, provider: string, email: string | null): string | null {
   if (!email) return null
   const p = reg.providers.find(x => x.id === provider)

@@ -26,7 +26,7 @@ import { homedir } from 'os'
 import type { ProxyModule, ModuleContext, RouteDefinition } from '../module.js'
 import { EVENT } from '../event-bus.js'
 import { readCallerSession, resolveSessionIdentity } from '../session-identity.js'
-import { loadProviderRegistry, keyEnvFor, type ProviderRegistry } from '../provider-registry.js'
+import { loadProviderRegistry, keyEnvFor, canReseatSession, type ProviderRegistry } from '../provider-registry.js'
 import { UNIFIED_QUOTA_JSON } from '../quota-unified.js'
 import { planPlacement, type PlacementOrg } from '../placement.js'
 import { recentRatesFromSamples } from '../placement-rates.js'
@@ -393,6 +393,29 @@ export function pickOpenDesignAccount(
   return { email: plan.org.name, keyEnv, why: plan.reason }
 }
 
+/**
+ * 🔴 ДЕРЖАТЬ ЛИ СЕССИЮ НА ЗАКРЕПЛЁННОМ АККАУНТЕ (слово фаундера 07.12.2026). Закрепление нужно ради
+ * кэша, а у Open Design кэш не привязан к организации (575 смен за 4 дня, кэш 100% до и после),
+ * значит держать сессию на кончившемся аккаунте незачем: она тратит его «в минус» (relishev −24
+ * кредита), хотя рядом свободные. Пересаживаем ТОЛЬКО когда одновременно: провайдеру разрешена
+ * пересадка (`session_reseat` в реестре), аккаунт назван в отчёте квоты и в нём `exhausted` или
+ * `absent`. Аккаунт, которого в отчёте нет вовсе, или со статусом «не прочитан», НЕ трогаем: нет
+ * знания — нет пересадки. Возвращает причину пересадки или `null` (держим).
+ */
+export function reseatReason(
+  pinnedEmail: string,
+  accounts: OdAccountView[],
+  reseatAllowed: boolean,
+): string | null {
+  if (!reseatAllowed) return null
+  const a = accounts.find(x => x.account === pinnedEmail)
+  if (!a) return null
+  const st = String(a.status ?? '').toLowerCase()
+  if (st === 'exhausted') return `аккаунт ${pinnedEmail} исчерпан`
+  if (st === 'absent') return `у аккаунта ${pinnedEmail} нет подписки`
+  return null
+}
+
 /** `deepseek-v4.1-flash-od` → `deepseek-v4.1-flash` (суффикс — наш, у поставщика его нет). */
 export function upstreamModel(model: string): string {
   return model.endsWith('-od') ? model.slice(0, -3) : model
@@ -737,7 +760,18 @@ async function serve(req: Request): Promise<Response> {
     const p = pins.get(sessionId)
     if (p && Date.now() - p.at < PIN_TTL_MS) {
       const envName = keyByEmail(p.email)
-      if (envName) { chosen = { email: p.email, keyEnv: envName, why: 'pin' }; pinned = true }
+      const why = reseatReason(p.email, accountsFromQuota(), canReseatSession(reg, PROVIDER))
+      if (why) {
+        // Кэш у Open Design не привязан к организации — пересаживаем бесплатно; выбор ниже возьмёт
+        // аккаунт по запасу и сроку сброса, а привязка перепишется на него.
+        ctx.emit({
+          level: 'info', kind: EVENT.OD_ORG_MOVED, sessionId, model,
+          msg: `дверь OpenDesign: сессия переселяется с ${p.email} — ${why} (кэш у Open Design не привязан к организации)`,
+        })
+        rec.org_moved_from = p.email
+        rec.org_moved_reason = why
+        pins.delete(sessionId)
+      } else if (envName) { chosen = { email: p.email, keyEnv: envName, why: 'pin' }; pinned = true }
     }
   }
   if (!chosen) {

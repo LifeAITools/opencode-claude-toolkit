@@ -116,6 +116,8 @@ export type EventKind =
   | 'OD_SLOT_WAIT'
   /** Слот не дождались: отказ названный, с `retry-after`, а не 400 поставщика. */
   | 'OD_SLOT_TIMEOUT'
+  /** Живая сессия переселена с исчерпанного аккаунта OpenDesign на другой (кэш не привязан к организации). */
+  | 'OD_ORG_MOVED'
   /** Слот держался дольше предела без завершения вызова — освобождён принудительно сторожем. */
   | 'OD_SLOT_FORCED'
 
@@ -224,6 +226,7 @@ export const EVENT = {
   OD_ERROR: 'OD_ERROR',
   OD_ABORTED: 'OD_ABORTED',
   OD_SLOT_WAIT: 'OD_SLOT_WAIT',
+  OD_ORG_MOVED: 'OD_ORG_MOVED',
   OD_SLOT_TIMEOUT: 'OD_SLOT_TIMEOUT',
   OD_SLOT_FORCED: 'OD_SLOT_FORCED',
   GO_REQUEST: 'GO_REQUEST',

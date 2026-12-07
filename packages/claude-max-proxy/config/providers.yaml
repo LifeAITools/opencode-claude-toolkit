@@ -52,6 +52,11 @@ providers:
 
   - id: open-design
     kind: static-key
+    # 🔴 ПЕРЕСАДКА ЖИВОЙ СЕССИИ НА ДРУГУЮ ОРГАНИЗАЦИЮ — РАЗРЕШЕНА ТОЛЬКО ЗДЕСЬ (слово фаундера 07.12.2026).
+    # Кэш Open Design не привязан к организации: из 575 смен организации внутри сессии за 4 дня кэш
+    # читался на 100% до и после (571 из 575 — полное попадание). У Anthropic и OpenCode Go кэш
+    # принадлежит организации, там пересадка запрещена; поле у них НЕ объявляется, умолчание — нет.
+    session_reseat: true
     # Ключ модельной двери — OPEN_DESIGN_API_KEY (litellm/.env); Control Key для квоты —
     # ~/.secrets/open-design-control.json (добывается open-design-login.mjs).
     quota:

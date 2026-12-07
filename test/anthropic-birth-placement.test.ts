@@ -1058,3 +1058,28 @@ describe('запасной выбор: линия сторожа запаса т
     expect(r.orgId).toBeNull()
   })
 })
+
+// ── 07.12.2026, TG 102816: «слишком сажает на берёзовскую». Регулятор ставит вес 0 (тормоз по
+// прогнозу) заметно РАНЬШЕ, чем сторож запаса режет ходы (0.97). Запасной выбор знал только вторую
+// причину и оставлял новую сессию на затормозившейся организации: 16 из 22 решений за час.
+describe('запасной выбор: тормоз регулятора тоже «не принимает новых»', () => {
+  const cand = [alive('org-active'), alive('org-free')]
+  const readings = new Map([
+    ['org-active', { orgId: 'org-active', measuredAt: NOW, windows: [{ name: '5h', util: 0.5, resetAt: NOW + 3 * H }, { name: 'week', util: 0.6, resetAt: NOW + 30 * H }] }],
+    ['org-free', { orgId: 'org-free', measuredAt: NOW, windows: [{ name: '5h', util: 0.2, resetAt: NOW + 3 * H }, { name: 'week', util: 0.2, resetAt: NOW + 6 * 24 * H }] }],
+  ])
+  const braked = (o: string) => o === 'org-active'   // регулятор: вес 0 у активной, окно ещё 0.5 — сторож молчит
+
+  test('активная затормозена регулятором, окно ниже линии сторожа — уходим на свободную', () => {
+    const r = chooseNonWalledFallback({ candidates: cand, readings, activeOrg: 'org-active', nowMs: NOW, seed: 's1', holdsNewTurns: braked })
+    expect(r.orgId).toBe('org-free')
+  })
+  test('затормозены обе — остаёмся (уйти некуда)', () => {
+    const r = chooseNonWalledFallback({ candidates: cand, readings, activeOrg: 'org-active', nowMs: NOW, seed: 's1', holdsNewTurns: () => true })
+    expect(r.orgId).toBeNull()
+  })
+  test('без знания о тормозе — прежнее поведение (оставались: это и был дефект)', () => {
+    const r = chooseNonWalledFallback({ candidates: cand, readings, activeOrg: 'org-active', nowMs: NOW, seed: 's1' })
+    expect(r.orgId).toBeNull()
+  })
+})

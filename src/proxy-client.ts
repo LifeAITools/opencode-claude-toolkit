@@ -1966,6 +1966,18 @@ export class ProxyClient {
       candidates, readings: this.orgUsage, activeOrg, nowMs: now, seed: sessionId,
       // Тот же ответ, что даст сторож запаса на первом ходе (quotaHoldFor читает те же входы).
       holdsNewTurns: (orgId) => {
+        // 🔴 ВТОРАЯ ПРИЧИНА «НЕ ПРИНИМАЕТ НОВЫХ» — ТОРМОЗ РЕГУЛЯТОРА (07.12.2026, TG 102816).
+        // 16 из 22 решений о посадке между 16:00 и 17:20 вернули «выбор не состоялся: регулятор
+        // затормозил все организации», а запасной выбор сказал «активная берёзовская не в стене»:
+        // сторож режет ходы только с 0.97, регулятор же тормозит по ПРОГНОЗУ («дотянут до 134%»)
+        // намного раньше. Десять новых сессий осели на ней и за 20 минут выжгли окно с 49% до 77%.
+        // Вес 0 — это решение регулятора «сюда новых не слать»; запасной выбор обязан его знать.
+        // Только по СВЕЖЕМУ замеру: вес считан из показаний организации, а старое показание
+        // (старше ORG_USAGE_MAX_AGE_MS) — воспоминание, и тормозить по нему значило бы закрыть
+        // организацию по прогнозу из прошлого (14.11: замеры старше 90 мин, а идти надо).
+        const usageAge = this.orgUsage.get(orgId)
+        const fresh = !!usageAge && now - usageAge.measuredAt <= ORG_USAGE_MAX_AGE_MS
+        if (fresh && weights && (weights.get(orgId)?.weight ?? 1) <= 0) return true
         const reading = this.rateLimitByOrg.get(orgId)
         const util5h = live5hUtilization(reading, now)
         if (util5h === null) return false

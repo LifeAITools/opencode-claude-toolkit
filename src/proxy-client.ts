@@ -1962,7 +1962,16 @@ export class ProxyClient {
     // 11:13Z у relishev измерению было ровно 90 мин (граница свежести), выбор вернул null, и
     // новая сессия села на активную oeliseva с неделей 100%: 38 отказов 429 за час. Возраст
     // замера здесь работает ТОЛЬКО в сторону запрета — см. chooseNonWalledFallback.
-    const safe = chooseNonWalledFallback({ candidates, readings: this.orgUsage, activeOrg, nowMs: now, seed: sessionId })
+    const safe = chooseNonWalledFallback({
+      candidates, readings: this.orgUsage, activeOrg, nowMs: now, seed: sessionId,
+      // Тот же ответ, что даст сторож запаса на первом ходе (quotaHoldFor читает те же входы).
+      holdsNewTurns: (orgId) => {
+        const reading = this.rateLimitByOrg.get(orgId)
+        const util5h = live5hUtilization(reading, now)
+        if (util5h === null) return false
+        return util5h >= this.quotaStopLineFor(orgId, reading?.resetAt ?? null, now).line
+      },
+    })
     if (safe.orgId) {
       this.events.emit({
         level: 'info', kind: 'ORG_PLACED', sessionId, orgId: safe.orgId,

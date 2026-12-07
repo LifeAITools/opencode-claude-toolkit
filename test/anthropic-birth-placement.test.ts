@@ -1016,3 +1016,45 @@ describe('ProxyClient — прогрев переписал кэш: событи
     c.stop()
   })
 })
+
+// ── 07.12.2026, слово фаундера: «почему он дал старую организацию, на которой нет квоты, она
+// упирается в 97%». Регулятор затормозил все, выбор вернул «не знаю», а «активная не в стене»
+// (по `windowIsWalled`: окно 0.97 < 1.0) оставило новую сессию там, где сторож запаса отобьёт её
+// на ПЕРВОМ же ходе. Сторож запаса — второе определение стены, и запасной выбор обязан его знать.
+describe('запасной выбор: линия сторожа запаса тоже стена', () => {
+  const cand = [alive('org-active'), alive('org-free')]
+  const readings = new Map([
+    ['org-active', { orgId: 'org-active', measuredAt: NOW, windows: [{ name: '5h', util: 0.97, resetAt: NOW + 2 * H }, { name: 'week', util: 0.6, resetAt: NOW + 30 * H }] }],
+    ['org-free', { orgId: 'org-free', measuredAt: NOW, windows: [{ name: '5h', util: 0.7, resetAt: NOW + 2 * H }, { name: 'week', util: 0.2, resetAt: NOW + 6 * 24 * H }] }],
+  ])
+
+  test('без знания о сторожe — прежнее поведение: окно 0.97 не стена, остаёмся (ТО, что и было дефектом)', () => {
+    const r = chooseNonWalledFallback({ candidates: cand, readings, activeOrg: 'org-active', nowMs: NOW, seed: 's1' })
+    expect(r.orgId).toBeNull()
+  })
+
+  test('сторож держит новые ходы на активной — уходим на живую', () => {
+    const r = chooseNonWalledFallback({
+      candidates: cand, readings, activeOrg: 'org-active', nowMs: NOW, seed: 's1',
+      holdsNewTurns: (o) => o === 'org-active',
+    })
+    expect(r.orgId).toBe('org-free')
+    expect(r.reason).toContain('в стене')
+  })
+
+  test('сторож держит и соседа — уйти некуда, остаёмся на активной', () => {
+    const r = chooseNonWalledFallback({
+      candidates: cand, readings, activeOrg: 'org-active', nowMs: NOW, seed: 's1',
+      holdsNewTurns: () => true,
+    })
+    expect(r.orgId).toBeNull()
+  })
+
+  test('сторож не держит активную — прежнее поведение', () => {
+    const r = chooseNonWalledFallback({
+      candidates: cand, readings, activeOrg: 'org-active', nowMs: NOW, seed: 's1',
+      holdsNewTurns: () => false,
+    })
+    expect(r.orgId).toBeNull()
+  })
+})

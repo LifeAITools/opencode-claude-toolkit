@@ -250,10 +250,21 @@ export function chooseNonWalledFallback(input: {
   activeOrg: string | null
   nowMs: number
   seed: string
+  /**
+   * 🔴 ВТОРОЕ ОПРЕДЕЛЕНИЕ СТЕНЫ — СТОРОЖ ЗАПАСА (слово фаундера 07.12.2026: «почему он дал старую
+   * организацию, на которой нет квоты, она упирается в 97%»). `windowIsWalled` зовёт стеной окно на
+   * 1.00 или неделю у порога, а сторож запаса режет настоящие ходы уже с линии 0.95–0.97: сессия,
+   * рождённая на такой организации, получает отказ на ПЕРВОМ ходе. Когда регулятор затормозил все
+   * организации и выбор вернул «не знаю», «активная не в стене» оставляло её именно там (08:57:07Z,
+   * berezovskaya 97%, при живой oeliseva). Вызывающий передаёт сюда ответ сторожа; нет функции —
+   * прежнее поведение.
+   */
+  holdsNewTurns?: (orgId: string) => boolean
 }): { orgId: string | null; reason: string } {
   const { candidates, readings, activeOrg, nowMs } = input
   if (!activeOrg) return { orgId: null, reason: 'активная организация неизвестна — прежнее поведение' }
-  const walledNow = (orgId: string): boolean => windowIsWalled(readings.get(orgId), nowMs)
+  const walledNow = (orgId: string): boolean =>
+    windowIsWalled(readings.get(orgId), nowMs) || input.holdsNewTurns?.(orgId) === true
   if (!walledNow(activeOrg)) {
     return { orgId: null, reason: `активная ${activeOrg.slice(0, 8)} не в стене — прежнее поведение` }
   }

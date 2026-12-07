@@ -40,7 +40,7 @@
  * destabilising the proxy.
  */
 
-import { appendFileSync, mkdirSync, readFileSync, statSync } from 'fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join } from 'path'
 import type {
@@ -134,9 +134,53 @@ function projectUsage(u: UsageEventPayload | undefined): StatsLineUsage {
   }
 }
 
+/**
+ * 🔴 РОТАЦИЯ ПО РАЗМЕРУ (слово фаундера 07.12.2026: «прокси за собой должен чистить»). Файл был
+ * единственным потоком прокси без предела: 525 МБ за неделю, растёт без границы. Остальные
+ * потоки (логи, журнал) ротирует logger.ts; здесь свой писатель, и правило то же: активный →
+ * .1 → … → .<keep>, самая старая удаляется. Читатель `quota-watcher.ts` уже умеет ротацию
+ * (файл короче смещения — читает с нуля), так что сторож квоты не слепнет. Переименование
+ * атомарно; если рядом пишет другой процесс, он дописывает в уже новый файл. Потолок
+ * ~(keep+1)×maxMb: по умолчанию 200 МБ × 5 ≈ 1,2 ГБ. STATS_MAX_MB=0 — не ротировать.
+ */
+const STATS_MAX_BYTES = (() => {
+  const mb = Number(process.env.CLAUDE_MAX_STATS_MAX_MB ?? '200')
+  return Number.isFinite(mb) && mb > 0 ? mb * 1024 * 1024 : 0
+})()
+const STATS_KEEP = (() => {
+  const k = Number(process.env.CLAUDE_MAX_STATS_KEEP ?? '4')
+  return Number.isFinite(k) && k >= 1 ? Math.floor(k) : 4
+})()
+let statsBytes = -1   // -1 = ещё не измерено; измеряем один раз и дальше считаем в памяти
+
+export function rotateStatsIfNeeded(path: string, incomingBytes: number, maxBytes = STATS_MAX_BYTES, keep = STATS_KEEP): boolean {
+  if (maxBytes <= 0) return false
+  if (statsBytes < 0) { try { statsBytes = statSync(path).size } catch { statsBytes = 0 } }
+  // Никогда не ротируем пустой файл: одна строка больше порога всё равно должна лечь.
+  if (statsBytes <= 0 || statsBytes + incomingBytes <= maxBytes) { statsBytes += incomingBytes; return false }
+  try {
+    try { unlinkSync(`${path}.${keep}`) } catch { /* самой старой может не быть */ }
+    for (let i = keep - 1; i >= 1; i--) {
+      if (existsSync(`${path}.${i}`)) renameSync(`${path}.${i}`, `${path}.${i + 1}`)
+    }
+    renameSync(path, `${path}.1`)
+    statsBytes = incomingBytes
+    return true
+  } catch {
+    // Ротация не смеет ломать запись строки: при сбое просто продолжаем писать в тот же файл.
+    statsBytes += incomingBytes
+    return false
+  }
+}
+
+/** Тест-шов: сбросить счётчик, чтобы он перемерил файл. */
+export function _resetStatsRotation(): void { statsBytes = -1 }
+
 function appendStatsLine(line: StatsLine): void {
   try {
-    appendFileSync(STATS_JSONL, JSON.stringify(line) + '\n')
+    const text = JSON.stringify(line) + '\n'
+    rotateStatsIfNeeded(STATS_JSONL, Buffer.byteLength(text))
+    appendFileSync(STATS_JSONL, text)
   } catch (e: any) {
     const now = Date.now()
     if (now - lastWriteWarnAt >= WRITE_WARN_THROTTLE_MS) {

@@ -29,6 +29,11 @@ DUMP_TARGETS=(
   "$HOME_DIR/.claude/snapshots:24"
   "$HOME_DIR/.local/share/opencode/tool-output:72"
   "$HOME_DIR/.claude-local/rewrite-guard-blocks:168"
+  # Журнал вызовов к поставщикам (одна запись на вызов, JSONL по дням). Раньше НЕ чистился вовсе:
+  # 661 МБ за 10 дней (30–75 МБ в сутки) и рос без предела (замер 07.12.2026). Файл целый на
+  # сутки, поэтому возрастная уборка безопасна; 14 дней хватает на разборы (cache-write-watch,
+  # fleet-state читают недели назад не дальше).
+  "$HOME_DIR/.claude-local/provider-dump:336"
 )
 
 total_deleted=0

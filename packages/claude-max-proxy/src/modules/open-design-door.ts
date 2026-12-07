@@ -20,7 +20,7 @@
  * Ключи НЕ в коде и НЕ здесь: `config/providers.yaml` объявляет, какая переменная
  * окружения отвечает за какой аккаунт (`account_keys`), значения живут в litellm/.env.
  */
-import { readFileSync, existsSync, writeFileSync, mkdirSync, renameSync } from 'fs'
+import { readFileSync, existsSync, writeFileSync, mkdirSync, renameSync, statSync } from 'fs'
 import { join, dirname } from 'path'
 import { homedir } from 'os'
 import type { ProxyModule, ModuleContext, RouteDefinition } from '../module.js'
@@ -588,10 +588,55 @@ export function odRecordSpendForTest(
   spendByEmail.set(email, list)
 }
 
-function keyOf(envName: string): string | null {
+/**
+ * 🔴 КЛЮЧ АККАУНТА — ИЗ ФАЙЛА НА КАЖДЫЙ ЗАПРОС, А НЕ ИЗ ОКРУЖЕНИЯ ПРОЦЕССА (слово фаундера
+ * 07.12.2026: «почему мы должны перезагружать прокси? почему у нас горячее добавление не
+ * работает?»). Реестр `providers.yaml` дверь уже читала с диска на каждый запрос, поэтому новый
+ * аккаунт в нём появлялся сразу, а ключ к нему systemd клал в окружение ОДИН раз при запуске
+ * (`EnvironmentFile=`), и седьмая организация стояла в реестре и отвечала «не задана ключ» до
+ * перезапуска всего прокси — то есть до обрыва связи у всего флота. Теперь файл ключей
+ * читается заново, когда по нему изменилось время правки; окружение остаётся запасным путём
+ * (тесты и запуск без файла).
+ */
+const KEYS_ENV_FILE = process.env.OPEN_DESIGN_KEYS_FILE ?? join(homedir(), '.claude-local', 'open-design-keys.env')
+let keysCache: { mtimeMs: number; path: string; map: Map<string, string> } | null = null
+
+export function parseKeysEnv(text: string): Map<string, string> {
+  const m = new Map<string, string>()
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const eq = line.indexOf('=')
+    if (eq <= 0) continue
+    const name = line.slice(0, eq).trim().replace(/^export\s+/, '')
+    let val = line.slice(eq + 1).trim()
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1)
+    if (name && val) m.set(name, val)
+  }
+  return m
+}
+
+function keysFromFile(): Map<string, string> | null {
+  try {
+    const path = KEYS_ENV_FILE
+    if (!existsSync(path)) return null
+    const mtimeMs = statSync(path).mtimeMs
+    if (keysCache && keysCache.path === path && keysCache.mtimeMs === mtimeMs) return keysCache.map
+    const map = parseKeysEnv(readFileSync(path, 'utf8'))
+    keysCache = { mtimeMs, path, map }
+    return map
+  } catch { return null }
+}
+
+export function keyOf(envName: string): string | null {
+  const fromFile = keysFromFile()?.get(envName)
+  if (fromFile && fromFile.trim()) return fromFile.trim()
   const v = process.env[envName]
   return typeof v === 'string' && v.trim() ? v.trim() : null
 }
+
+/** Тест-шов: сбросить память о файле ключей. */
+export function _resetKeysCache(): void { keysCache = null }
 
 function errorResponse(status: number, message: string, type = 'api_error'): Response {
   return new Response(JSON.stringify({ error: { type, message } }), {

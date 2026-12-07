@@ -106,6 +106,13 @@ providers:
       # open-design-7-founder.key — он ДРУГОЙ строкой, принадлежность без счётчика не доказана.
       - email: elisevruslan@gmail.com
         key_env: OPEN_DESIGN_API_KEY_7
+      # Восьмая организация (07.12.2026): вход устройством дал аккаунт luxeresit@gmail.com
+      # (accountId ab3u0x9a3tlkj7dvvtsgnwdf, workspace azqgwecs06utgf91f7omyz7a, план go,
+      # неделя 0/150000, но сброс недели 08.12 11:44Z — запас на сутки), контрольный ключ —
+      # ~/.secrets/open-design-control-8.json. Рабочий ключ — ИЗ САМОГО ВХОДА (open-design-8.key);
+      # присланный фаундером сохранён рядом как open-design-8-founder.key, принадлежность не доказана.
+      - email: luxeresit@gmail.com
+        key_env: OPEN_DESIGN_API_KEY_8
     models:
       - deepseek-v4.1-flash-od
       - deepseek-v4.1-flash-eco-od

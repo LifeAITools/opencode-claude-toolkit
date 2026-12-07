@@ -2351,6 +2351,14 @@ export class KeepaliveEngine {
       resetAtMs = now + err.retryAfterSec * 1000
     }
 
+    // 🔴 КЭШ НЕ ОХЛАЖДАЕТСЯ БЕЗ ЯВНОГО ПОКАЗАНИЯ (слово фаундера 07.12.2026). Срок, взятый по умолчанию
+    // (`fallback_5h_reset`: ни одно окно не у предела, retry-after нет), — догадка, а не слово поставщика;
+    // снимать по нему прогрев нельзя. Снятие допустимо только по названному сроку: retry-after или окно
+    // у предела. Иначе — как «срока нет»: повтор с оглядкой на жизнь кэша.
+    if (err.quotaEvidence?.source === 'fallback_5h_reset') {
+      resetAtMs = null
+    }
+
     if (resetAtMs === null) {
       // No reset hint from upstream — fall back to retry-chain (existing
       // behaviour). 429 with no headers should be rare; if it becomes common

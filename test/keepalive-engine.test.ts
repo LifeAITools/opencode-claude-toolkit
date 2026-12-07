@@ -1540,6 +1540,40 @@ describe('KeepaliveEngine public API', () => {
     expect(disarm).toBeNull()
   })
 
+  // 07.12.2026, слово фаундера: кэш не охлаждается без ЯВНОГО показания. Срок, выведенный догадкой
+  // (ни окно у предела, ни retry-after — взят сброс 5ч «как раньше»), показанием не является:
+  // поставщик не говорил, что запас не вернётся. Кэш держим (повтор), а не снимаем.
+  test('срок возврата — догадка (fallback_5h_reset), кэш не доживёт → НЕ снимаем, держим повтором', () => {
+    let disarm: string | null = null
+    const e = mkEngine({ minTokens: 100, onDisarmed: (i) => { disarm = i.reason } })
+    e.notifyRealRequestStart('m', { messages: [] }, {})
+    e.notifyRealRequestComplete({ inputTokens: 5000, outputTokens: 1 })
+    e._setCacheWrittenAt(Date.now() - 240_000)
+    const entry = Array.from(e._registry.values())[0]!
+    e._testHandleQuotaRateLimit(entry, {
+      resetAt: Math.floor((Date.now() + 600_000) / 1000), retryAfterSec: null,
+      quotaEvidence: { source: 'fallback_5h_reset', util5h: 0.5, reset5hAt: Math.floor((Date.now() + 600_000) / 1000), util7d: 0.3, reset7dAt: null },
+    })
+    expect(disarm).toBeNull()
+    expect(e._registry.size).toBe(1)
+    e.stop()
+  })
+
+  // Обратная сторона: явное показание (окно у предела) по-прежнему снимает — иначе прогрев жёг бы кэш впустую.
+  test('срок возврата назван окном у предела (window_5h), кэш не доживёт → снимаем как прежде', () => {
+    let disarm: string | null = null
+    const e = mkEngine({ minTokens: 100, onDisarmed: (i) => { disarm = i.reason } })
+    e.notifyRealRequestStart('m', { messages: [] }, {})
+    e.notifyRealRequestComplete({ inputTokens: 5000, outputTokens: 1 })
+    e._setCacheWrittenAt(Date.now() - 240_000)
+    const entry = Array.from(e._registry.values())[0]!
+    e._testHandleQuotaRateLimit(entry, {
+      resetAt: Math.floor((Date.now() + 600_000) / 1000), retryAfterSec: null,
+      quotaEvidence: { source: 'window_5h', util5h: 1, reset5hAt: Math.floor((Date.now() + 600_000) / 1000), util7d: 0.3, reset7dAt: null },
+    })
+    expect(disarm).toBe('quota_outlives_cache')
+  })
+
   test('429 with quota outliving cache → DISARM (no pause, reason="quota_outlives_cache")', () => {
     // Cache 4min old (240s in, 300s TTL → 60s left, minus 15s margin = 45s).
     // Reset is 600s away → cache dies LONG before quota recovers.

@@ -1975,13 +1975,17 @@ export class ProxyClient {
         // Только по СВЕЖЕМУ замеру: вес считан из показаний организации, а старое показание
         // (старше ORG_USAGE_MAX_AGE_MS) — воспоминание, и тормозить по нему значило бы закрыть
         // организацию по прогнозу из прошлого (14.11: замеры старше 90 мин, а идти надо).
-        const usageAge = this.orgUsage.get(orgId)
-        const fresh = !!usageAge && now - usageAge.measuredAt <= ORG_USAGE_MAX_AGE_MS
-        if (fresh && weights && (weights.get(orgId)?.weight ?? 1) <= 0) return true
+        // 🔴 ТОРМОЗ ТЕПЕРЬ ОТДЕЛЬНО (`brakedNow`, 08.12.2026, задача 3c0687fa): затормозенная
+        // организация — не стена, а запасной выход, когда активная в настоящей стене.
         const reading = this.rateLimitByOrg.get(orgId)
         const util5h = live5hUtilization(reading, now)
         if (util5h === null) return false
         return util5h >= this.quotaStopLineFor(orgId, reading?.resetAt ?? null, now).line
+      },
+      brakedNow: (orgId) => {
+        const usageAge = this.orgUsage.get(orgId)
+        const fresh = !!usageAge && now - usageAge.measuredAt <= ORG_USAGE_MAX_AGE_MS
+        return fresh && !!weights && (weights.get(orgId)?.weight ?? 1) <= 0
       },
     })
     if (safe.orgId) {

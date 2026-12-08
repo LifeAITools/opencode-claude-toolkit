@@ -260,17 +260,34 @@ export function chooseNonWalledFallback(input: {
    * прежнее поведение.
    */
   holdsNewTurns?: (orgId: string) => boolean
+  /**
+   * 🔴 ТОРМОЗ РЕГУЛЯТОРА — НЕ СТЕНА (07.12.2026 22:19–22:34Z, задача 3c0687fa). Тормоз — прогноз
+   * «дотянут до 108% к сроку», а стена — окно, которое уже не принимает ходов. Раньше оба понятия
+   * жили в `holdsNewTurns`, и когда активная стояла на неделе 100%, а единственная свободная была
+   * лишь затормозена, ответ был «все в стене — остаёмся»: пять новых сессий осели на мёртвой.
+   * Правило: затормозенная организация — запасной выход ТОЛЬКО когда активная в настоящей стене
+   * («мёртвая хуже перегруженной»); незатормозенная свободная всегда предпочтительнее.
+   * Нет функции — тормоз не различается (прежнее поведение).
+   */
+  brakedNow?: (orgId: string) => boolean
 }): { orgId: string | null; reason: string } {
   const { candidates, readings, activeOrg, nowMs } = input
   if (!activeOrg) return { orgId: null, reason: 'активная организация неизвестна — прежнее поведение' }
-  const walledNow = (orgId: string): boolean =>
+  const braked = (orgId: string): boolean => input.brakedNow?.(orgId) === true
+  const wallOnly = (orgId: string): boolean =>
     windowIsWalled(readings.get(orgId), nowMs) || input.holdsNewTurns?.(orgId) === true
-  if (!walledNow(activeOrg)) {
+  const activeWalled = wallOnly(activeOrg)
+  if (!activeWalled && !braked(activeOrg)) {
     return { orgId: null, reason: `активная ${activeOrg.slice(0, 8)} не в стене — прежнее поведение` }
   }
-  const free = candidates.filter(c => c.orgId !== activeOrg && c.tokenAlive && !c.needsRelogin && !walledNow(c.orgId))
+  const alive = candidates.filter(c => c.orgId !== activeOrg && c.tokenAlive && !c.needsRelogin)
+  const notWalled = alive.filter(c => !wallOnly(c.orgId))
+  const open = notWalled.filter(c => !braked(c.orgId))
+  // Затормозенных берём, только когда активная в настоящей стене: тормоз против тормоза ничего не даёт.
+  const free = open.length > 0 ? open : (activeWalled ? notWalled : [])
   if (free.length === 0) {
-    return { orgId: null, reason: 'все живые организации в стене или запрещены — остаёмся на активной' }
+    const why = alive.map(c => `${c.orgId.slice(0, 8)}: ${wallOnly(c.orgId) ? 'стена' : braked(c.orgId) ? 'затормозена регулятором' : 'свободна'}`).join(', ')
+    return { orgId: null, reason: `все живые организации в стене или запрещены — остаёмся на активной (${why || 'других живых организаций нет'})` }
   }
   // Между известными и неизмеренными: известный запас решает первым, чтобы «нечего сказать»
   // не превратилось в «лучший выбор» (тот же принцип, что в planPlacement).
@@ -289,7 +306,8 @@ export function chooseNonWalledFallback(input: {
   const pick = tied[(h >>> 0) % tied.length]!
   return {
     orgId: pick.orgId,
-    reason: `активная ${activeOrg.slice(0, 8)} в стене — новая сессия уходит на ${pick.orgId.slice(0, 8)}` +
+    reason: `активная ${activeOrg.slice(0, 8)} ${activeWalled ? 'в стене' : 'затормозена'} — новая сессия уходит на ${pick.orgId.slice(0, 8)}` +
+      (open.length === 0 ? ' (затормозена регулятором, но активная в настоящей стене)' : '') +
       (Number.isFinite(best) ? ` (худший запас ${(100 * best).toFixed(0)}%)` : ' (запас не измерен, но не в стене)'),
   }
 }

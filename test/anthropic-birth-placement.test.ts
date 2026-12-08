@@ -1083,3 +1083,42 @@ describe('запасной выбор: тормоз регулятора тож�
     expect(r.orgId).toBeNull()
   })
 })
+
+// ── 07.12.2026 22:19–22:34Z, задача 3c0687fa: тормоз прогноза НЕ РАВЕН стене. Активная berezovskaya
+// стояла на неделе 100% (настоящая стена), единственная свободная oeliseva была лишь затормозена
+// регулятором (вес 0 по прогнозу). Запасной выбор сложил оба понятия в «стена», сказал «уйти некуда»
+// и оставил пять новых сессий на мёртвой: «мёртвая хуже перегруженной».
+describe('запасной выбор: затормозенная свободная лучше настоящей стены', () => {
+  const cand = [alive('org-active'), alive('org-free')]
+  const readings = new Map([
+    ['org-active', { orgId: 'org-active', measuredAt: NOW, windows: [{ name: '5h', util: 0.35, resetAt: NOW + 3 * H }, { name: 'week', util: 1.0, resetAt: NOW + 23 * H }] }],
+    ['org-free', { orgId: 'org-free', measuredAt: NOW, windows: [{ name: '5h', util: 0.72, resetAt: NOW + 3 * H }, { name: 'week', util: 0.51, resetAt: NOW + 6 * 24 * H }] }],
+  ])
+  const base = { candidates: cand, readings, activeOrg: 'org-active', nowMs: NOW, seed: 's1' }
+
+  test('активная на неделе 100%, свободная только затормозена — уходим на свободную', () => {
+    const r = chooseNonWalledFallback({ ...base, brakedNow: (o) => o === 'org-free' })
+    expect(r.orgId).toBe('org-free')
+    expect(r.reason).toContain('затормоз')
+  })
+  test('активная лишь затормозена (не стена), свободная тоже — остаёмся, перегруженная на перегруженную не лучше', () => {
+    const ok = new Map(readings); ok.set('org-active', { orgId: 'org-active', measuredAt: NOW, windows: [{ name: '5h', util: 0.5, resetAt: NOW + 3 * H }, { name: 'week', util: 0.6, resetAt: NOW + 30 * H }] })
+    const r = chooseNonWalledFallback({ ...base, readings: ok, brakedNow: () => true })
+    expect(r.orgId).toBeNull()
+  })
+  test('свободная в настоящей стене — уходить некуда, и причина называет, чем отвергнута', () => {
+    const wall = new Map(readings); wall.set('org-free', { orgId: 'org-free', measuredAt: NOW, windows: [{ name: '5h', util: 0.2, resetAt: NOW + 3 * H }, { name: 'week', util: 1.0, resetAt: NOW + 20 * H }] })
+    const r = chooseNonWalledFallback({ ...base, readings: wall, brakedNow: () => true })
+    expect(r.orgId).toBeNull()
+    expect(r.reason).toContain('org-free'.slice(0, 8))
+    expect(r.reason).toContain('стена')
+  })
+  test('есть незатормозенная свободная — берём её, а не затормозенную', () => {
+    const three = [alive('org-active'), alive('org-braked'), alive('org-open')]
+    const rd = new Map(readings)
+    rd.set('org-braked', rd.get('org-free')!)
+    rd.set('org-open', rd.get('org-free')!)
+    const r = chooseNonWalledFallback({ ...base, candidates: three, readings: rd, brakedNow: (o) => o === 'org-braked' })
+    expect(r.orgId).toBe('org-open')
+  })
+})

@@ -94,6 +94,7 @@ export declare class ProxyClient {
     private readonly orgVault;
     private readonly orgRotateConsent;
     private readonly lastServedOrg;
+    private readonly lastQuotaRefusalAt;
     private readonly rateLimitByOrg;
     private readonly orgUsage;
     private orgUsageTimer;
@@ -177,6 +178,7 @@ export declare class ProxyClient {
         resetInSec: number | null;
         resetAt7d: number | null;
         enabled: boolean;
+        lastRefusedAt: number | null;
     };
     private quotaStopLineFor;
     private getTokenForSession;
@@ -251,6 +253,15 @@ export declare class ProxyClient {
             hasRefreshToken: boolean;
             capturedAt: number;
             lastVerifiedAt?: number;
+            usage?: {
+                measuredAt: number;
+                exhausted: boolean;
+                windows: Array<{
+                    name: string;
+                    util: number | null;
+                    resetAt: number | null;
+                }>;
+            };
         }>;
         sessions: Array<{
             sessionId: string;
@@ -281,6 +292,7 @@ export declare class ProxyClient {
     private handleNetworkError;
 }
 export declare function quotaReturnsAtSec(rl: Pick<RateLimitSnapshot, "resetAt" | "resetAt7d" | "utilization5h" | "utilization7d" | "retryAfter">, nowSec: number): number | null;
+export declare function quotaReturnsSource(rl: Pick<RateLimitSnapshot, "resetAt" | "resetAt7d" | "utilization5h" | "utilization7d" | "retryAfter">, nowSec: number): "retry_after" | "window_5h" | "window_7d" | "fallback_5h_reset" | "none";
 export declare function parseRateLimitHeaders(headers: Headers): RateLimitSnapshot;
 export declare function extractSessionIdFromBody(rawBody: ArrayBuffer | Uint8Array | string): string | null;
 export declare function humanModeAllowsSpend(m: {

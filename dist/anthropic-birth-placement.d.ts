@@ -59,6 +59,7 @@ export declare function chooseNonWalledFallback(input: {
     activeOrg: string | null;
     nowMs: number;
     seed: string;
+    holdsNewTurns?: (orgId: string) => boolean;
 }): {
     orgId: string | null;
     reason: string;

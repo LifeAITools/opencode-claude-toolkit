@@ -2119,6 +2119,9 @@ export class ProxyClient {
         activeSessions: Object.values(load.get(orgId) ?? {}).reduce((a, b) => a + b, 0),
         weight: out ? +out.weight.toFixed(2) : null, braked: out ? out.braked : null,
         forecast5h: out ? +out.terms.forecast.toFixed(2) : null, reason: out ? out.reason : 'регулятор выключен',
+        // 🔴 08.12.2026 (задача 3c0687fa): без этой пометки строка читалась как «что решит боевая
+        // посадка», а у боевой есть история шагов, и вес у неё бывает другим (oeliseva: здесь 1, там 0).
+        basis: 'расчёт без истории регулятора — боевая посадка может решить иначе; её вес смотри в controller',
       })
     }
     return rows

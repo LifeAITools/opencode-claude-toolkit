@@ -441,12 +441,20 @@ const stopCatalogAvailability = startCatalogAvailability(readCatalogAvailability
 // Каталог читается по номеру процесса ЖИВЬЁМ, а не берётся из трекера: трекер
 // читает паспорт владельца один раз, при первом запросе сессии, и на диске его
 // не держит. Стоящей сессии каталог нужен позже и в другом процессе.
+const identityFor = (sid: string, pid: number | null): ReturnType<typeof readLaunchIdentity> => {
+  const fromProc = pid !== null ? readLaunchIdentity(pid) : null
+  if (fromProc) return fromProc
+  const owner = sessionLiveness.ownerOf(sid)
+  return owner ? { memberId: owner } : null
+}
 const stopLocalAlert = startLocalAlert((sid) => {
   const pid = proxyClient.listSessions().find(s => s.sessionId === sid)?.pid ?? null
   return {
     pid,
     cwd: pid !== null ? (readOwnerPassport(pid)?.cwd ?? null) : null,
-    identity: pid !== null ? readLaunchIdentity(pid) : null,
+    // Клеймо из окружения процесса; нет процесса (запрос через litellm: порт источника не наш) — хозяин из
+    // реестра присутствия. Это знание, а не догадка: реестр сам называет участника (08.12.2026, сессия 615356d3).
+    identity: identityFor(sid, pid),
   }
 })
 
@@ -454,7 +462,7 @@ const stopLocalAlert = startLocalAlert((sid) => {
 const stopKaPurchaseNotice = startKaPurchaseNotice(
   (sid) => {
     const pid = proxyClient.listSessions().find(s => s.sessionId === sid)?.pid ?? null
-    return pid !== null ? readLaunchIdentity(pid) : null
+    return identityFor(sid, pid)
   },
   (line) => console.error(`[claude-max-proxy] ${line}`),
 )

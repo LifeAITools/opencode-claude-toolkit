@@ -41,7 +41,20 @@ export function sessionLivenessConfig(env: NodeJS.ProcessEnv = process.env): Ses
   }
 }
 
-interface Row { sessionId?: unknown; alive?: unknown; known?: unknown; lastSeenAgeSec?: unknown }
+interface Row { sessionId?: unknown; alive?: unknown; known?: unknown; lastSeenAgeSec?: unknown; ownerMemberId?: unknown }
+
+/**
+ * Номер сессии → участник-хозяин по строкам реестра. Только у известных сессий и только непустая строка:
+ * «нет записи» и «хозяин не назван» в карту не попадают (это «не знаю», а не пустой хозяин).
+ */
+export function ownersFromRows(rows: Row[]): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const r of rows) {
+    if (typeof r.sessionId !== 'string' || r.sessionId === '' || r.known === false) continue
+    if (typeof r.ownerMemberId === 'string' && r.ownerMemberId !== '') out.set(r.sessionId, r.ownerMemberId)
+  }
+  return out
+}
 
 /** Допуск между часами реестра и прокси: ход, свежее наблюдения реестра меньше чем на это, жизнью не считается. */
 export const LIFE_EVIDENCE_SLACK_MS = 60_000
@@ -100,7 +113,7 @@ export function createSessionLivenessPoller(opts: {
   const now = opts.now ?? Date.now
   const doFetch = opts.fetchImpl ?? fetch
   const readCreds = opts.readCreds ?? ((c: SessionLivenessConfig) => (c.secretFile ? readEnvFile(c.secretFile, c.idKey, c.secretKey) : null))
-  let snap: { at: number; verdicts: Map<string, boolean> } | null = null
+  let snap: { at: number; verdicts: Map<string, boolean>; owners: Map<string, string> } | null = null
   let timer: ReturnType<typeof setInterval> | null = null
   let lastErr: string | null = null
 
@@ -109,7 +122,7 @@ export function createSessionLivenessPoller(opts: {
     if (!url) return 'disabled'
     try {
       const ids = opts.listSessionIds().filter((s) => s && !s.includes(','))
-      if (ids.length === 0) { snap = { at: now(), verdicts: new Map() }; return null }
+      if (ids.length === 0) { snap = { at: now(), verdicts: new Map(), owners: new Map() }; return null }
       const creds = readCreds(opts.config)
       if (!creds) throw new Error('нет учётки для чтения присутствия')
       const res = await doFetch(`${url}?sessions=${encodeURIComponent(ids.join(','))}`, {
@@ -123,7 +136,7 @@ export function createSessionLivenessPoller(opts: {
       const dead = [...verdicts.values()].filter((v) => v === false).length
       const alive = verdicts.size - dead
       const prevDead = snap ? [...snap.verdicts.values()].filter((v) => v === false).length : -1
-      snap = { at: now(), verdicts }
+      snap = { at: now(), verdicts, owners: ownersFromRows(doc.sessions) }
       lastErr = null
       if (dead !== prevDead) opts.onChange?.(dead, alive)
       return null
@@ -140,6 +153,15 @@ export function createSessionLivenessPoller(opts: {
     isSessionAlive(sessionId: string): boolean | undefined {
       if (!snap || now() - snap.at > SESSION_LIVENESS_MAX_AGE_MS) return undefined
       return snap.verdicts.get(sessionId)
+    },
+    /**
+     * Хозяин сессии по реестру присутствия (участник SynqTask) или undefined. Запасной источник клейма
+     * запуска: когда процесс по порту не найден (запрос пришёл через litellm), клеймо из окружения прочесть
+     * нечем, а реестр хозяина знает. Слепок старше срока — «не знаю».
+     */
+    ownerOf(sessionId: string): string | undefined {
+      if (!snap || now() - snap.at > SESSION_LIVENESS_MAX_AGE_MS) return undefined
+      return snap.owners.get(sessionId)
     },
     refresh,
     start() {

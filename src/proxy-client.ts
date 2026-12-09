@@ -81,6 +81,7 @@ import { getCompatVersion } from './subscription-compat.js'
 import { PlacementController, loadPlacementControl, loadModelAllowlist, activeLoadByOrg, workingAgentsByOrg } from './placement-control.js'
 import { orgsAllowedForModel, parseModelAllowlist, type ModelAllowlist } from './org-model-allowlist.js'
 import { sessionClass } from './placement-pid.js'
+import { WindowRateTracker } from './placement-rate.js'
 
 /** Сессия считается РАБОТАЮЩЕЙ для нагрузки регулятора, если настоящий ход был за это время. */
 const ACTIVE_LOAD_WINDOW_MS = 15 * 60_000
@@ -692,6 +693,9 @@ export class ProxyClient {
    *  фоновым опросом; путь запроса сеть не ждёт. */
   private readonly orgUsage: Map<string, OrgUsageReading> = new Map()
   private orgUsageTimer: ReturnType<typeof setInterval> | null = null
+  /** Текущая скорость расхода окон организаций — вход выбора при рождении (src/placement-rate.ts). */
+  private readonly windowRates = new WindowRateTracker()
+  private rateSamplerTimer: ReturnType<typeof setInterval> | null = null
   /** До какого момента справочный вызов запаса этой организации отдыхает (429 retry-after). */
   private readonly orgUsageBackoffUntil: Map<string, number> = new Map()
   /** Когда справочный вызов запаса делался по организации в последний раз. */
@@ -855,6 +859,12 @@ export class ProxyClient {
       // (замер 12.11.2026: три выкатки подряд — retry-after 3300 с). Первые минуты запас и так
       // приходит из заголовков настоящих ходов; справочный вызов — с первого тика таймера.
       this.orgUsageTimer = setInterval(() => { void this.refreshOrgUsage() }, ORG_USAGE_POLL_MS)
+      // Раз в минуту снимаем показания всех организаций в ряд скорости. Метка — время САМОГО замера
+      // (`measuredAt`), а не тика: повтор того же замера ряд не двигает.
+      this.rateSamplerTimer = setInterval(() => this.sampleWindowRates(), 60_000)
+      if (this.rateSamplerTimer && typeof this.rateSamplerTimer === 'object' && 'unref' in this.rateSamplerTimer) {
+        (this.rateSamplerTimer as any).unref()
+      }
       if (this.orgUsageTimer && typeof this.orgUsageTimer === 'object' && 'unref' in this.orgUsageTimer) {
         (this.orgUsageTimer as any).unref()
       }
@@ -1832,6 +1842,16 @@ export class ProxyClient {
     })
   }
 
+  /** Снять показания окон всех организаций в ряд скорости расхода. */
+  private sampleWindowRates(): void {
+    for (const [orgId, r] of this.orgUsage) {
+      for (const w of r.windows) this.windowRates.note(orgId, w.name, w.util, r.measuredAt)
+    }
+  }
+  /** Test seam — снять ряд и прочитать скорость по организации. */
+  _sampleWindowRatesForTest(): void { this.sampleWindowRates() }
+  _windowRateForTest(orgId: string, window: string, now: number): number | null { return this.windowRates.rate(orgId, window, now) }
+
   /** Агентов на организации для выбора при рождении — ТОЛЬКО работающие (04.12.2026, TG 100618). */
   private workingAgentsNow(now: number): Map<string, number> {
     return workingAgentsByOrg(this.sessionPins, this.lastRealTurnAt, now, ACTIVE_LOAD_WINDOW_MS)
@@ -1941,6 +1961,7 @@ export class ProxyClient {
     const r = chooseBirthOrg({
       candidates, readings: this.orgUsage, pinsByOrg, nowMs: now,
       maxReadingAgeMs: ORG_USAGE_MAX_AGE_MS, seed: sessionId, weights, hardBrake: ctl.brakeMode === 'hard',
+      recentRates: (orgId: string) => this.windowRates.ratesFor(orgId, ['5h', 'week'], now),
     })
     if (r.orgId && r.plan) {
       this.events.emit({

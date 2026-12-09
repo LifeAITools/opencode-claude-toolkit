@@ -1122,3 +1122,31 @@ describe('запасной выбор: затормозенная свободн
     expect(r.orgId).toBe('org-open')
   })
 })
+
+describe('chooseBirthOrg: текущая скорость расхода (09.12.2026)', () => {
+  // Форма живого случая 08:18–08:26Z: у oeliseva неделя нужнее (нужда заметно больше допуска), поэтому
+  // без скорости её окно «успеет сброситься» и все новые уходят ей; но прямо сейчас её пятичасовое окно
+  // горит вчетверо быстрее, чем у соседки, и со скоростью оно упирается в стену до сброса.
+  const NOW = Date.parse('2026-12-09T08:20:00Z')
+  const H = 3_600_000
+  const reading = (orgId: string, u5: number, u7: number, r7h: number) => ({
+    orgId, measuredAt: NOW,
+    windows: [{ name: '5h', util: u5, resetAt: NOW + 4 * H }, { name: 'week', util: u7, resetAt: NOW + r7h * H }],
+  })
+  const cands = ['oel', 'ber'].map(orgId => ({ orgId, tokenAlive: true, needsRelogin: false }))
+  const base = () => ({
+    candidates: cands, nowMs: NOW, maxReadingAgeMs: 9e9, seed: 's',
+    readings: new Map([['oel', reading('oel', 0.15, 0.14, 82)], ['ber', reading('ber', 0.10, 0.45, 82)]]) as any,
+    pinsByOrg: new Map([['oel', 10], ['ber', 7]]),
+  })
+  test('без скорости решает недельная нужда: приток идёт на oeliseva (прежнее поведение)', () => {
+    expect(chooseBirthOrg(base()).orgId).toBe('oel')
+  })
+  test('с текущей скоростью выигрывает та, чьё окно горит медленнее', () => {
+    const r = chooseBirthOrg({ ...base(), recentRates: (o: string) => ({ '5h': o === 'oel' ? 0.45 : 0.10 }) })
+    expect(r.orgId).toBe('ber')
+  })
+  test('скорость неизвестна (null) — считается как без неё, а не как ноль', () => {
+    expect(chooseBirthOrg({ ...base(), recentRates: () => null }).orgId).toBe('oel')
+  })
+})

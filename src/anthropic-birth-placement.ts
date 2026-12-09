@@ -133,6 +133,12 @@ export interface BirthPlacementInput {
   readings: Map<string, OrgUsageReading>
   /** Живые пины по организациям — сколько сессий уже посажено. */
   pinsByOrg: Map<string, number>
+  /**
+   * ТЕКУЩАЯ скорость расхода окон организации (доля/час, src/placement-rate.ts). Нет функции или
+   * `null` — расчёт берёт среднюю с начала окна, как раньше. 🔴 До 09.12.2026 это поле не
+   * заполнял никто, и разгон новой волны агентов расчёт не видел.
+   */
+  recentRates?: (orgId: string) => Record<string, number> | null
   nowMs: number
   /** Показание старше этого — не измерение, а воспоминание. */
   maxReadingAgeMs: number
@@ -177,7 +183,7 @@ export function chooseBirthOrg(input: BirthPlacementInput): BirthPlacementResult
   for (const c of eligible) {
     const r = input.readings.get(c.orgId)
     if (!r || r.windows.length === 0 || input.nowMs - r.measuredAt > input.maxReadingAgeMs) continue
-    orgs.push({ name: c.orgId, windows: r.windows, activeAgents: input.pinsByOrg.get(c.orgId) ?? 0, weekGoal: true })
+    orgs.push({ name: c.orgId, windows: r.windows, activeAgents: input.pinsByOrg.get(c.orgId) ?? 0, weekGoal: true, recentRates: input.recentRates?.(c.orgId) ?? null })
   }
   // 🔴 СРАВНИВАТЬ ОДНУ С НИЧЕМ НЕЛЬЗЯ: если свежо измерена одна организация из двух живых,
   // «выбор» всегда отдавал бы её — даже на грани стены, — а неизмеренную морил бы голодом.

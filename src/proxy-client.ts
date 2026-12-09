@@ -717,7 +717,10 @@ export class ProxyClient {
    */
   private readonly lastRealTurnAt: Map<string, number> = new Map()
   /** ПИД поверх выбора при рождении (src/placement-control.ts); выключен, пока нет файла ручки. */
-  private readonly placementController = new PlacementController()
+  /** Боевой регулятор: состояние (обучение, траектория) ПЕРЕЖИВАЕТ перезапуск (слово фаундера 09.12.2026, TG 104418).
+   *  Витринная проба «что бы решил сейчас» создаёт свой контроллер БЕЗ пути — она ничего не пишет. */
+  private readonly placementController = new PlacementController(
+    process.env.CLAUDE_PLACEMENT_STATE_PATH ?? join(homedir(), '.claude-local', 'placement-state.json'))
   /** Путь файла ручки; тесты подставляют свой. */
   private placementConfigPath: string | undefined
   private orgModelRules: (() => Record<string, string[]>) | undefined
@@ -3913,6 +3916,10 @@ export class ProxyClient {
       try {
         const session = this.store.getOrCreate(sid, ps.ownerPid, () => this.createEngine(sid))
         session.model = ps.model
+        // Класс сессии для регулятора (opus/sonnet/haiku/fable) — из той же записи слепка: он жил только в
+        // памяти, и после перезапуска каждая поднятая сессия считалась запасным «Opus» (слово фаундера 09.12.2026,
+        // TG 104418, задача 18d547e4). Модель в слепке уже есть — отдельного хранилища не нужно.
+        if (typeof ps.model === 'string' && ps.model) this.sessionClassById.set(sid, sessionClass('anthropic', ps.model))
         if (this.restorePinForRevivedSession(sid, ps.orgId) === 'account-unavailable') {
           this.recordReviveDrop(sid, ps, 'account-unavailable')
           continue

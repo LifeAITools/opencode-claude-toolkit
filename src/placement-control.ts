@@ -20,7 +20,8 @@
  *   }
  * Нет файла / битый / enabled=false — регулятор не участвует, и это видно в причине выбора.
  */
-import { readFileSync, statSync } from 'fs'
+import { readFileSync, statSync, writeFileSync, renameSync, mkdirSync } from 'fs'
+import { dirname } from 'path'
 import { homedir } from 'os'
 import { join } from 'path'
 import { pidStep, newPidState, type PidGains, type PidLimits, type PidAdaptation, type PidState, type PidOutput } from './placement-pid.js'
@@ -203,9 +204,63 @@ export function loadPlacementControl(path = DEFAULT_PLACEMENT_CONFIG_PATH): Plac
  * Состояния регуляторов по организациям — живут в процессе прокси. Ключ состояния включает
  * цель (`drain`/`balance` и её параметры): смена ручки начинает новую траекторию.
  */
+/**
+ * 🔴 СОСТОЯНИЕ РЕГУЛЯТОРА ПЕРЕЖИВАЕТ ПЕРЕЗАПУСК (слово фаундера 09.12.2026, TG 104418, задача 18d547e4).
+ * Было: всё в памяти. У oeliseva перезапуск стирал 32 наблюдения и оценку усиления θ=2.96, накопленные за
+ * часы, и регулятор возвращался к «усиление 1». Теперь обучение (sxy, sxx, observations) и интеграл
+ * переносятся ВСЕГДА, а траектория и последний шаг (t0, util0, lastUtil, lastMs, производная, последний
+ * выход) — ТОЛЬКО если запись свежая: производная по старой паре точек после простоя даёт выброс.
+ */
+const PERSIST_FRESH_MS = 30 * 60_000
+const PERSIST_MIN_GAP_MS = 30_000
+interface PersistedController { version: 1; savedAt: number; states: Record<string, PidState>; lastStepAt: Record<string, number> }
+
 export class PlacementController {
   private readonly states = new Map<string, PidState>()
   private lastStepAt = new Map<string, number>()
+  private lastSavedAt = 0
+
+  /** `path` необязателен: без него контроллер живёт в памяти и ничего не пишет (прежнее поведение испытаний). */
+  constructor(private readonly path?: string, nowMs: number = Date.now()) {
+    if (!path) return
+    try {
+      const raw = JSON.parse(readFileSync(path, 'utf8')) as Partial<PersistedController>
+      if (!raw || raw.version !== 1 || typeof raw.states !== 'object' || raw.states === null) return
+      const fresh = typeof raw.savedAt === 'number' && nowMs - raw.savedAt <= PERSIST_FRESH_MS
+      const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
+      const numOrNull = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+      for (const [org, st] of Object.entries(raw.states)) {
+        if (!st || typeof st !== 'object') continue
+        const s = newPidState()
+        s.sxy = num(st.sxy, 0); s.sxx = num(st.sxx, 0); s.observations = num(st.observations, 0); s.integral = num(st.integral, 0)
+        if (fresh) {
+          s.t0Ms = numOrNull(st.t0Ms); s.util0 = numOrNull(st.util0)
+          s.targetKey = typeof st.targetKey === 'string' ? st.targetKey : null
+          s.derivFiltered = num(st.derivFiltered, 0); s.lastUtil = numOrNull(st.lastUtil); s.lastMs = numOrNull(st.lastMs)
+          s.lastOutput = num(st.lastOutput, 0)
+          const at = raw.lastStepAt?.[org]; if (typeof at === 'number') this.lastStepAt.set(org, at)
+        }
+        this.states.set(org, s)
+      }
+    } catch { /* нет файла или битый — пустое состояние: регулятор обучится заново, служба не падает */ }
+  }
+
+  /** Записать состояние (атомарно). Без пути — ничего. Не чаще раза в 30 с, если не `force`. */
+  save(nowMs: number = Date.now(), force = true): void {
+    if (!this.path) return
+    if (!force && nowMs - this.lastSavedAt < PERSIST_MIN_GAP_MS) return
+    try {
+      mkdirSync(dirname(this.path), { recursive: true })
+      const body: PersistedController = {
+        version: 1, savedAt: nowMs,
+        states: Object.fromEntries(this.states), lastStepAt: Object.fromEntries(this.lastStepAt),
+      }
+      const tmp = this.path + '.tmp'
+      writeFileSync(tmp, JSON.stringify(body)); renameSync(tmp, this.path)
+      this.lastSavedAt = nowMs
+    } catch { /* запись — наилучшее усилие: путь запроса она ломать не вправе */ }
+  }
+
   /** Последний ответ регулятора по организации — для показа человеку, на выбор не влияет. */
   private lastOut = new Map<string, { weight: number; mode: string; braked: boolean; reason: string; terms: PidOutput['terms']; at: number }>()
 
@@ -262,6 +317,7 @@ export class PlacementController {
       nowMs, util: w5.util, sessionsByClass, inflowSinceLast: inflow, target,
     }, cfg.gains, cfg.limits, cfg.adapt)
     this.lastStepAt.set(orgId, nowMs)
+    this.save(nowMs, false)
     this.lastOut.set(orgId, { weight: out.weight, mode, braked: out.braked, reason: out.reason, terms: out.terms, at: nowMs })
     // 🔴 НЕДЕЛЯ — ВТОРОЙ ТОРМОЗ (слово фаундера 14.11.2026, TG 85965: «PID на основе данных об
     // окне, данных об остатке дней до исчерпания»). ПИД ведёт 5ч-окно, а неделя — другое окно

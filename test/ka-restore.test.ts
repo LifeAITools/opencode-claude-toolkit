@@ -86,6 +86,27 @@ describe('KA restore — revive a still-warm session across a restart', () => {
   })
 })
 
+describe('KA restore — класс сессии переживает перезапуск (09.12.2026, TG 104418)', () => {
+  // Регулятор считает нагрузку по классу сессии (opus/sonnet/haiku/fable): у них разные коэффициенты расхода
+  // окна. Класс жил только в памяти, и после перезапуска каждая поднятая сессия считалась «Opus» (запасное
+  // значение), даже если шла на Sonnet: нагрузка завышалась или занижалась в разы.
+  test('сессия на Sonnet после подъёма из слепка снова считается Sonnet, а не запасным Opus', async () => {
+    const path = join(TMP, 'class.json')
+    const a = mkClient({ kaSnapshotPath: path })
+    const sonnet = JSON.stringify({ ...JSON.parse(reqBody()), model: 'claude-sonnet-5-5' })
+    const r = await a.c.handleRequest(sonnet, {}, { sessionId: 'class-1', sourcePid: process.pid })
+    await r.text().catch(() => {})
+    await Bun.sleep(200)
+    expect((a.c as any).sessionClassById.get('class-1')).toBe('anthropic/sonnet')
+    a.c.stop()
+
+    const b = mkClient({ kaSnapshotPath: path })           // «новый процесс»: память пуста, слепок на диске
+    expect(b.c.listSessions().find((s) => s.sessionId === 'class-1')).toBeDefined()
+    expect((b.c as any).sessionClassById.get('class-1')).toBe('anthropic/sonnet')
+    b.c.stop()
+  })
+})
+
 describe('KA restore — drop a snapshot that cannot be safely revived', () => {
   test('a long-dead cache is dropped (cache-already-dead), no engine revived', () => {
     const path = join(TMP, 'stale.json')

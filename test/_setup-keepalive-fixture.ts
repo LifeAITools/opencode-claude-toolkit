@@ -13,6 +13,8 @@ import { join } from 'path'
 // Ставится ДО загрузки любого модуля: путь по умолчанию читается при импорте.
 process.env.CLAUDE_ORG_VAULT_PATH ??= join(mkdtempSync(join(tmpdir(), '__test_org_vault_')), 'org-vault.json')
 // Стены организаций (src/org-wall-state.ts) — тоже своё на прогон: 46 испытаний создают ProxyClient, и без этого каждое писало бы в боевой файл.
+// Состояние регулятора — тоже своё на прогон (иначе ProxyClient испытаний писал бы в боевой placement-state.json).
+process.env.CLAUDE_PLACEMENT_STATE_PATH ??= join(mkdtempSync(join(tmpdir(), '__test_placement_')), 'placement-state.json')
 process.env.CLAUDE_ORG_WALL_STATE_PATH ??= join(mkdtempSync(join(tmpdir(), '__test_org_wall_')), 'org-wall-state.json')
 
 const FIXTURE_PATH = '/tmp/__test_keepalive_fixture_global.json'

@@ -68,6 +68,21 @@ export class WindowRateTracker {
     return Math.max(0, (last.util - first.util) / (dt / HOUR_MS))
   }
 
+  /** Все ряды как есть — для записи на диск (перезапуск не должен обнулять «текущую скорость»). */
+  export(): Record<string, RateSample[]> {
+    const out: Record<string, RateSample[]> = {}
+    for (const [k, s] of this.series) out[k] = s.map(p => ({ ...p }))
+    return out
+  }
+
+  /** Поднять ряды с диска. Точки старше горизонта не нужны: по ним скорость всё равно не считается. */
+  restore(saved: Record<string, RateSample[]>, now: number): void {
+    for (const [k, pts] of Object.entries(saved)) {
+      const keep = pts.filter(p => now - p.at <= this.opts.spanMs).sort((a, b) => a.at - b.at)
+      if (keep.length) this.series.set(k, keep.slice(-this.opts.maxSamples))
+    }
+  }
+
   /** Скорости по всем окнам организации в форме, которую ждёт `PlacementOrg.recentRates`. */
   ratesFor(orgId: string, windows: string[], now: number): Record<string, number> | null {
     const out: Record<string, number> = {}

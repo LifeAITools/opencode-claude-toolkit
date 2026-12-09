@@ -791,6 +791,16 @@ export class ProxyClient {
     // с моментом сброса читается с диска ДО замеров, а не вместо них.
     this.orgWalls = new OrgWallState(opts.orgWallStatePath ?? process.env.CLAUDE_ORG_WALL_STATE_PATH ?? join(homedir(), '.claude-local', 'org-wall-state.json'))
     this.orgWalls.prune(Date.now())
+    // 🔴 ПОКАЗАНИЯ ЗАПАСА И СКОРОСТЬ РАСХОДА ТОЖЕ ПЕРЕЖИВАЮТ ПЕРЕЗАПУСК (задача 18d547e4): сторож запаса читает
+    // `rateLimitByOrg`, посадка — ряд скорости. Поднимаем только свежее (ORG_USAGE_MAX_AGE_MS): старое показание —
+    // воспоминание, и «не знаю» честнее числа без возраста.
+    {
+      const nowMs = Date.now()
+      for (const [org, r] of Object.entries(this.orgWalls.freshReadings(nowMs, ORG_USAGE_MAX_AGE_MS))) {
+        this.rateLimitByOrg.set(org, r.snapshot as unknown as RateLimitSnapshot)
+      }
+      this.windowRates.restore(this.orgWalls.savedRates(), nowMs)
+    }
     this.seedOrgUsageFromQuotaStatus()
     this.orgIdResolver = opts.orgIdResolver ?? new FileOrgIdResolver()
     this.prefixHistoryPath = opts.prefixHistoryPath ?? PREFIX_HISTORY_PATH
@@ -1892,6 +1902,24 @@ export class ProxyClient {
     for (const [orgId, r] of this.orgUsage) {
       for (const w of r.windows) this.windowRates.note(orgId, w.name, w.util, r.measuredAt)
     }
+    this.persistReadings()
+  }
+
+  /**
+   * Записать показания запаса и ряды скорости на диск (минутный тик, не каждый ход). Время записи — по часам
+   * прокси; для организации, которой не меняли показание, прежний штамп остаётся, чтобы возраст не молодел.
+   */
+  private persistReadings(): void {
+    try {
+      const now = Date.now()
+      const prev = this.orgWalls.freshReadings(now, Number.MAX_SAFE_INTEGER)
+      const readings: Record<string, { at: number; snapshot: Record<string, unknown> }> = {}
+      for (const [org, snap] of this.rateLimitByOrg) {
+        const same = prev[org] && JSON.stringify(prev[org]!.snapshot) === JSON.stringify(snap)
+        readings[org] = { at: same ? prev[org]!.at : now, snapshot: snap as unknown as Record<string, unknown> }
+      }
+      this.orgWalls.syncReadings(readings, this.windowRates.export())
+    } catch { /* запись — наилучшее усилие */ }
   }
   /** Test seam — снять ряд и прочитать скорость по организации. */
   _sampleWindowRatesForTest(): void { this.sampleWindowRates() }

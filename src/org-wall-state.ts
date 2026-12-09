@@ -34,11 +34,21 @@ export interface UsageEntry {
   lastCallAt?: number
 }
 
-interface FileShape { version: 1; orgs: Record<string, WallEntry>; usage?: Record<string, UsageEntry> }
+/** Показание запаса организации из заголовков ответа (то, что читает сторож запаса). `at` — когда записано. */
+export interface ReadingEntry { at: number; snapshot: Record<string, unknown> }
+/** Точки ряда скорости расхода окна: ключ `org|окно`. */
+export type RateSeries = Record<string, Array<{ at: number; util: number }>>
+
+interface FileShape {
+  version: 1; orgs: Record<string, WallEntry>; usage?: Record<string, UsageEntry>
+  readings?: Record<string, ReadingEntry>; rates?: RateSeries
+}
 
 export class OrgWallState {
   private orgs: Record<string, WallEntry> = {}
   private usage: Record<string, UsageEntry> = {}
+  private readings: Record<string, ReadingEntry> = {}
+  private rates: RateSeries = {}
 
   constructor(private readonly path: string) {
     try {
@@ -61,8 +71,45 @@ export class OrgWallState {
           this.usage[org] = e
         }
       }
+      // Разделы `readings` и `rates` (задача 18d547e4): старый файл без них читается как есть, мусор в них — пропуск.
+      if (raw && typeof raw === 'object' && raw.readings && typeof raw.readings === 'object') {
+        for (const [org, r] of Object.entries(raw.readings)) {
+          if (!r || typeof r !== 'object' || typeof r.at !== 'number' || !Number.isFinite(r.at)) continue
+          if (!r.snapshot || typeof r.snapshot !== 'object') continue
+          this.readings[org] = { at: r.at, snapshot: r.snapshot }
+        }
+      }
+      if (raw && typeof raw === 'object' && raw.rates && typeof raw.rates === 'object') {
+        for (const [k, pts] of Object.entries(raw.rates)) {
+          if (!Array.isArray(pts)) continue
+          const clean = pts.filter(p => p && typeof p.at === 'number' && Number.isFinite(p.at) && typeof p.util === 'number' && Number.isFinite(p.util))
+          if (clean.length) this.rates[k] = clean.map(p => ({ at: p.at, util: p.util }))
+        }
+      }
     } catch { /* нет файла или битый — пустое состояние: подсказка, а не источник истины */ }
   }
+
+  /**
+   * Записать показания запаса и ряды скорости одним проходом (вызывает минутный тик, а не каждый ход:
+   * показание приходит с каждым ответом, и писать диск на каждый ответ значило бы бить по нему сотни раз в минуту).
+   * Пишет на диск, только если что-то изменилось.
+   */
+  syncReadings(readings: Record<string, ReadingEntry>, rates: RateSeries): void {
+    const next = JSON.stringify({ readings, rates })
+    if (next === JSON.stringify({ readings: this.readings, rates: this.rates })) return
+    this.readings = readings
+    this.rates = rates
+    this.persist()
+  }
+
+  /** Показания, которым ещё можно верить в момент `now` (старше `maxAgeMs` — воспоминание, не поднимаем). */
+  freshReadings(now: number, maxAgeMs: number): Record<string, ReadingEntry> {
+    const out: Record<string, ReadingEntry> = {}
+    for (const [org, r] of Object.entries(this.readings)) if (now - r.at <= maxAgeMs) out[org] = r
+    return out
+  }
+
+  savedRates(): RateSeries { return this.rates }
 
   /** Поставщик попросил не звонить до `until` (retry-after у справочного опроса). */
   noteUsagePause(orgId: string, until: number, _now: number): void {
@@ -133,7 +180,7 @@ export class OrgWallState {
     try {
       mkdirSync(dirname(this.path), { recursive: true })
       const tmp = this.path + '.tmp'
-      const body: FileShape = { version: 1, orgs: this.orgs, usage: this.usage }
+      const body: FileShape = { version: 1, orgs: this.orgs, usage: this.usage, readings: this.readings, rates: this.rates }
       writeFileSync(tmp, JSON.stringify(body))
       renameSync(tmp, this.path)
     } catch { /* запись — наилучшее усилие: путь запроса она ломать не вправе */ }

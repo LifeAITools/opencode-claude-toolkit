@@ -3,7 +3,7 @@
  * стена, записанная одним экземпляром, обязана быть видна новому (путь к файлу общий, как после рестарта).
  */
 import { describe, test, expect } from 'bun:test'
-import { mkdtempSync } from 'fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { ProxyClient } from '../src/proxy-client'
@@ -56,5 +56,48 @@ describe('wallResetsFromRefusal: срок стены берётся из заг�
   })
   test('ничего не названо — пусто, срок не выдумывается', () => {
     expect(wallResetsFromRefusal(parseRateLimitHeaders(headers({})), NOW)).toEqual({})
+  })
+})
+
+// Задача 18d547e4, пункты описи: показание запаса по организации (читает сторож запаса) и ряд скорости расхода
+// окна (читает посадка) жили только в памяти. После перезапуска сторож не видел занятости до первого хода по
+// каждой организации, а скорость «не знаю» держалась минимум 10 минут.
+describe('ProxyClient: показания запаса и скорость окон переживают «перезапуск»', () => {
+  const mk = (path: string) => new ProxyClient({ orgWallStatePath: path, quotaStatusPath: join(tmpdir(), '__no_such_quota.json') } as any) as any
+  const tmpPath = () => join(mkdtempSync(join(tmpdir(), '__test_pc_read_')), 'org-wall-state.json')
+
+  test('показание организации, записанное прежним экземпляром, видно новому', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    const resetAt = Math.floor(Date.now() / 1000) + 3600
+    a.rateLimitByOrg.set('org-a', { status: 'allowed', resetAt, resetAt7d: null, claim: 'five_hour', retryAfter: null, utilization5h: 0.91, utilization7d: 0.4 })
+    a.sampleWindowRates()                                   // минутный тик: сюда же пишется состояние
+    const b = mk(path)
+    expect(b.rateLimitByOrg.get('org-a')?.utilization5h).toBe(0.91)
+    expect(b.rateLimitByOrg.get('org-a')?.resetAt).toBe(resetAt)
+  })
+  test('показание старше срока жизни не поднимается: «не знаю», а не воспоминание', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    a.rateLimitByOrg.set('old', { status: 'allowed', resetAt: null, claim: null, retryAfter: null, utilization5h: 0.95, utilization7d: null })
+    a.sampleWindowRates()
+    const raw = JSON.parse(readFileSync(path, 'utf8')); raw.readings.old.at = Date.now() - 3 * 3_600_000
+    writeFileSync(path, JSON.stringify(raw))
+    expect(mk(path).rateLimitByOrg.has('old')).toBe(false)
+  })
+  test('ряд скорости переживает перезапуск: скорость считается сразу, а не после 10 минут', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    const now = Date.now()
+    a.windowRates.note('org-a', '5h', 0.30, now - 20 * 60_000)
+    a.windowRates.note('org-a', '5h', 0.36, now - 1_000)
+    a.sampleWindowRates()
+    const b = mk(path)
+    expect(b._windowRateForTest('org-a', '5h', now)).toBeGreaterThan(0.1)
+  })
+  test('битый раздел показаний не роняет старт', () => {
+    const path = tmpPath()
+    writeFileSync(path, JSON.stringify({ version: 1, orgs: {}, readings: 'мусор', rates: { x: 'мусор' } }))
+    expect(() => mk(path)).not.toThrow()
   })
 })

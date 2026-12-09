@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  verdictsFromRows, createSessionLivenessPoller, combineLiveness, SESSION_LIVENESS_MAX_AGE_MS,
+  verdictsFromRows, createSessionLivenessPoller, combineLiveness, SESSION_LIVENESS_MAX_AGE_MS, warmOffFromRows,
 } from './session-liveness-mirror.js'
 
 const cfg = { url: 'http://x/api/presence/sessions', secretFile: undefined, idKey: 'I', secretKey: 'S' }
@@ -125,5 +125,50 @@ describe('combineLiveness', () => {
   test('«мертва» только если сказал реестр и никто не поручился', () => {
     expect(combineLiveness(() => undefined, () => false)('s')).toBe(false)
     expect(combineLiveness(() => undefined, () => undefined)('s')).toBeUndefined()
+  })
+})
+
+// 09.12.2026, слово фаундера TG 104511: «прокси ничего не решает: читает флаг из реестра и исполняет».
+// Дверь /api/presence/sessions с 318c77a5 отдаёт у каждой строки warm:{decision:on|off, basis}.
+describe('флаг «греть» из реестра присутствия', () => {
+  test('только decision=off гасит выстрел; on, нет поля, known:false и мусор — греем', () => {
+    const off = warmOffFromRows([
+      { sessionId: 'a', known: true, warm: { decision: 'off', basis: 'helper_closed_over_8h' } },
+      { sessionId: 'b', known: true, warm: { decision: 'on', basis: 'main_alive_or_unproven_dead' } },
+      { sessionId: 'c', known: true },
+      { sessionId: 'd', known: false, warm: { decision: 'off' } },       // нет записи: «не знаю», а не «не греть»
+      { sessionId: 'e', known: true, warm: { decision: 'выкл' } },       // незнакомое значение — не «off»
+      { sessionId: '', known: true, warm: { decision: 'off' } },
+    ] as any)
+    expect([...off]).toEqual(['a'])
+  })
+  test('слепок: isWarmOff по номеру из опроса; нет слепка и старый слепок — греем', async () => {
+    let t = 1_000
+    const p = createSessionLivenessPoller({
+      config: cfg, listSessionIds: () => ['a', 'b'], now: () => t,
+      readCreds: () => ({ id: 'i', secret: 's' }),
+      fetchImpl: (async () => new Response(JSON.stringify({ sessions: [
+        { sessionId: 'a', alive: 'unknown', known: true, warm: { decision: 'off', basis: 'helper_closed_over_8h' } },
+        { sessionId: 'b', alive: 'alive', known: true, warm: { decision: 'on', basis: 'main_alive_or_unproven_dead' } },
+      ] }), { status: 200 })) as any,
+    })
+    expect(p.isWarmOff('a')).toBe(false)                       // слепка ещё нет
+    await p.refresh()
+    expect(p.isWarmOff('a')).toBe(true)
+    expect(p.isWarmOff('b')).toBe(false)
+    expect(p.isWarmOff('нет такой')).toBe(false)
+    t += SESSION_LIVENESS_MAX_AGE_MS + 1
+    expect(p.isWarmOff('a')).toBe(false)                       // слепок протух — решение могло смениться
+  })
+  test('ошибка сети не стирает и не выдумывает флаг: прежний слепок живёт до срока', async () => {
+    let t = 1_000, fail = false
+    const p = createSessionLivenessPoller({
+      config: cfg, listSessionIds: () => ['a'], now: () => t,
+      readCreds: () => ({ id: 'i', secret: 's' }),
+      fetchImpl: (async () => fail ? new Response('x', { status: 500 })
+        : new Response(JSON.stringify({ sessions: [{ sessionId: 'a', known: true, warm: { decision: 'off' } }] }), { status: 200 })) as any,
+    })
+    await p.refresh(); fail = true; t += 60_000; await p.refresh()
+    expect(p.isWarmOff('a')).toBe(true)
   })
 })

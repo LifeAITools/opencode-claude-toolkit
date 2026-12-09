@@ -266,13 +266,6 @@ const presenceSupersede = createPresenceSupersede({
 })
 presenceSupersede.start()
 
-// Решение «греть ли» из SynqTask (member.warm): off — выстрел прогрева пропускаем, сессию не снимаем.
-const warmDecision = createWarmDecisionPoller({
-  config: warmDecisionConfig(),
-  onError: (msg) => console.error(`[claude-max-proxy] решения «греть ли» не прочитаны — греем по своему правилу: ${msg}`),
-})
-warmDecision.start()
-
 // Жива ли сессия — по реестру присутствия (01.12.2026, слово фаундера TG 98347/98349): «мертва» приходит
 // только от сборщика по положительному свидетельству; «не знаю» и нет строки — греем как раньше.
 // Выключен, пока не задан SESSION_LIVENESS_URL. Номера сессий берём у самого прокси (замыкание: клиент создаётся ниже).
@@ -312,7 +305,7 @@ const proxyClient = new ProxyClient({
     // какие из них текущие (14.11.2026, session-f933b5aa снята живой). Не знает — часы.
     // Сначала сетевой слепок сторожа флота (прокси может стоять на другой машине), потом локальный файл.
     // «Жива» от любого источника сильнее «вытеснена»; вытеснение — только когда никто не поручился.
-    isWarmOff: (sid: string) => warmDecision.isWarmOff(sid),
+    isWarmOff: (sid: string) => sessionLiveness.isWarmOff(sid),
     isSessionAlive: (sid: string) => {
       const alive = firstAlive(fleetStatusPoller.isSessionAlive, fleetSessionLiveness(fleetSessionsPath()))(sid)
       if (alive === true) return true
@@ -486,7 +479,6 @@ import { createGoDoorModule, goDoorReadiness } from './modules/go-door.js'
 import { createOpenDesignDoorModule } from './modules/open-design-door.js'
 import { anthropicOrgModelRules, providerRegistryPath } from './anthropic-org-models.js'
 import { fleetSessionLiveness, fleetSessionsPath } from './fleet-session-liveness.js'
-import { createWarmDecisionPoller, warmDecisionConfig } from './warm-decision.js'
 import { createSessionLivenessPoller, sessionLivenessConfig, combineLiveness } from './session-liveness-mirror.js'
 import { createPresenceSupersede, contextPresenceReader } from './presence-supersede.js'
 import { createFleetStatusPoller, fleetStatusConfig, firstAlive } from './fleet-status-liveness.js'

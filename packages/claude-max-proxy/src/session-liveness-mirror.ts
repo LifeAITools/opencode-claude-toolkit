@@ -41,7 +41,22 @@ export function sessionLivenessConfig(env: NodeJS.ProcessEnv = process.env): Ses
   }
 }
 
-interface Row { sessionId?: unknown; alive?: unknown; known?: unknown; lastSeenAgeSec?: unknown; ownerMemberId?: unknown }
+interface Row { sessionId?: unknown; alive?: unknown; known?: unknown; lastSeenAgeSec?: unknown; ownerMemberId?: unknown; warm?: { decision?: unknown } | null }
+
+/**
+ * Номера сессий, которым реестр поставил `warm.decision === 'off'` (дверь с сервера 318c77a5, 09.12.2026).
+ * Политику «кого греть» ведёт владелец реестра, прокси её только исполняет (слово фаундера TG 104511).
+ * Гасит ТОЛЬКО точное `off` у известной сессии: `on`, нет поля, `known:false` и незнакомое значение — греем
+ * (рельса no-cache-cooling: охлаждать только по положительному указанию).
+ */
+export function warmOffFromRows(rows: Row[]): Set<string> {
+  const out = new Set<string>()
+  for (const r of rows) {
+    if (typeof r.sessionId !== 'string' || r.sessionId === '' || r.known === false) continue
+    if (r.warm && r.warm.decision === 'off') out.add(r.sessionId)
+  }
+  return out
+}
 
 /**
  * Номер сессии → участник-хозяин по строкам реестра. Только у известных сессий и только непустая строка:
@@ -113,7 +128,7 @@ export function createSessionLivenessPoller(opts: {
   const now = opts.now ?? Date.now
   const doFetch = opts.fetchImpl ?? fetch
   const readCreds = opts.readCreds ?? ((c: SessionLivenessConfig) => (c.secretFile ? readEnvFile(c.secretFile, c.idKey, c.secretKey) : null))
-  let snap: { at: number; verdicts: Map<string, boolean>; owners: Map<string, string> } | null = null
+  let snap: { at: number; verdicts: Map<string, boolean>; owners: Map<string, string>; warmOff: Set<string> } | null = null
   let timer: ReturnType<typeof setInterval> | null = null
   let lastErr: string | null = null
 
@@ -122,7 +137,7 @@ export function createSessionLivenessPoller(opts: {
     if (!url) return 'disabled'
     try {
       const ids = opts.listSessionIds().filter((s) => s && !s.includes(','))
-      if (ids.length === 0) { snap = { at: now(), verdicts: new Map(), owners: new Map() }; return null }
+      if (ids.length === 0) { snap = { at: now(), verdicts: new Map(), owners: new Map(), warmOff: new Set() }; return null }
       const creds = readCreds(opts.config)
       if (!creds) throw new Error('нет учётки для чтения присутствия')
       const res = await doFetch(`${url}?sessions=${encodeURIComponent(ids.join(','))}`, {
@@ -136,7 +151,7 @@ export function createSessionLivenessPoller(opts: {
       const dead = [...verdicts.values()].filter((v) => v === false).length
       const alive = verdicts.size - dead
       const prevDead = snap ? [...snap.verdicts.values()].filter((v) => v === false).length : -1
-      snap = { at: now(), verdicts, owners: ownersFromRows(doc.sessions) }
+      snap = { at: now(), verdicts, owners: ownersFromRows(doc.sessions), warmOff: warmOffFromRows(doc.sessions) }
       lastErr = null
       if (dead !== prevDead) opts.onChange?.(dead, alive)
       return null
@@ -162,6 +177,11 @@ export function createSessionLivenessPoller(opts: {
     ownerOf(sessionId: string): string | undefined {
       if (!snap || now() - snap.at > SESSION_LIVENESS_MAX_AGE_MS) return undefined
       return snap.owners.get(sessionId)
+    },
+    /** Реестр решил «не греть» — по слепку; нет слепка, слепок старый, нет строки — false (греем). */
+    isWarmOff(sessionId: string): boolean {
+      if (!snap || now() - snap.at > SESSION_LIVENESS_MAX_AGE_MS) return false
+      return snap.warmOff.has(sessionId)
     },
     refresh,
     start() {

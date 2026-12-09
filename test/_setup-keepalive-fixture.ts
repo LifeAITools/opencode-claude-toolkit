@@ -12,6 +12,8 @@ import { join } from 'path'
 // Хранилище токенов организаций — своё на прогон, не боевое (~/.claude-local/org-vault.json).
 // Ставится ДО загрузки любого модуля: путь по умолчанию читается при импорте.
 process.env.CLAUDE_ORG_VAULT_PATH ??= join(mkdtempSync(join(tmpdir(), '__test_org_vault_')), 'org-vault.json')
+// Стены организаций (src/org-wall-state.ts) — тоже своё на прогон: 46 испытаний создают ProxyClient, и без этого каждое писало бы в боевой файл.
+process.env.CLAUDE_ORG_WALL_STATE_PATH ??= join(mkdtempSync(join(tmpdir(), '__test_org_wall_')), 'org-wall-state.json')
 
 const FIXTURE_PATH = '/tmp/__test_keepalive_fixture_global.json'
 writeFileSync(FIXTURE_PATH, JSON.stringify({

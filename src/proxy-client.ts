@@ -82,6 +82,7 @@ import { PlacementController, loadPlacementControl, loadModelAllowlist, activeLo
 import { orgsAllowedForModel, parseModelAllowlist, type ModelAllowlist } from './org-model-allowlist.js'
 import { sessionClass } from './placement-pid.js'
 import { WindowRateTracker } from './placement-rate.js'
+import { OrgWallState } from './org-wall-state.js'
 
 /** Сессия считается РАБОТАЮЩЕЙ для нагрузки регулятора, если настоящий ход был за это время. */
 const ACTIVE_LOAD_WINDOW_MS = 15 * 60_000
@@ -298,6 +299,8 @@ export interface ProxyClientOptions {
    * сравнивать» — именно так 14.11.2026 сессия села в исчерпанную организацию.
    */
   quotaStatusPath?: string
+  /** Файл стен организаций (переживает перезапуск). Испытания обязаны задавать свой — иначе пишут в боевой. */
+  orgWallStatePath?: string
 
   /** Optional: how to check PID liveness. Default: POSIX kill -0 */
   livenessChecker?: ILivenessChecker
@@ -695,6 +698,8 @@ export class ProxyClient {
   private orgUsageTimer: ReturnType<typeof setInterval> | null = null
   /** Текущая скорость расхода окон организаций — вход выбора при рождении (src/placement-rate.ts). */
   private readonly windowRates = new WindowRateTracker()
+  /** Стена организации (поставщик отказал) с моментом сброса — ПЕРЕЖИВАЕТ перезапуск (src/org-wall-state.ts). */
+  private orgWalls!: OrgWallState
   private rateSamplerTimer: ReturnType<typeof setInterval> | null = null
   /** До какого момента справочный вызов запаса этой организации отдыхает (429 retry-after). */
   private readonly orgUsageBackoffUntil: Map<string, number> = new Map()
@@ -775,6 +780,10 @@ export class ProxyClient {
     // 11:13Z: активной была oeliseva с неделей 100% → 38 отказов 429 за час. Снимок сторожа
     // квоты несёт те же окна с их собственным issuedAt: возраст у него свой и честный, поэтому
     // строка без числа НЕ становится нулём (правило null-is-not-zero).
+    // 🔴 СТЕНА ПЕРЕЖИВАЕТ ПЕРЕЗАПУСК (слово фаундера 09.12.2026, TG 104418, задача 18d547e4): отказ поставщика
+    // с моментом сброса читается с диска ДО замеров, а не вместо них.
+    this.orgWalls = new OrgWallState(opts.orgWallStatePath ?? process.env.CLAUDE_ORG_WALL_STATE_PATH ?? join(homedir(), '.claude-local', 'org-wall-state.json'))
+    this.orgWalls.prune(Date.now())
     this.seedOrgUsageFromQuotaStatus()
     this.orgIdResolver = opts.orgIdResolver ?? new FileOrgIdResolver()
     this.prefixHistoryPath = opts.prefixHistoryPath ?? PREFIX_HISTORY_PATH
@@ -1962,6 +1971,7 @@ export class ProxyClient {
       candidates, readings: this.orgUsage, pinsByOrg, nowMs: now,
       maxReadingAgeMs: ORG_USAGE_MAX_AGE_MS, seed: sessionId, weights, hardBrake: ctl.brakeMode === 'hard',
       recentRates: (orgId: string) => this.windowRates.ratesFor(orgId, ['5h', 'week'], now),
+      isWalled: (orgId: string) => this.orgWalls.isWalled(orgId, now),
     })
     if (r.orgId && r.plan) {
       this.events.emit({
@@ -2010,6 +2020,7 @@ export class ProxyClient {
       },
       // Прогноз расхода окна к сроку (1.81 = «дотянут до 181%») — чем меньше, тем менее затормозена.
       brakeSeverity: (orgId) => weights?.get(orgId)?.forecast ?? null,
+      isWalled: (orgId) => this.orgWalls.isWalled(orgId, now),
     })
     if (safe.orgId) {
       this.events.emit({
@@ -3202,6 +3213,8 @@ export class ProxyClient {
           // not inference. This is what the quota guard reads before the NEXT
           // turn of any session on this account.
           this.rateLimitByOrg.set(servedOrg, reqRateLimit)
+          // Поставщик принял ход — стены нет: снимаем и на диске, иначе после перезапуска она вернётся призраком.
+          this.orgWalls.clear(servedOrg)
           // Тот же ответ — бесплатное показание запаса для выбора при рождении сессии.
           {
             const windows = headerSnapshotToWindows(reqRateLimit)
@@ -3403,6 +3416,8 @@ export class ProxyClient {
         // Здесь отказ записывается под ИМЕНЕМ ОРГАНИЗАЦИИ ИЗ ОТВЕТА и с окнами ЭТОГО ответа.
         const served429 = this.resolveServedOrg(sessionId)
         if (served429) {
+          // Стена на ДИСК с моментом сброса из ЭТОГО ответа (слово фаундера 09.12.2026, TG 104418).
+          this.orgWalls.noteWall(served429, wallResetsFromRefusal(reqRateLimit, Date.now()), Date.now())
           const windows = headerSnapshotToWindows(reqRateLimit)
           const prevReading = this.orgUsage.get(served429)
           this.orgUsage.set(served429, {
@@ -4843,6 +4858,19 @@ export function quotaReturnsSource(
   if ((rl.utilization7d ?? 0) >= 1 && rl.resetAt7d && rl.resetAt7d === at) return 'window_7d'
   if ((rl.utilization5h ?? 0) >= 1 && rl.resetAt && rl.resetAt === at) return 'window_5h'
   return 'fallback_5h_reset'
+}
+
+/**
+ * Моменты сброса окон, в которые упёрлись, из заголовков ОТКАЗА (эпоха, мс). Окно, чья доля ≥ 1, называет свой
+ * сброс сам; если ни одно не названо — срок берётся из retry-after поставщика; иначе пусто: «не знаю» не
+ * превращается в выдуманный срок (src/org-wall-state.ts).
+ */
+export function wallResetsFromRefusal(rl: RateLimitSnapshot, nowMs: number): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (typeof rl.utilization5h === 'number' && rl.utilization5h >= 1 && typeof rl.resetAt === 'number') out['5h'] = rl.resetAt * 1000
+  if (typeof rl.utilization7d === 'number' && rl.utilization7d >= 1 && typeof rl.resetAt7d === 'number') out.week = rl.resetAt7d * 1000
+  if (Object.keys(out).length === 0 && typeof rl.retryAfter === 'number' && rl.retryAfter > 0) out.retry = nowMs + rl.retryAfter * 1000
+  return out
 }
 
 export function parseRateLimitHeaders(headers: Headers): RateLimitSnapshot {

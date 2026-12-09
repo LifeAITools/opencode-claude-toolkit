@@ -157,6 +157,12 @@ export interface BirthPlacementInput {
    * `false` — прежнее поведение (тормоз отступает на равного или лучшего по порядку).
    */
   hardBrake?: boolean
+  /**
+   * 🔴 СТЕНА, ПЕРЕЖИВШАЯ ПЕРЕЗАПУСК (слово фаундера 09.12.2026, TG 104418, задача 18d547e4). Организация,
+   * про которую поставщик УЖЕ сказал «отказ до такого-то сброса» (src/org-wall-state.ts, хранится на диске),
+   * не кандидат, даже если свежий замер окон выглядит пустым. Нет функции — прежнее поведение.
+   */
+  isWalled?: (orgId: string) => boolean
 }
 
 export interface BirthPlacementResult {
@@ -175,7 +181,7 @@ export interface BirthPlacementResult {
  * со `score = Infinity` встала бы ПЕРВОЙ, а «нечего сказать» не должно выигрывать.
  */
 export function chooseBirthOrg(input: BirthPlacementInput): BirthPlacementResult {
-  const eligible = input.candidates.filter(c => c.tokenAlive && !c.needsRelogin)
+  const eligible = input.candidates.filter(c => c.tokenAlive && !c.needsRelogin && !(input.isWalled?.(c.orgId) === true))
   if (eligible.length < 2) {
     return { orgId: null, plan: null, skipped: `живых организаций ${eligible.length} — выбирать не из чего` }
   }
@@ -284,12 +290,14 @@ export function chooseNonWalledFallback(input: {
    * тормоза ничего не даёт» и оставлял десять новых сессий на худшей. Нет функции — прежнее поведение.
    */
   brakeSeverity?: (orgId: string) => number | null
+  /** Стена, пережившая перезапуск (src/org-wall-state.ts): третье определение стены рядом с окном и сторожем запаса. */
+  isWalled?: (orgId: string) => boolean
 }): { orgId: string | null; reason: string } {
   const { candidates, readings, activeOrg, nowMs } = input
   if (!activeOrg) return { orgId: null, reason: 'активная организация неизвестна — прежнее поведение' }
   const braked = (orgId: string): boolean => input.brakedNow?.(orgId) === true
   const wallOnly = (orgId: string): boolean =>
-    windowIsWalled(readings.get(orgId), nowMs) || input.holdsNewTurns?.(orgId) === true
+    windowIsWalled(readings.get(orgId), nowMs) || input.holdsNewTurns?.(orgId) === true || input.isWalled?.(orgId) === true
   const activeWalled = wallOnly(activeOrg)
   if (!activeWalled && !braked(activeOrg)) {
     return { orgId: null, reason: `активная ${activeOrg.slice(0, 8)} не в стене — прежнее поведение` }

@@ -122,32 +122,37 @@ describe('activityWeightAt', () => {
   })
 })
 
-describe('planPlacement: почти равная недельная нужда не отдаёт всех одной организации (09.12.2026)', () => {
-  // Живые числа 09.12 07:50Z: oeliseva неделя 0.14 (сброс через ~82 ч), berezovskaya 0.01 (~134 ч);
-  // нужда 0.523 против 0.488 п.п./ч — разница в 7%, а победитель был один и тот же десять посадок подряд.
+describe('planPlacement: почти равная недельная нужда — решает прогноз 5ч, а не число агентов (09.12.2026)', () => {
+  // Слово фаундера 09.12 (TG 104352): цель не «поровну», а «максимизировать недельное использование,
+  // не ударяясь в пятичасовую стену; если обе не идеальны — на более оптимистичную по прогнозу».
+  // Живые числа 07:50Z: нужда 0.523 против 0.488 п.п./ч (разница 7%). Утренняя поправка отдавала ничью
+  // «у кого меньше агентов» — но число агентов уже внутри прогноза (скорость × (n+1)/n), а отдельный
+  // счёт агентов мог выбрать организацию, у которой окно горит быстрее.
   const NOW = at('2026-12-09T07:50:00Z')
-  const live = (name: string, util7: number, resetH: number, agents: number): PlacementOrg => ({
-    name, activeAgents: agents, weekGoal: true,
+  const live = (name: string, u5: number, util7: number, resetH: number, agents: number, recent?: number): PlacementOrg => ({
+    name, activeAgents: agents, weekGoal: true, ...(recent !== undefined ? { recentRates: { '5h': recent } } : {}),
     windows: [
-      { name: '5h', util: name === 'oel' ? 0.09 : 0.07, resetAt: NOW + 4 * H },
+      { name: '5h', util: u5, resetAt: NOW + 4 * H },
       { name: 'week', util: util7, resetAt: NOW + resetH * H },
     ],
   })
-  test('при почти равной нужде приток идёт туда, где работающих агентов меньше', () => {
-    const p = planPlacement([live('oel', 0.14, 82, 17), live('ber', 0.01, 134, 2)], NOW, 'x')
-    expect(p.org?.name).toBe('ber')
+  test('нужда почти равна: выигрывает та, у кого до 5ч-стены дольше (оптимистичнее), даже если на ней больше агентов', () => {
+    // Стена не грозит НИ ОДНОЙ (иначе решает правило «стена до сброса», а не ничья по нужде):
+    // A — меньше агентов, окно горит быстрее (0.10/ч, до стены 9 ч > сброса через 4 ч);
+    // B — больше агентов, окно спокойное (0.02/ч).
+    // Нужда различается на 6% (0.00789 против 0.00741) — внутри допуска, то есть ничья по нужде.
+    const A = live('A', 0.10, 0.14, 82, 2, 0.10)
+    const B = live('B', 0.10, 0.16, 82, 9, 0.02)
+    const p = planPlacement([A, B], NOW, 'x')
+    expect(p.org?.name).toBe('B')
   })
-  test('рассадка десяти подряд новых агентов делится, а не уходит одной организации', () => {
-    let oel = 17, ber = 2
-    for (let i = 0; i < 10; i++) {
-      const p = planPlacement([live('oel', 0.14, 82, oel), live('ber', 0.01, 134, ber)], NOW, `s${i}`)
-      if (p.org?.name === 'oel') oel++; else ber++
-    }
-    expect(Math.abs(oel - ber)).toBeLessThanOrEqual(8)   // было: 27 против 2
-    expect(ber).toBeGreaterThan(2 + 3)
-  })
-  test('нужда заметно разная — решает нужда, как велел фаундер 17.11', () => {
-    const p = planPlacement([live('oel', 0.14, 82, 17), live('ber', 0.70, 134, 2)], NOW, 'y')
+  test('нужда заметно разная — по-прежнему решает нужда (слово 17.11)', () => {
+    const p = planPlacement([live('oel', 0.15, 0.14, 82, 17), live('ber', 0.10, 0.70, 134, 2)], NOW, 'y')
     expect(p.org?.name).toBe('oel')
+  })
+  test('прогноза нет ни у одной: ничья по нужде не ломается и выбор детерминирован', () => {
+    const a = planPlacement([live('A', 0.1, 0.14, 82, 3), live('B', 0.1, 0.14, 82, 3)], NOW, 's1').org?.name
+    const b = planPlacement([live('A', 0.1, 0.14, 82, 3), live('B', 0.1, 0.14, 82, 3)], NOW, 's1').org?.name
+    expect(a).toBe(b)
   })
 })

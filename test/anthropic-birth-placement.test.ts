@@ -182,6 +182,42 @@ describe('опрос запаса — уважает 429 этого справо
     c.stop()
   })
 
+  test('ПЕРЕЗАПУСК: запрет звонить от поставщика переживает рестарт — новый процесс не звонит (09.12.2026, TG 104418)', async () => {
+    // Поставщик ответил 429 с retry-after; прокси перезапустили. Раньше он забывал просьбу и звонил сразу,
+    // расходуя общий на машину лимит частоты этого вызова (12.11: retry-after вырос до 3300 с).
+    const wallPath = join(TMP, `wall-${seq++}.json`)
+    const mk = (reader: any, vaultName: string) => {
+      const vault = new OrgVault(join(TMP, vaultName))
+      vault.upsert({ orgId: 'org-a', accessToken: 'tok-a', refreshToken: null, expiresAt: Date.now() + H, capturedAt: Date.now() })
+      writeActiveCreds('tok-a', Date.now() + H)
+      return new ProxyClient({
+        config: { kaCacheTtlSec: 1, orgProactiveRefreshSec: 0 },
+        credentialsProvider: { getAccessToken: async () => 'tok-a', invalidate() {} },
+        upstreamFetcher: { fetch: async () => new Response(SSE, { status: 200 }) },
+        orgUsageReader: reader,
+        prefixHistoryPath: join(TMP, `ph-${seq++}.json`),
+        orgIdResolver: { current: () => 'org-a', invalidate() {} },
+        rewriteBlockDumpDir: join(TMP, 'dumps'), proxyStartedAt: 0, orgVault: vault, orgWallStatePath: wallPath, ...ISOLATED,
+      } as ProxyClientOptions)
+    }
+    let calls1 = 0
+    // Просьба поставщика длиннее часового интервала между звонками (7200 с): иначе звонок остановил бы сам интервал
+    // (его тоже хранит файл), а пауза осталась бы непроверенной.
+    const c1 = mk({ read: async () => { calls1++; return { retryAfterSec: 7200 } } }, `vault-${seq++}.json`)
+    await c1._refreshOrgUsage()
+    expect(calls1).toBe(1)
+    c1.stop()
+    // «перезапуск»: новый ProxyClient, память пуста, файл стен общий
+    let calls2 = 0
+    const c2 = mk({ read: async () => { calls2++; return { data: {} } } }, `vault-${seq++}.json`)
+    c2._ageOrgUsageStart(2 * H)
+    // Час ПРОШЁЛ с последнего звонка (интервал не мешает) — но просьба поставщика ещё действует.
+    ;(c2 as any).orgWalls.noteUsageCall('org-a', Date.now() - 90 * 60_000)
+    await c2._refreshOrgUsage()
+    expect(calls2).toBe(0)                // пауза пережила перезапуск — звонка нет
+    c2.stop()
+  })
+
   test('истёкшая организация без refresh-токена не опрашивается вовсе', async () => {
     const vault = new OrgVault(join(TMP, `vault-${seq++}.json`))
     vault.upsert({ orgId: 'org-dead', accessToken: 'tok-d', refreshToken: null, expiresAt: Date.now() - H, capturedAt: Date.now() - 2 * H })

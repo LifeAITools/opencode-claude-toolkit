@@ -98,3 +98,35 @@ describe('решение о посадке после перезапуска т�
     expect(choose(r, walls)).toBe('B')
   })
 })
+
+describe('OrgWallState: пауза справочного опроса квоты переживает перезапуск (09.12.2026)', () => {
+  // Поставщик сказал «не звони 55 минут» (retry-after у /api/oauth/usage, лимит частоты общий на машину;
+  // 12.11 он вырос до 3300 с). После перезапуска прокси забывал это и звонил снова, расходуя тот же лимит.
+  test('запрет звонить, записанный одним экземпляром, действует у нового до своего срока', () => {
+    const p = tmp()
+    new OrgWallState(p).noteUsagePause('relishev', NOW + 55 * 60_000, NOW)
+    const b = new OrgWallState(p)
+    expect(b.usagePauseUntil('relishev', NOW + 10 * 60_000)).toBe(NOW + 55 * 60_000)
+    expect(b.usagePauseUntil('relishev', NOW + 56 * 60_000)).toBeNull()
+  })
+  test('момент последнего звонка тоже переживает перезапуск: частота не сбрасывается рестартом', () => {
+    const p = tmp()
+    new OrgWallState(p).noteUsageCall('relishev', NOW)
+    expect(new OrgWallState(p).lastUsageCall('relishev')).toBe(NOW)
+  })
+  test('стена и пауза одной организации не мешают друг другу', () => {
+    const p = tmp()
+    const a = new OrgWallState(p)
+    a.noteWall('x', { week: NOW + 5 * H }, NOW); a.noteUsagePause('x', NOW + H, NOW)
+    a.clear('x')                                           // успешный ход снимает СТЕНУ, но не просьбу не звонить
+    const b = new OrgWallState(p)
+    expect(b.isWalled('x', NOW)).toBe(false)
+    expect(b.usagePauseUntil('x', NOW)).toBe(NOW + H)
+  })
+  test('старый файл без полей паузы читается, а не отбрасывается (новый код читает старый формат)', () => {
+    const p = tmp(); writeFileSync(p, JSON.stringify({ version: 1, orgs: { x: { resetAt: { week: NOW + H }, notedAt: NOW } } }))
+    const b = new OrgWallState(p)
+    expect(b.isWalled('x', NOW)).toBe(true)
+    expect(b.usagePauseUntil('x', NOW)).toBeNull()
+  })
+})

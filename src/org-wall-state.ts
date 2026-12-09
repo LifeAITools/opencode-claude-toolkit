@@ -26,10 +26,19 @@ export interface WallEntry {
   notedAt: number
 }
 
-interface FileShape { version: 1; orgs: Record<string, WallEntry> }
+/** Что поставщик попросил про справочный опрос квоты (`/api/oauth/usage`): лимит частоты у него общий на машину. */
+export interface UsageEntry {
+  /** До какого момента НЕ звонить (retry-after поставщика), эпоха мс. */
+  pauseUntil?: number
+  /** Когда звонили в последний раз — чтобы рестарт не сбрасывал частоту и не звал сразу заново. */
+  lastCallAt?: number
+}
+
+interface FileShape { version: 1; orgs: Record<string, WallEntry>; usage?: Record<string, UsageEntry> }
 
 export class OrgWallState {
   private orgs: Record<string, WallEntry> = {}
+  private usage: Record<string, UsageEntry> = {}
 
   constructor(private readonly path: string) {
     try {
@@ -42,7 +51,42 @@ export class OrgWallState {
           this.orgs[org] = { resetAt: reset, notedAt: typeof e.notedAt === 'number' ? e.notedAt : 0 }
         }
       }
+      // Старый файл без раздела `usage` читается как есть (новый код читает старый формат, не отбрасывает).
+      if (raw && typeof raw === 'object' && raw.usage && typeof raw.usage === 'object') {
+        for (const [org, u] of Object.entries(raw.usage)) {
+          if (!u || typeof u !== 'object') continue
+          const e: UsageEntry = {}
+          if (typeof u.pauseUntil === 'number' && Number.isFinite(u.pauseUntil)) e.pauseUntil = u.pauseUntil
+          if (typeof u.lastCallAt === 'number' && Number.isFinite(u.lastCallAt)) e.lastCallAt = u.lastCallAt
+          this.usage[org] = e
+        }
+      }
     } catch { /* нет файла или битый — пустое состояние: подсказка, а не источник истины */ }
+  }
+
+  /** Поставщик попросил не звонить до `until` (retry-after у справочного опроса). */
+  noteUsagePause(orgId: string, until: number, _now: number): void {
+    if (!Number.isFinite(until)) return
+    this.usage[orgId] = { ...this.usage[orgId], pauseUntil: until }
+    this.persist()
+  }
+
+  /** До какого момента не звонить, либо `null`, если запрета нет или он прошёл. */
+  usagePauseUntil(orgId: string, now: number): number | null {
+    const t = this.usage[orgId]?.pauseUntil
+    return typeof t === 'number' && t > now ? t : null
+  }
+
+  /** Отметить звонок (эпоха мс). */
+  noteUsageCall(orgId: string, at: number): void {
+    if (!Number.isFinite(at)) return
+    this.usage[orgId] = { ...this.usage[orgId], lastCallAt: at }
+    this.persist()
+  }
+
+  lastUsageCall(orgId: string): number | null {
+    const t = this.usage[orgId]?.lastCallAt
+    return typeof t === 'number' ? t : null
   }
 
   /** Записать стену. Пустой набор сроков — ничего не придумываем, но запись об ограничении остаётся. */
@@ -79,6 +123,9 @@ export class OrgWallState {
       const times = Object.values(e.resetAt)
       if (times.length > 0 && times.every(t => t <= now)) { delete this.orgs[org]; changed = true }
     }
+    for (const u of Object.values(this.usage)) {
+      if (typeof u.pauseUntil === 'number' && u.pauseUntil <= now) { delete u.pauseUntil; changed = true }
+    }
     if (changed) this.persist()
   }
 
@@ -86,7 +133,7 @@ export class OrgWallState {
     try {
       mkdirSync(dirname(this.path), { recursive: true })
       const tmp = this.path + '.tmp'
-      const body: FileShape = { version: 1, orgs: this.orgs }
+      const body: FileShape = { version: 1, orgs: this.orgs, usage: this.usage }
       writeFileSync(tmp, JSON.stringify(body))
       renameSync(tmp, this.path)
     } catch { /* запись — наилучшее усилие: путь запроса она ломать не вправе */ }

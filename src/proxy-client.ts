@@ -1688,7 +1688,7 @@ export class ProxyClient {
     const now = Date.now()
     for (const orgId of orgIds) {
       if (this.orgRefreshCooldown.get(orgId)?.needsRelogin) continue
-      if ((this.orgUsageBackoffUntil.get(orgId) ?? 0) > now) continue
+      if ((this.orgWalls.usagePauseUntil(orgId, now) ?? 0) > now) continue
       // Свежее показание из настоящих ходов есть — справочный вызов не нужен. Иначе не чаще
       // раза в ORG_USAGE_ENDPOINT_MIN_INTERVAL_MS: лимит частоты этого вызова общий.
       const last = this.orgUsage.get(orgId)
@@ -1698,7 +1698,7 @@ export class ProxyClient {
       // вход, ходов ещё не было. Без одного вызова распределитель её не увидит вовсе, а выбор
       // «по старому правилу» отдаст новые сессии ей вслепую (12.11.2026, вход oeliseva).
       const neverMeasured = !last
-      const since = this.orgUsageEndpointAt.get(orgId) ?? (neverMeasured ? 0 : this.orgUsageStartedAt)
+      const since = this.orgWalls.lastUsageCall(orgId) ?? this.orgUsageEndpointAt.get(orgId) ?? (neverMeasured ? 0 : this.orgUsageStartedAt)
       if (now - since < ORG_USAGE_ENDPOINT_MIN_INTERVAL_MS) continue
       // Опрашиваем только организацию с ЖИВЫМ ключом или с чем его обновить: истёкшая без
       // refresh-токена не кандидат вовсе, а лишний вызов тратит общий лимит частоты.
@@ -1712,13 +1712,14 @@ export class ProxyClient {
         const token = await this.withFreshOrgToken(orgId, { reason: 'usage-poll' })
         if (!token) continue
         this.orgUsageEndpointAt.set(orgId, Date.now())
+        this.orgWalls.noteUsageCall(orgId, Date.now())
         const res = await this.orgUsageReader.read(token, `claude-cli/${getCompatVersion()}`)
         if (res === null) {
           this.events.emit({ level: 'info', kind: 'ORG_USAGE_POLL_FAILED', orgId })
           continue
         }
         if ('retryAfterSec' in res) {
-          this.orgUsageBackoffUntil.set(orgId, Date.now() + res.retryAfterSec * 1000)
+          { this.orgUsageBackoffUntil.set(orgId, Date.now() + res.retryAfterSec * 1000); this.orgWalls.noteUsagePause(orgId, Date.now() + res.retryAfterSec * 1000, Date.now()) }
           this.events.emit({ level: 'info', kind: 'ORG_USAGE_POLL_FAILED', orgId, status: 429, retryAfterSec: res.retryAfterSec })
           continue
         }
@@ -1756,7 +1757,7 @@ export class ProxyClient {
     const entry = this.orgVault.resolve(orgQuery)
     if (!entry) return { ok: false, error: `no vault org matches "${orgQuery}"` }
     const orgId = entry.orgId
-    const pause = this.orgUsageBackoffUntil.get(orgId) ?? 0
+    const pause = this.orgWalls.usagePauseUntil(orgId, Date.now()) ?? 0
     if (pause > Date.now()) {
       return { ok: false, orgId, error: 'Anthropic rate-limit pause in effect for /api/oauth/usage', retryAfterSec: Math.ceil((pause - Date.now()) / 1000) }
     }
@@ -1765,10 +1766,11 @@ export class ProxyClient {
     const token = await this.withFreshOrgToken(orgId, { reason: 'usage-remeasure' })
     if (!token) return { ok: false, orgId, error: 'no live token for this org' }
     this.orgUsageEndpointAt.set(orgId, Date.now())
+    this.orgWalls.noteUsageCall(orgId, Date.now())
     const res = await this.orgUsageReader.read(token, `claude-cli/${getCompatVersion()}`)
     if (res === null) return { ok: false, orgId, error: 'usage read failed' }
     if ('retryAfterSec' in res) {
-      this.orgUsageBackoffUntil.set(orgId, Date.now() + res.retryAfterSec * 1000)
+      { this.orgUsageBackoffUntil.set(orgId, Date.now() + res.retryAfterSec * 1000); this.orgWalls.noteUsagePause(orgId, Date.now() + res.retryAfterSec * 1000, Date.now()) }
       return { ok: false, orgId, error: 'Anthropic answered 429', retryAfterSec: res.retryAfterSec }
     }
     const windows = usageToWindows(res.data as OauthUsage)

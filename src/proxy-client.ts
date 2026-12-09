@@ -83,6 +83,7 @@ import { orgsAllowedForModel, parseModelAllowlist, type ModelAllowlist } from '.
 import { sessionClass } from './placement-pid.js'
 import { WindowRateTracker } from './placement-rate.js'
 import { OrgWallState } from './org-wall-state.js'
+import { buildSeenSessions, writeSeenSessions } from './proxy-seen-sessions.js'
 
 /** Сессия считается РАБОТАЮЩЕЙ для нагрузки регулятора, если настоящий ход был за это время. */
 const ACTIVE_LOAD_WINDOW_MS = 15 * 60_000
@@ -700,7 +701,10 @@ export class ProxyClient {
   private readonly windowRates = new WindowRateTracker()
   /** Стена организации (поставщик отказал) с моментом сброса — ПЕРЕЖИВАЕТ перезапуск (src/org-wall-state.ts). */
   private orgWalls!: OrgWallState
+  /** Файл увиденных сессий для сборщика присутствия. Испытания обязаны задавать свой (CLAUDE_PROXY_SEEN_PATH). */
+  private readonly seenSessionsPath = process.env.CLAUDE_PROXY_SEEN_PATH ?? join(homedir(), '.claude-local', 'proxy-seen-sessions.json')
   private rateSamplerTimer: ReturnType<typeof setInterval> | null = null
+  private seenSessionsTimer: ReturnType<typeof setInterval> | null = null
   /** До какого момента справочный вызов запаса этой организации отдыхает (429 retry-after). */
   private readonly orgUsageBackoffUntil: Map<string, number> = new Map()
   /** Когда справочный вызов запаса делался по организации в последний раз. */
@@ -873,6 +877,12 @@ export class ProxyClient {
       this.orgUsageTimer = setInterval(() => { void this.refreshOrgUsage() }, ORG_USAGE_POLL_MS)
       // Раз в минуту снимаем показания всех организаций в ряд скорости. Метка — время САМОГО замера
       // (`measuredAt`), а не тика: повтор того же замера ряд не двигает.
+      // Файл «сессии, которые прокси видел на проводе» для сборщика присутствия — раз в 3 минуты (задача 8ccb25a2;
+      // слово фаундера 09.12.2026, TG 104469/104496). Без хозяина и без вывода о жизни: см. src/proxy-seen-sessions.ts.
+      this.seenSessionsTimer = setInterval(() => this.writeSeenSessionsFile(), 180_000)
+      if (this.seenSessionsTimer && typeof this.seenSessionsTimer === 'object' && 'unref' in this.seenSessionsTimer) {
+        (this.seenSessionsTimer as any).unref()
+      }
       this.rateSamplerTimer = setInterval(() => this.sampleWindowRates(), 60_000)
       if (this.rateSamplerTimer && typeof this.rateSamplerTimer === 'object' && 'unref' in this.rateSamplerTimer) {
         (this.rateSamplerTimer as any).unref()
@@ -1855,6 +1865,27 @@ export class ProxyClient {
         + ' — this spend bypasses the rewrite guard, which only sees real turns',
     })
   }
+
+  /** Записать файл увиденных сессий. Не бросает: запись — наилучшее усилие. */
+  private writeSeenSessionsFile(): void {
+    try {
+      const now = Date.now()
+      const rows = this.listSessions().map(se => {
+        const eng: any = se.engine
+        const reg: any[] = (eng?._registry && typeof eng._registry.values === 'function') ? [...eng._registry.values()] : []
+        const headers = (reg[0]?.headers ?? null) as Record<string, string> | null
+        return {
+          sessionId: se.sessionId, model: se.model ?? null,
+          orgId: this.sessionPins.get(se.sessionId)?.orgId ?? this.lastServedOrg.get(se.sessionId) ?? null,
+          firstSeenAt: se.firstSeenAt ?? null, lastRealTurnAt: this.lastRealTurnAt.get(se.sessionId) ?? se.lastRequestAt ?? null,
+          headers,
+        }
+      })
+      writeSeenSessions(this.seenSessionsPath, buildSeenSessions(rows, now))
+    } catch { /* файл — подсказка читателю, путь запроса он ломать не вправе */ }
+  }
+  /** Test seam — записать файл увиденных сессий сейчас. */
+  _writeSeenSessionsForTest(): void { this.writeSeenSessionsFile() }
 
   /** Снять показания окон всех организаций в ряд скорости расхода. */
   private sampleWindowRates(): void {

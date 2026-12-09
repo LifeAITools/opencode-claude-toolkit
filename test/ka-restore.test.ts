@@ -9,7 +9,7 @@
  */
 
 import { describe, test, expect } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { ProxyClient, type ProxyClientOptions } from '../src/proxy-client.js'
@@ -104,6 +104,28 @@ describe('KA restore — класс сессии переживает перез
     expect(b.c.listSessions().find((s) => s.sessionId === 'class-1')).toBeDefined()
     expect((b.c as any).sessionClassById.get('class-1')).toBe('anthropic/sonnet')
     b.c.stop()
+  })
+})
+
+describe('proxy-seen-sessions: настоящий ProxyClient пишет файл увиденных сессий (09.12.2026)', () => {
+  test('сессия dsh-клиента попадает в файл с настоящим клиентом, без хозяина и жизни', async () => {
+    const seen = join(TMP, 'seen-' + seq++ + '.json')
+    const prev = process.env.CLAUDE_PROXY_SEEN_PATH
+    process.env.CLAUDE_PROXY_SEEN_PATH = seen
+    try {
+      const a = mkClient({ kaSnapshotPath: join(TMP, 'seen-snap.json') })
+      const r = await a.c.handleRequest(reqBody(), { 'x-original-user-agent': 'deepseek-harness/0.2.2-alpha.2', 'user-agent': 'litellm/1.104.0' }, { sessionId: 'seen-1', sourcePid: process.pid })
+      await r.text().catch(() => {})
+      await Bun.sleep(200)
+      ;(a.c as any)._writeSeenSessionsForTest()
+      const f = JSON.parse(readFileSync(seen, 'utf8'))
+      const row = f.sessions.find((x: any) => x.sessionId === 'seen-1')
+      expect(row).toBeDefined()
+      expect(row.originalUserAgent).toBe('deepseek-harness/0.2.2-alpha.2')
+      expect('alive' in row).toBe(false)
+      expect('ownerMemberId' in row).toBe(false)
+      a.c.stop()
+    } finally { if (prev === undefined) delete process.env.CLAUDE_PROXY_SEEN_PATH; else process.env.CLAUDE_PROXY_SEEN_PATH = prev }
   })
 })
 

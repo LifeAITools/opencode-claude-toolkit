@@ -45,7 +45,7 @@ describe('PlacementController: состояние переживает пере�
     train(a, NOW - 20 * 60_000, 4)
     a.save(NOW)
     const t = a.snapshot(cfg, NOW).find(r => r.org === 'org-a')!.trajectory
-    const b = new PlacementController(p)
+    const b = new PlacementController(p, NOW + 60_000)   // время явно: иначе испытание зависит от настоящих часов
     expect(b.snapshot(cfg, NOW + 60_000).find(r => r.org === 'org-a')!.trajectory).toEqual(t)
   })
   test('старая запись (процесс простоял): траектория и производная НЕ берутся — обучение остаётся', () => {
@@ -53,7 +53,7 @@ describe('PlacementController: состояние переживает пере�
     const a = new PlacementController(p)
     train(a, NOW - 5 * H, 20)
     a.save(NOW - 4 * H)                                     // записано давно
-    const b = new PlacementController(p)
+    const b = new PlacementController(p, NOW)
     const row = b.snapshot(cfg, NOW).find(r => r.org === 'org-a')!
     expect(row.observations).toBeGreaterThan(5)             // обучение не теряется
     expect(row.trajectory).toBeNull()                       // а устаревшая линия не поднимается

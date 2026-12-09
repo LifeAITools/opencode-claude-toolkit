@@ -276,6 +276,14 @@ export function chooseNonWalledFallback(input: {
    * Нет функции — тормоз не различается (прежнее поведение).
    */
   brakedNow?: (orgId: string) => boolean
+  /**
+   * 🔴 НАСКОЛЬКО ЗАТОРМОЖЕНА (слово фаундера 09.12.2026, TG 104302: «вообще не сажать нельзя — сажать
+   * туда, куда теоретически лучше, кто менее заторможен»). Прогноз расхода окна к сроку у регулятора
+   * (1.81 = «дотянут до 181%»): МЕНЬШЕ — лучше. 12:00–12:40Z обе живые организации были затормозены,
+   * активная berezovskaya с 181%, свободная oeliseva с 84%, а запасной выбор отвечал «тормоз против
+   * тормоза ничего не даёт» и оставлял десять новых сессий на худшей. Нет функции — прежнее поведение.
+   */
+  brakeSeverity?: (orgId: string) => number | null
 }): { orgId: string | null; reason: string } {
   const { candidates, readings, activeOrg, nowMs } = input
   if (!activeOrg) return { orgId: null, reason: 'активная организация неизвестна — прежнее поведение' }
@@ -286,11 +294,29 @@ export function chooseNonWalledFallback(input: {
   if (!activeWalled && !braked(activeOrg)) {
     return { orgId: null, reason: `активная ${activeOrg.slice(0, 8)} не в стене — прежнее поведение` }
   }
+  const sev = (orgId: string): number | null => {
+    const v = input.brakeSeverity?.(orgId)
+    return typeof v === 'number' && Number.isFinite(v) ? v : null
+  }
   const alive = candidates.filter(c => c.orgId !== activeOrg && c.tokenAlive && !c.needsRelogin)
   const notWalled = alive.filter(c => !wallOnly(c.orgId))
   const open = notWalled.filter(c => !braked(c.orgId))
   // Затормозенных берём, только когда активная в настоящей стене: тормоз против тормоза ничего не даёт.
-  const free = open.length > 0 ? open : (activeWalled ? notWalled : [])
+  // Все свободные затормозены, а активная всего лишь затормозена (не стена): вообще не сажать нельзя, значит
+  // садим туда, где прогноз ниже. Равенство или нет прогноза у кого-то — прежнее «остаёмся».
+  let lessBraked = false
+  let free = open.length > 0 ? open : (activeWalled ? notWalled : [])
+  if (free.length === 0 && !activeWalled && notWalled.length > 0) {
+    const activeSev = sev(activeOrg)
+    const better = notWalled.filter(c => { const v = sev(c.orgId); return v !== null && activeSev !== null && v < activeSev })
+    if (better.length > 0) {
+      const best = Math.min(...better.map(c => sev(c.orgId)!))
+      free = better.filter(c => sev(c.orgId) === best)
+      lessBraked = true
+    } else if (activeSev !== null && notWalled.every(c => sev(c.orgId) !== null)) {
+      return { orgId: null, reason: `все затормозены, активная ${activeOrg.slice(0, 8)} менее затормозена (прогноз ${activeSev.toFixed(2)}) — остаёмся` }
+    }
+  }
   if (free.length === 0) {
     const why = alive.map(c => `${c.orgId.slice(0, 8)}: ${wallOnly(c.orgId) ? 'стена' : braked(c.orgId) ? 'затормозена регулятором' : 'свободна'}`).join(', ')
     return { orgId: null, reason: `все живые организации в стене или запрещены — остаёмся на активной (${why || 'других живых организаций нет'})` }
@@ -313,7 +339,7 @@ export function chooseNonWalledFallback(input: {
   return {
     orgId: pick.orgId,
     reason: `активная ${activeOrg.slice(0, 8)} ${activeWalled ? 'в стене' : 'затормозена'} — новая сессия уходит на ${pick.orgId.slice(0, 8)}` +
-      (open.length === 0 ? ' (затормозена регулятором, но активная в настоящей стене)' : '') +
+      (lessBraked ? ` (все затормозены, но эта менее затормозена: прогноз ${sev(pick.orgId)!.toFixed(2)} против ${sev(activeOrg)!.toFixed(2)} у активной)` : open.length === 0 ? ' (затормозена регулятором, но активная в настоящей стене)' : '') +
       (Number.isFinite(best) ? ` (худший запас ${(100 * best).toFixed(0)}%)` : ' (запас не измерен, но не в стене)'),
   }
 }

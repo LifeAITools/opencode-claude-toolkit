@@ -1942,7 +1942,7 @@ export class ProxyClient {
     const pinsByOrg = this.workingAgentsNow(Date.now())
     // ПИД поверх выбора (ручка ~/.claude/placement.json; выключен — веса нет, выбор прежний).
     const ctl = loadPlacementControl(this.placementConfigPath)
-    let weights: Map<string, { weight: number; mode: string; reason: string }> | undefined
+    let weights: Map<string, { weight: number; mode: string; reason: string; forecast?: number }> | undefined
     if (ctl.enabled) {
       weights = new Map()
       // 🔴 НАГРУЗКУ СЧИТАЕМ ПО РАБОТАЮЩИМ, А НЕ ПО ЗАКРЕПЛЁННЫМ — см. activeLoadByOrg (17.11.2026).
@@ -1954,7 +1954,7 @@ export class ProxyClient {
         const reading = this.orgUsage.get(c.orgId)
         if (!reading) continue
         const out = this.placementController.weight(ctl, c.orgId, reading.windows, classesByOrg.get(c.orgId) ?? {}, now, inflow)
-        if (out) weights.set(c.orgId, { weight: out.weight, mode: out.mode, reason: out.reason })
+        if (out) weights.set(c.orgId, { weight: out.weight, mode: out.mode, reason: out.reason, ...(Number.isFinite(out.terms.forecast) ? { forecast: out.terms.forecast } : {}) })
       }
     }
     this.lastBirthAt = now
@@ -2008,6 +2008,8 @@ export class ProxyClient {
         const fresh = !!usageAge && now - usageAge.measuredAt <= ORG_USAGE_MAX_AGE_MS
         return fresh && !!weights && (weights.get(orgId)?.weight ?? 1) <= 0
       },
+      // Прогноз расхода окна к сроку (1.81 = «дотянут до 181%») — чем меньше, тем менее затормозена.
+      brakeSeverity: (orgId) => weights?.get(orgId)?.forecast ?? null,
     })
     if (safe.orgId) {
       this.events.emit({

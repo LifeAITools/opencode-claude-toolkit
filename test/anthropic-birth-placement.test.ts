@@ -1123,6 +1123,38 @@ describe('запасной выбор: затормозенная свободн
   })
 })
 
+// ── 09.12.2026 12:00–12:40Z, слово фаундера (TG 104302): «если все не очень хорошо — сажать туда,
+// куда теоретически лучше, кто менее заторможен; вообще не сажать нельзя». Обе живые затормозены,
+// активная berezovskaya с прогнозом 181% к сроку, свободная oeliseva с прогнозом 84%: десять новых
+// сессий за час остались на худшей.
+describe('запасной выбор: все затормозены — уходим на менее затормозенную (09.12.2026)', () => {
+  const cand = [alive('org-active'), alive('org-free')]
+  const rd = new Map([
+    ['org-active', { orgId: 'org-active', measuredAt: NOW, windows: [{ name: '5h', util: 0.23, resetAt: NOW + 3 * H }, { name: 'week', util: 0.19, resetAt: NOW + 100 * H }] }],
+    ['org-free', { orgId: 'org-free', measuredAt: NOW, windows: [{ name: '5h', util: 0.09, resetAt: NOW + 3 * H }, { name: 'week', util: 0.25, resetAt: NOW + 90 * H }] }],
+  ])
+  const base = { candidates: cand, readings: rd, activeOrg: 'org-active', nowMs: NOW, seed: 's1', brakedNow: () => true }
+  const severity = (o: string) => (o === 'org-active' ? 1.81 : 0.84)
+
+  test('активная хуже (прогноз 181% против 84%) — уходим на свободную', () => {
+    const r = chooseNonWalledFallback({ ...base, brakeSeverity: severity })
+    expect(r.orgId).toBe('org-free')
+    expect(r.reason).toMatch(/менее затормозена/)
+  })
+  test('активная лучше — остаёмся на ней, причина называет сравнение', () => {
+    const r = chooseNonWalledFallback({ ...base, brakeSeverity: (o: string) => (o === 'org-active' ? 0.84 : 1.81) })
+    expect(r.orgId).toBeNull()
+    expect(r.reason).toMatch(/менее затормозена/)
+  })
+  test('прогнозов нет — прежнее поведение (обе затормозены — остаёмся)', () => {
+    expect(chooseNonWalledFallback(base).orgId).toBeNull()
+  })
+  test('незатормозенная свободная по-прежнему главнее любой степени торможения', () => {
+    const r = chooseNonWalledFallback({ ...base, brakedNow: (o: string) => o !== 'org-free', brakeSeverity: () => 0.5 })
+    expect(r.orgId).toBe('org-free')
+  })
+})
+
 describe('chooseBirthOrg: текущая скорость расхода (09.12.2026)', () => {
   // Форма живого случая 08:18–08:26Z: у oeliseva неделя нужнее (нужда заметно больше допуска), поэтому
   // без скорости её окно «успеет сброситься» и все новые уходят ей; но прямо сейчас её пятичасовое окно

@@ -1970,6 +1970,8 @@ export class ProxyClient {
         const out = this.placementController.weight(ctl, c.orgId, reading.windows, classesByOrg.get(c.orgId) ?? {}, now, inflow)
         if (out) weights.set(c.orgId, { weight: out.weight, mode: out.mode, reason: out.reason, ...(Number.isFinite(out.terms.forecast) ? { forecast: out.terms.forecast } : {}) })
       }
+      // ОДИН сброс на диск после прохода по ВСЕМ организациям (живой дефект 1.3.77: писалась только первая).
+      this.placementController.flush(now)
     }
     this.lastBirthAt = now
     const r = chooseBirthOrg({

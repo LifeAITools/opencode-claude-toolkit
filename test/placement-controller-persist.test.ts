@@ -75,3 +75,53 @@ describe('PlacementController: состояние переживает пере�
     expect(JSON.parse(readFileSync(p, 'utf8')).version).toBe(1)
   })
 })
+
+describe('PlacementController: подряд идущие шаги по нескольким организациям сохраняются ВСЕ (09.12.2026)', () => {
+  // Живой дефект 1.3.77: выбор организации вызывает weight() по каждой организации за доли секунды. Первая
+  // записывала файл, а остальные отсекались ограничением «не чаще раза в 30 с» — в файл попадала одна
+  // организация из трёх, и после перезапуска две остальные теряли обучение (виден как «частичное сохранение»).
+  test('три организации за одно рождение сессии → в файле все три', () => {
+    const p = tmp()
+    const a = new PlacementController(p)
+    for (const org of ['org-a', 'org-b', 'org-c']) a.weight(cfg, org, windows(0.2), { 'anthropic/opus': 2 }, NOW, true)
+    a.flush(NOW)                                            // один сброс после прохода по всем организациям
+    const b = new PlacementController(p)
+    expect(b.snapshot(cfg, NOW + 1000).map(r => r.org).sort()).toEqual(['org-a', 'org-b', 'org-c'])
+  })
+  test('сброс не чаще раза в 30 с: частые вызовы не бьют по диску', () => {
+    const p = tmp()
+    const a = new PlacementController(p)
+    a.weight(cfg, 'org-a', windows(0.2), {}, NOW, true); a.flush(NOW)
+    const first = readFileSync(p, 'utf8')
+    a.weight(cfg, 'org-b', windows(0.3), {}, NOW + 5_000, true); a.flush(NOW + 5_000)   // 5 с спустя
+    expect(readFileSync(p, 'utf8')).toBe(first)             // файл не переписан
+    a.flush(NOW + 40_000)                                   // 40 с спустя — накопленное записывается
+    expect(JSON.parse(readFileSync(p, 'utf8')).states['org-b']).toBeDefined()
+  })
+})
+
+import { ProxyClient } from '../src/proxy-client'
+import { OrgVault } from '../src/org-vault'
+describe('ProxyClient: путь посадки сохраняет регулятор по ВСЕМ организациям (09.12.2026)', () => {
+  test('после выбора организации для новой сессии в файле есть все кандидаты, а не первая', async () => {
+    const p = tmp()
+    const prev = process.env.CLAUDE_PLACEMENT_STATE_PATH
+    process.env.CLAUDE_PLACEMENT_STATE_PATH = p
+    try {
+      // Кандидаты строятся из хранилища организаций (нужен живой токен) — кладём три.
+      const vault = new OrgVault(join(mkdtempSync(join(tmpdir(), '__test_pc_vault_')), 'vault.json'))
+      for (const o of ['org-a', 'org-b', 'org-c']) vault.upsert({ orgId: o, accessToken: 't-' + o, refreshToken: null, expiresAt: Date.now() + H, capturedAt: Date.now() })
+      const pc: any = new ProxyClient({ quotaStatusPath: join(tmpdir(), '__no_quota.json'), orgWallStatePath: tmp(), orgVault: vault, orgIdResolver: { current: () => 'org-a', invalidate() {} } } as any)
+      writeFileSync(join(tmpdir(), '__placement_on.json'), JSON.stringify({ enabled: true }))
+      pc.placementConfigPath = join(tmpdir(), '__placement_on.json')
+      const now = Date.now()
+      for (const o of ['org-a', 'org-b', 'org-c']) {
+        pc.orgUsage.set(o, { orgId: o, measuredAt: now, windows: [{ name: '5h', util: 0.2, resetAt: now + 4 * H }, { name: 'week', util: 0.2, resetAt: now + 80 * H }] })
+      }
+      pc.chooseOrgForNewSession('s-1', 'claude-sonnet-5-5', 'org-a')
+      pc.stop?.()
+      const saved = JSON.parse(readFileSync(p, 'utf8'))
+      expect(Object.keys(saved.states).length).toBeGreaterThanOrEqual(2)
+    } finally { if (prev === undefined) delete process.env.CLAUDE_PLACEMENT_STATE_PATH; else process.env.CLAUDE_PLACEMENT_STATE_PATH = prev }
+  })
+})

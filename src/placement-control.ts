@@ -219,6 +219,8 @@ export class PlacementController {
   private readonly states = new Map<string, PidState>()
   private lastStepAt = new Map<string, number>()
   private lastSavedAt = 0
+  /** Есть шаги, ещё не записанные на диск: запись откладывается, но не теряется (`flush` дописывает). */
+  private dirty = false
 
   /** `path` необязателен: без него контроллер живёт в памяти и ничего не пишет (прежнее поведение испытаний). */
   constructor(private readonly path?: string, nowMs: number = Date.now()) {
@@ -245,10 +247,21 @@ export class PlacementController {
     } catch { /* нет файла или битый — пустое состояние: регулятор обучится заново, служба не падает */ }
   }
 
-  /** Записать состояние (атомарно). Без пути — ничего. Не чаще раза в 30 с, если не `force`. */
-  save(nowMs: number = Date.now(), force = true): void {
+  /**
+   * Дописать накопленное: вызывать ОДИН раз после прохода по всем организациям (выбор при рождении сессии зовёт
+   * `weight()` по каждой за доли секунды). Живой дефект 1.3.77: ограничение частоты стояло внутри шага, и в файл
+   * попадала первая организация из трёх. Теперь шаги только помечают состояние, а запись — здесь и не чаще раза в
+   * 30 с; отложенное не теряется, а пишется при следующем вызове.
+   */
+  flush(nowMs: number = Date.now()): void {
+    if (!this.dirty) return
+    if (nowMs - this.lastSavedAt < PERSIST_MIN_GAP_MS) return
+    this.save(nowMs)
+  }
+
+  /** Записать состояние (атомарно) немедленно. Без пути — ничего. */
+  save(nowMs: number = Date.now()): void {
     if (!this.path) return
-    if (!force && nowMs - this.lastSavedAt < PERSIST_MIN_GAP_MS) return
     try {
       mkdirSync(dirname(this.path), { recursive: true })
       const body: PersistedController = {
@@ -258,6 +271,7 @@ export class PlacementController {
       const tmp = this.path + '.tmp'
       writeFileSync(tmp, JSON.stringify(body)); renameSync(tmp, this.path)
       this.lastSavedAt = nowMs
+      this.dirty = false
     } catch { /* запись — наилучшее усилие: путь запроса она ломать не вправе */ }
   }
 
@@ -317,7 +331,7 @@ export class PlacementController {
       nowMs, util: w5.util, sessionsByClass, inflowSinceLast: inflow, target,
     }, cfg.gains, cfg.limits, cfg.adapt)
     this.lastStepAt.set(orgId, nowMs)
-    this.save(nowMs, false)
+    this.dirty = true
     this.lastOut.set(orgId, { weight: out.weight, mode, braked: out.braked, reason: out.reason, terms: out.terms, at: nowMs })
     // 🔴 НЕДЕЛЯ — ВТОРОЙ ТОРМОЗ (слово фаундера 14.11.2026, TG 85965: «PID на основе данных об
     // окне, данных об остатке дней до исчерпания»). ПИД ведёт 5ч-окно, а неделя — другое окно

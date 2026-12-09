@@ -39,9 +39,19 @@ export interface ReadingEntry { at: number; snapshot: Record<string, unknown> }
 /** Точки ряда скорости расхода окна: ключ `org|окно`. */
 export type RateSeries = Record<string, Array<{ at: number; util: number }>>
 
+/** Решения и охлаждения, от которых зависит поведение прокси (задача 18d547e4). Форма простая и плоская. */
+export interface DecisionsState {
+  humanModes: Record<string, { mode: 'away-until' | 'off'; until: number | null }>
+  rotateConsent: string[]
+  refreshCooldown: Record<string, { until: number; attempts: number; needsRelogin: boolean }>
+  lastRefreshAt: Record<string, number>
+  lastQuotaRefusalAt: Record<string, number>
+}
+export const emptyDecisions = (): DecisionsState => ({ humanModes: {}, rotateConsent: [], refreshCooldown: {}, lastRefreshAt: {}, lastQuotaRefusalAt: {} })
+
 interface FileShape {
   version: 1; orgs: Record<string, WallEntry>; usage?: Record<string, UsageEntry>
-  readings?: Record<string, ReadingEntry>; rates?: RateSeries
+  readings?: Record<string, ReadingEntry>; rates?: RateSeries; decisions?: DecisionsState
 }
 
 export class OrgWallState {
@@ -49,6 +59,7 @@ export class OrgWallState {
   private usage: Record<string, UsageEntry> = {}
   private readings: Record<string, ReadingEntry> = {}
   private rates: RateSeries = {}
+  private decisionsState: DecisionsState = emptyDecisions()
 
   constructor(private readonly path: string) {
     try {
@@ -86,7 +97,31 @@ export class OrgWallState {
           if (clean.length) this.rates[k] = clean.map(p => ({ at: p.at, util: p.util }))
         }
       }
+      if (raw && typeof raw === 'object' && raw.decisions && typeof raw.decisions === 'object') {
+        const d = raw.decisions as Partial<DecisionsState>
+        const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+        const rec = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v)
+        if (rec(d.humanModes)) for (const [k, m] of Object.entries(d.humanModes)) {
+          if (m && (m.mode === 'off' || (m.mode === 'away-until' && num(m.until)))) this.decisionsState.humanModes[k] = { mode: m.mode, until: m.mode === 'away-until' ? m.until : null }
+        }
+        if (Array.isArray(d.rotateConsent)) this.decisionsState.rotateConsent = d.rotateConsent.filter((x): x is string => typeof x === 'string')
+        if (rec(d.refreshCooldown)) for (const [k, c] of Object.entries(d.refreshCooldown)) {
+          if (c && num(c.until) && num(c.attempts)) this.decisionsState.refreshCooldown[k] = { until: c.until, attempts: c.attempts, needsRelogin: c.needsRelogin === true }
+        }
+        if (rec(d.lastRefreshAt)) for (const [k, t] of Object.entries(d.lastRefreshAt)) if (num(t)) this.decisionsState.lastRefreshAt[k] = t
+        if (rec(d.lastQuotaRefusalAt)) for (const [k, t] of Object.entries(d.lastQuotaRefusalAt)) if (num(t)) this.decisionsState.lastQuotaRefusalAt[k] = t
+      }
     } catch { /* нет файла или битый — пустое состояние: подсказка, а не источник истины */ }
+  }
+
+  /** Решения как они лежат на диске (читает старт). Просроченное отсекает вызывающий: у него часы и смысл. */
+  decisions(): DecisionsState { return this.decisionsState }
+
+  /** Записать решения; на диск — только если что-то изменилось. */
+  syncDecisions(next: DecisionsState): void {
+    if (JSON.stringify(next) === JSON.stringify(this.decisionsState)) return
+    this.decisionsState = next
+    this.persist()
   }
 
   /**
@@ -180,7 +215,7 @@ export class OrgWallState {
     try {
       mkdirSync(dirname(this.path), { recursive: true })
       const tmp = this.path + '.tmp'
-      const body: FileShape = { version: 1, orgs: this.orgs, usage: this.usage, readings: this.readings, rates: this.rates }
+      const body: FileShape = { version: 1, orgs: this.orgs, usage: this.usage, readings: this.readings, rates: this.rates, decisions: this.decisionsState }
       writeFileSync(tmp, JSON.stringify(body))
       renameSync(tmp, this.path)
     } catch { /* запись — наилучшее усилие: путь запроса она ломать не вправе */ }

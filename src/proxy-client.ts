@@ -82,7 +82,7 @@ import { PlacementController, loadPlacementControl, loadModelAllowlist, activeLo
 import { orgsAllowedForModel, parseModelAllowlist, type ModelAllowlist } from './org-model-allowlist.js'
 import { sessionClass } from './placement-pid.js'
 import { WindowRateTracker } from './placement-rate.js'
-import { OrgWallState } from './org-wall-state.js'
+import { OrgWallState, type DecisionsState } from './org-wall-state.js'
 import { buildSeenSessions, writeSeenSessions } from './proxy-seen-sessions.js'
 
 /** Сессия считается РАБОТАЮЩЕЙ для нагрузки регулятора, если настоящий ход был за это время. */
@@ -800,6 +800,17 @@ export class ProxyClient {
         this.rateLimitByOrg.set(org, r.snapshot as unknown as RateLimitSnapshot)
       }
       this.windowRates.restore(this.orgWalls.savedRates(), nowMs)
+      // 🔴 РЕШЕНИЯ ЧЕЛОВЕКА И ОХЛАЖДЕНИЯ ТОЖЕ (18d547e4): режим «не мешать» и разовое согласие на пересадку
+      // сказал человек, и после перезапуска их терять нельзя; охлаждение после отозванного токена защищает
+      // от штурма сервера входа. Просроченное не поднимаем: у away-until и охлаждения есть срок.
+      const d = this.orgWalls.decisions()
+      for (const [sid, m] of Object.entries(d.humanModes)) {
+        if (m.mode === 'off' || (m.until !== null && m.until > nowMs)) this.humanModes.set(sid, { mode: m.mode, until: m.until })
+      }
+      for (const sid of d.rotateConsent) this.orgRotateConsent.add(sid)
+      for (const [org, c] of Object.entries(d.refreshCooldown)) if (c.until > nowMs) this.orgRefreshCooldown.set(org, c)
+      for (const [org, t] of Object.entries(d.lastRefreshAt)) this.orgLastRefreshAt.set(org, t)
+      for (const [sid, t] of Object.entries(d.lastQuotaRefusalAt)) this.lastQuotaRefusalAt.set(sid, t)
     }
     this.seedOrgUsageFromQuotaStatus()
     this.orgIdResolver = opts.orgIdResolver ?? new FileOrgIdResolver()
@@ -1008,6 +1019,7 @@ export class ProxyClient {
     if (mode === 'auto') this.humanModes.delete(sessionId)
     else this.humanModes.set(sessionId, { mode, until: mode === 'away-until' ? until : null })
     const m = this.humanModes.get(sessionId)
+    this.persistDecisions()                       // слово человека — сразу на диск, не ждём минутный тик
     this.events.emit({
       level: 'info', kind: 'HUMAN_MODE_SET', sessionId, mode,
       until: m?.until ?? null,
@@ -1919,6 +1931,27 @@ export class ProxyClient {
         readings[org] = { at: same ? prev[org]!.at : now, snapshot: snap as unknown as Record<string, unknown> }
       }
       this.orgWalls.syncReadings(readings, this.windowRates.export())
+      this.persistDecisions()
+    } catch { /* запись — наилучшее усилие */ }
+  }
+
+  /** Записать решения и охлаждения. Решения человека зовут это сразу, остальное — минутный тик. */
+  private persistDecisions(): void {
+    try {
+      const now = Date.now()
+      const humanModes: DecisionsState['humanModes'] = {}
+      for (const [sid, m] of this.humanModes) {
+        if (m.mode === 'off' || (m.until !== null && m.until > now)) humanModes[sid] = { mode: m.mode === 'off' ? 'off' : 'away-until', until: m.until }
+      }
+      const refreshCooldown: DecisionsState['refreshCooldown'] = {}
+      for (const [org, c] of this.orgRefreshCooldown) if (c.until > now) refreshCooldown[org] = { ...c }
+      this.orgWalls.syncDecisions({
+        humanModes,
+        rotateConsent: [...this.orgRotateConsent],
+        refreshCooldown,
+        lastRefreshAt: Object.fromEntries(this.orgLastRefreshAt),
+        lastQuotaRefusalAt: Object.fromEntries(this.lastQuotaRefusalAt),
+      })
     } catch { /* запись — наилучшее усилие */ }
   }
   /** Test seam — снять ряд и прочитать скорость по организации. */
@@ -2179,6 +2212,7 @@ export class ProxyClient {
     this.sessionPins.set(sessionId, { orgId: live.orgId, token: live.accessToken, expiresAt: live.expiresAt })
     this.orgVault.setPin(sessionId, live.orgId)
     this.orgRotateConsent.add(sessionId)
+    this.persistDecisions()
     this.events.emit({
       level: 'info', kind: 'ORG_PIN_ROTATED', sessionId,
       orgId: live.orgId, msg: `session pinned to org ${live.orgId.slice(0, 8)} (${live.orgName ?? '?'}) by explicit rotate`,
@@ -2566,6 +2600,7 @@ export class ProxyClient {
         }
       }
       rotateConsumed = this.orgRotateConsent.delete(sessionId)
+      if (rotateConsumed) this.persistDecisions()   // съеденное согласие не должно воскреснуть после перезапуска
       // ── ВЫБОР ОРГАНИЗАЦИИ ПРИ РОЖДЕНИИ (слово фаундера 12.11.2026) ─────────────────────
       // Только для сессии, у которой НЕТ пина ни в памяти, ни в хранилище: сохранённый пин,
       // совпавший с активной организацией, восстанавливается неявно (selectSessionToken), и

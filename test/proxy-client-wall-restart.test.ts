@@ -101,3 +101,59 @@ describe('ProxyClient: показания запаса и скорость ок�
     expect(() => mk(path)).not.toThrow()
   })
 })
+
+// Задача 18d547e4, остаток описи: решения человека и защита от штурма отозванного токена.
+describe('ProxyClient: решения человека и охлаждение обновления токена переживают «перезапуск»', () => {
+  const mk = (path: string) => new ProxyClient({ orgWallStatePath: path, quotaStatusPath: join(tmpdir(), '__no_such_quota.json') } as any) as any
+  const tmpPath = () => join(mkdtempSync(join(tmpdir(), '__test_pc_dec_')), 'org-wall-state.json')
+
+  test('режим человека «away-until» и «off» поднимаются; истёкший away-until — нет', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    a.setHumanMode('s-away', 'away-until', Date.now() + 3_600_000)
+    a.setHumanMode('s-off', 'off')
+    a.setHumanMode('s-gone', 'away-until', Date.now() - 1000)
+    const b = mk(path)
+    const modes = Object.fromEntries(b.humanModeSurface().map((m: any) => [m.sessionId, m.mode]))
+    expect(modes['s-away']).toBe('away-until')
+    expect(modes['s-off']).toBe('off')
+    expect(modes['s-gone']).toBeUndefined()
+  })
+  test('снятие режима («auto») тоже доходит до диска: не воскресает после перезапуска', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    a.setHumanMode('s1', 'off'); a.setHumanMode('s1', 'auto')
+    expect(mk(path).humanModeSurface()).toEqual([])
+  })
+  test('согласие на пересадку (одноразовое) переживает перезапуск', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    a.orgRotateConsent.add('s-rot'); a.persistReadings()
+    expect(mk(path).orgRotateConsent.has('s-rot')).toBe(true)
+  })
+  test('охлаждение после неудачного обновления токена и «нужен повторный вход» поднимаются; прошедшее — нет', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    const now = Date.now()
+    a.orgRefreshCooldown.set('org-rev', { until: now + 3_600_000, attempts: 3, needsRelogin: true })
+    a.orgRefreshCooldown.set('org-old', { until: now - 1000, attempts: 1, needsRelogin: false })
+    a.orgLastRefreshAt.set('org-ok', now - 60_000)
+    a.persistReadings()
+    const b = mk(path)
+    expect(b.orgRefreshCooldown.get('org-rev')?.needsRelogin).toBe(true)
+    expect(b.orgRefreshCooldown.has('org-old')).toBe(false)
+    expect(b.orgLastRefreshAt.get('org-ok')).toBe(now - 60_000)
+  })
+  test('момент последнего отказа сторожа запаса поднимается', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    const t = Date.now() - 120_000
+    a.lastQuotaRefusalAt.set('s-ref', t); a.persistReadings()
+    expect(mk(path).lastQuotaRefusalAt.get('s-ref')).toBe(t)
+  })
+  test('битый раздел решений не роняет старт', () => {
+    const path = tmpPath()
+    writeFileSync(path, JSON.stringify({ version: 1, orgs: {}, decisions: { humanModes: 'мусор', rotateConsent: 5, refreshCooldown: [1] } }))
+    expect(() => mk(path)).not.toThrow()
+  })
+})

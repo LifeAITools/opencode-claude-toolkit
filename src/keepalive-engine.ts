@@ -124,7 +124,7 @@ export interface KeepaliveEngineOptions {
 
 // Re-exported from types.ts — engine throws this on guard block
 import { CacheRewriteBlockedError } from './types.js'
-import { loadKeepaliveConfig } from './keepalive-config.js'
+import { loadKeepaliveConfig, pinnedTtlIntervalMs } from './keepalive-config.js'
 import { lineageKey, classifyRole, type AgentRole, type RoleHints } from './lineage.js'
 import type { PersistedEngineState } from './ka-snapshot-store.js'
 import type { EvictionCircuitBreaker } from './eviction-breaker.js'
@@ -891,7 +891,7 @@ export class KeepaliveEngine {
     // When override is active and SSOT's default interval is sized for a longer
     // TTL (e.g. 1800s for 1h), fall back to half the override TTL.
     const effectiveDefaultInterval = this.cacheTtlOverridden
-      ? Math.max(effectiveClampMin, Math.min(this.cacheTtlMs / 2, ssot.intervalMs))
+      ? pinnedTtlIntervalMs(this.cacheTtlMs, ssot.intervalFraction, ssot.intervalMs, effectiveClampMin)
       : ssot.intervalMs
     let intervalMs = ka.intervalMs ?? effectiveDefaultInterval
     if (intervalMs < effectiveClampMin) {
@@ -1690,7 +1690,7 @@ export class KeepaliveEngine {
     // When SSOT intervalMs is too large for our effective TTL (e.g. SSOT=1800s
     // but TTL=300s), use TTL/2 as the default instead of accepting SSOT.intervalMs.
     const effectiveTargetInterval = ttlLocked
-      ? Math.min(liveConfig.intervalMs, Math.max(liveConfig.intervalClampMin, Math.floor(lockTtlMs / 2)))
+      ? pinnedTtlIntervalMs(lockTtlMs, liveConfig.intervalFraction, liveConfig.intervalMs, liveConfig.intervalClampMin)
       : liveConfig.intervalMs
     const newInterval = Math.max(liveConfig.intervalClampMin,
       Math.min(effectiveTargetInterval, effectiveClampMax))

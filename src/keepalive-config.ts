@@ -828,6 +828,18 @@ export function _resolve(raw: Record<string, unknown> | null): ResolvedKeepalive
 /**
  * Path of the config file (for diagnostics / endpoints).
  */
+/**
+ * Шаг прогрева, когда срок кэша ЗАКРЕПЛЁН потребителем (живой прокси закрепляет час).
+ * 🔴 До 09.12.2026 здесь стояло «срок пополам»: при часе это 30 минут, и доля `intervalFraction`
+ * (0.75 → 45 минут, стоит в keepalive.json с 04.09) до живого движка не доходила — KA_HEARTBEAT
+ * показывал intervalSec=1800, медиана реальных выстрелов 25.9 минуты. Слово фаундера 09.12
+ * (TG 104132): растянуть до 45 минут. Явный меньший шаг из файла настроек по-прежнему главнее.
+ * Потолок «срок − запас − минута» режет потом, у вызывающего.
+ */
+export function pinnedTtlIntervalMs(pinnedTtlMs: number, fraction: number, ssotIntervalMs: number, clampMinMs: number): number {
+  return Math.max(clampMinMs, Math.min(Math.round(pinnedTtlMs * fraction), ssotIntervalMs))
+}
+
 export function getConfigPath(): string {
   return CONFIG_PATH
 }

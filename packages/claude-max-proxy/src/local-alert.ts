@@ -67,6 +67,35 @@ export function _setAliveProbe(fn: ((pid: number) => boolean) | null): void {
 const isAlive = (pid: number): boolean =>
   aliveProbe ? aliveProbe(pid) : processAlive(pid)
 
+/**
+ * 🔴 ВСПЛЫВАШКА НЕ ДОЛЖНА НАКАПЛИВАТЬСЯ (слово фаундера 09.12.2026, TG 104386: «эти уведомления
+ * заспамили — как снизить интенсивность и дедуплицировать», задача e6748300). Раньше `fire()` слал
+ * `notify-send -u critical` без замены и без срока жизни, а critical в GNOME сам не исчезает: каждая
+ * новая всплывашка ложилась поверх прежних и висела, пока человек не смахнёт (на скриншоте —
+ * сессия «9 days ago»). Теперь у уведомления есть КЛЮЧ (тема + номер сессии из тела), по нему прежняя
+ * всплывашка ЗАМЕНЯЕТСЯ (`-r <id>`), а у critical есть срок жизни.
+ */
+export const NOTIFY_EXPIRE_MS = 15 * 60_000
+
+/** Ключ склейки: тема + номер сессии, если он назван в теле («сессия 4ccc36fc…»). Нет номера — по теме. */
+export function notifyKey(subject: string, body: string): string {
+  const m = /сессия\s+([0-9a-f]{8})/i.exec(body)
+  return m ? `${subject}|${m[1]!.toLowerCase()}` : subject
+}
+
+/** Аргументы notify-send. Чистая функция: замена по id и срок жизни проверяются без процессов. */
+export function buildNotifyArgs(subject: string, body: string, opts: { key: string; lastId: number | null }): string[] {
+  const args = ['-u', 'critical', '-t', String(NOTIFY_EXPIRE_MS), '--print-id']
+  if (opts.lastId !== null) args.push('-r', String(opts.lastId))
+  args.push(subject, body)
+  return args
+}
+
+/** Id прежней всплывашки по ключу — без него заменять нечего. В памяти: после перезапуска службы
+ *  первая всплывашка новая, и это приемлемо, потому что у неё есть срок жизни. */
+const notifyIds = new Map<string, number>()
+const NOTIFY_IDS_MAX = 200
+
 /** Never let a notifier hold the service open or crash it.
  *  `journalOnly` — для бухгалтерии: снятие с учёта обязано оставить след, но
  *  будить человека всплывашкой ради «перестал стоять» незачем. */
@@ -88,11 +117,34 @@ function fire(subject: string, body: string, journalOnly = false): void {
     // failure hook does.
     const bus_addr = process.env.DBUS_SESSION_BUS_ADDRESS
       ?? `unix:path=${process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid?.() ?? 1000}`}/bus`
-    Bun.spawn(['notify-send', '-u', 'critical', subject, body], {
+    const key = notifyKey(subject, body)
+    const proc = Bun.spawn(['notify-send', ...buildNotifyArgs(subject, body, { key, lastId: notifyIds.get(key) ?? null })], {
       env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: bus_addr },
-      stdout: 'ignore', stderr: 'ignore',
-    }).unref()
+      stdout: 'pipe', stderr: 'ignore',
+    })
+    // Запомнить id, чтобы следующее по этому ключу заменило, а не легло рядом. Не ждём вызывающим кодом.
+    void new Response(proc.stdout).text().then((t) => {
+      const id = Number.parseInt(t.trim(), 10)
+      if (Number.isFinite(id) && id > 0) {
+        if (notifyIds.size >= NOTIFY_IDS_MAX) notifyIds.delete(notifyIds.keys().next().value as string)
+        notifyIds.set(key, id)
+      }
+    }).catch(() => { /* id не пришёл — следующая всплывашка будет новой, срок жизни её уберёт */ })
+    proc.unref()
   } catch { /* no desktop is a normal state on a server */ }
+}
+
+/**
+ * Заголовок про застрявшую сессию. «Мёртв» — только когда это правда: 429 (квота) и 529 (перегрузка
+ * поставщика) значат «упёрлась», а не «умерла», и ей уже занимаются сторожа квоты. Слово «мёртв» в
+ * заголовке про 429 заставляло читать квоту как поломку.
+ */
+export function stuckHeadline(e: { byStatus?: Record<string, number>; lastStatus?: unknown }): string {
+  const by = e.byStatus ?? {}
+  const codes = Object.keys(by).map(Number).filter(Number.isFinite)
+  if (codes.length > 0 && codes.every(c => c === 429)) return 'Агент упёрся в квоту и не получает ответов'
+  if (codes.length > 0 && codes.every(c => c === 429 || c === 529)) return 'Агент упёрся в отказ поставщика и не получает ответов'
+  return 'Агент стоит: ни одного успеха подряд'
 }
 
 /** 352954 → «352 954». Цена хода читается человеком, а не парсером. */
@@ -675,12 +727,20 @@ export function startLocalAlert(
   })
   const offEnded = bus.onKind('UPSTREAM_STORM_ENDED' as never, (e: any) =>
     fire('Буря кончилась', `длилась ${e?.durationSec ?? '?'} с, всего ${e?.refusals ?? '?'} отказов`))
-  const offStuck = bus.onKind('SESSION_STUCK' as never, (e: any) =>
+  const offStuck = bus.onKind('SESSION_STUCK' as never, (e: any) => {
+    // 🔴 СЕРИЯ ЦЕЛИКОМ ИЗ 429 — ЭТО КВОТА, А НЕ СМЕРТЬ (слово фаундера 09.12.2026, TG 104386, задача
+    // e6748300). Замер за 3 суток: оба срабатывания SESSION_STUCK были lastStatus=429. Квотой уже
+    // занимаются сторожа квоты (QUOTA_GUARD_BLOCKED ниже), поэтому человека всплывашкой не будим,
+    // но след в журнале остаётся: без него выходила бы немота наизнанку.
+    const codes = Object.keys(e?.byStatus ?? {}).map(Number).filter(Number.isFinite)
+    const quotaOnly = codes.length > 0 && codes.every(c => c === 429)
     fire(
-      'Агент стоит мёртвым',
+      stuckHeadline(e ?? {}),
       `сессия ${String(e?.sessionId ?? '?').slice(0, 8)}: ${e?.consecutiveFailures ?? '?'} отказов подряд`
       + ` за ${e?.stuckForSec ?? '?'} с, последний ${e?.lastStatus ?? '?'}. Ни одного успеха между ними.`,
-    ))
+      quotaOnly,
+    )
+  })
   // 🔴 СЕССИЯ, ОСТАНОВЛЕННАЯ СТОРОЖЕМ, САМА ПОЗВАТЬ НЕ МОЖЕТ — И В ЭТОМ ВСЁ ДЕЛО.
   //
   // Отказ сторожа уходит как HTTP 400 ДО того, как ход дойдёт до модели. Значит

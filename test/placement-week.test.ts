@@ -121,3 +121,33 @@ describe('activityWeightAt', () => {
     expect(activityWeightAt(at('2026-11-17T10:00:00Z'), p)).toBe(6)
   })
 })
+
+describe('planPlacement: почти равная недельная нужда не отдаёт всех одной организации (09.12.2026)', () => {
+  // Живые числа 09.12 07:50Z: oeliseva неделя 0.14 (сброс через ~82 ч), berezovskaya 0.01 (~134 ч);
+  // нужда 0.523 против 0.488 п.п./ч — разница в 7%, а победитель был один и тот же десять посадок подряд.
+  const NOW = at('2026-12-09T07:50:00Z')
+  const live = (name: string, util7: number, resetH: number, agents: number): PlacementOrg => ({
+    name, activeAgents: agents, weekGoal: true,
+    windows: [
+      { name: '5h', util: name === 'oel' ? 0.09 : 0.07, resetAt: NOW + 4 * H },
+      { name: 'week', util: util7, resetAt: NOW + resetH * H },
+    ],
+  })
+  test('при почти равной нужде приток идёт туда, где работающих агентов меньше', () => {
+    const p = planPlacement([live('oel', 0.14, 82, 17), live('ber', 0.01, 134, 2)], NOW, 'x')
+    expect(p.org?.name).toBe('ber')
+  })
+  test('рассадка десяти подряд новых агентов делится, а не уходит одной организации', () => {
+    let oel = 17, ber = 2
+    for (let i = 0; i < 10; i++) {
+      const p = planPlacement([live('oel', 0.14, 82, oel), live('ber', 0.01, 134, ber)], NOW, `s${i}`)
+      if (p.org?.name === 'oel') oel++; else ber++
+    }
+    expect(Math.abs(oel - ber)).toBeLessThanOrEqual(8)   // было: 27 против 2
+    expect(ber).toBeGreaterThan(2 + 3)
+  })
+  test('нужда заметно разная — решает нужда, как велел фаундер 17.11', () => {
+    const p = planPlacement([live('oel', 0.14, 82, 17), live('ber', 0.70, 134, 2)], NOW, 'y')
+    expect(p.org?.name).toBe('oel')
+  })
+})

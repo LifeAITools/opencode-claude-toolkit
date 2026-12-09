@@ -144,6 +144,8 @@ const WINDOW_HOURS: Record<string, number> = { '5h': 5, week: 7 * 24, month: 30 
 const MIN_ELAPSED_HOURS = 0.25
 /** Сколько часов до стены считается «на грани»: такая организация не первый выбор. */
 export const NEAR_WALL_HOURS = 2
+/** Допуск «почти равной» недельной нужды (доля от большей): внутри него решает число работающих агентов. */
+export const WEEK_NEED_TIE = 0.15
 
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 
@@ -364,7 +366,15 @@ export function planPlacement(orgs: PlacementOrg[], nowMs: number, seed = ''): P
       // считается по заслугам — организация, до сброса которой остаётся в основном ночь, получает
       // приток днём. Дальний сброс уходит «на последок» сам: у него рабочей массы много, нужда мала.
       if (a.weekNeed !== null && b.weekNeed !== null && Math.abs(a.weekNeed - b.weekNeed) > 1e-4) {
-        return b.weekNeed - a.weekNeed
+        // 🔴 ПОЧТИ РАВНАЯ НУЖДА — НЕ ПОВОД ОТДАВАТЬ ВСЕХ ОДНОЙ (слово фаундера 09.12.2026, TG 104053:
+        // «регулятор должен сажать верно»). 09.12 07:34–07:52Z нужда была 0.523 против 0.488 п.п./ч —
+        // разница 7%, а выигрывала одна и та же организация десять посадок подряд (17 работающих
+        // против 2), потому что нужда не знает о тех, кто уже сел и ещё только разгоняется. Внутри
+        // допуска нужда считается ничьей и решает число работающих агентов (меньше — первым);
+        // заметная разница по-прежнему решает нужда (слово 17.11 не отменяется).
+        const hi = Math.max(a.weekNeed, b.weekNeed)
+        if (Math.abs(a.weekNeed - b.weekNeed) > WEEK_NEED_TIE * hi) return b.weekNeed - a.weekNeed
+        if (a.activeAgents !== b.activeAgents) return a.activeAgents - b.activeAgents
       }
       const ea = a.tightestResetHours ?? Infinity
       const eb = b.tightestResetHours ?? Infinity

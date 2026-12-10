@@ -250,22 +250,6 @@ import { ManagedSessionService } from './managed-sessions.js'
 const managedSessionsSvc = new ManagedSessionService()
 managedSessionsSvc.start((e) => emit(e as any))
 
-// Сетевой слепок жизни сессий флота DeepSeek Harness (guard GET /status, токен только на чтение).
-// Выключен, пока не задан DSH_FLEET_STATUS_URL; тогда работает один локальный файл, как прежде.
-const fleetStatusPoller = createFleetStatusPoller({
-  config: fleetStatusConfig(),
-  onError: (msg) => console.error(`[claude-max-proxy] слепок флота не получен — «жива» берётся из локального файла: ${msg}`),
-})
-fleetStatusPoller.start()
-
-// Вытеснение по общему реестру присутствия (29.11.2026): сессию, у хозяина которой текущая уже
-// другая, не греем. Только «вытеснена» (false); незнакомое — «не знаю», греется как раньше.
-const presenceSupersede = createPresenceSupersede({
-  readPresence: contextPresenceReader(),
-  onError: (msg) => console.error(`[claude-max-proxy] реестр присутствия не прочитан — вытеснение не применяется: ${msg}`),
-})
-presenceSupersede.start()
-
 // Жива ли сессия — по реестру присутствия (01.12.2026, слово фаундера TG 98347/98349): «мертва» приходит
 // только от сборщика по положительному свидетельству; «не знаю» и нет строки — греем как раньше.
 // Выключен, пока не задан SESSION_LIVENESS_URL. Номера сессий берём у самого прокси (замыкание: клиент создаётся ниже).
@@ -301,20 +285,12 @@ const proxyClient = new ProxyClient({
       try { process.kill(pid, 0); return true } catch {}
       return managedSessionsSvc.isAliveByPid(pid)
     },
-    // Сессии без опознанного процесса (клиент за LiteLLM): флот DeepSeek Harness сам знает,
-    // какие из них текущие (14.11.2026, session-f933b5aa снята живой). Не знает — часы.
-    // Сначала сетевой слепок сторожа флота (прокси может стоять на другой машине), потом локальный файл.
-    // «Жива» от любого источника сильнее «вытеснена»; вытеснение — только когда никто не поручился.
+    // 🔴 ПРОКСИ НЕ РЕШАЕТ, КОГО ГРЕТЬ (слово фаундера 10.12.2026, TG 105301): «ты берёшь только флаг, и по флагу
+    // греешь или не греешь; реестр сам решает в зависимости от поставщика и модели». Поэтому здесь нет собственных
+    // судей жизни (вытеснение, слепок флота, файл флота, вердикт «мертва» из реестра): сессию без процесса
+    // не снимает никто, кроме самого флага `off` (он ПАУЗИТ выстрел, а не снимает сессию). Остался один физический
+    // факт — процесс владельца ушёл (`isAlive` выше): это не политика, а то, что клиента больше нет.
     isWarmOff: (sid: string) => sessionLiveness.isWarmOff(sid),
-    isSessionAlive: (sid: string) => {
-      const alive = firstAlive(fleetStatusPoller.isSessionAlive, fleetSessionLiveness(fleetSessionsPath()))(sid)
-      if (alive === true) return true
-      // «Мертва» от реестра присутствия (положительное свидетельство) сильнее вытеснения; «жива» от него
-      // тоже считаем, но вытеснение всё равно может снять: у хозяина текущая уже другая.
-      const mirror = combineLiveness(() => undefined, sessionLiveness.isSessionAlive)(sid)
-      if (mirror === false) return false
-      return presenceSupersede.isSuperseded(sid)
-    },
   },
 })
 listHeldSessionIds = () => proxyClient.listSessions().map((x) => x.sessionId)
@@ -478,10 +454,7 @@ import { createSparkResponsesModule } from './modules/spark-responses.js'
 import { createGoDoorModule, goDoorReadiness } from './modules/go-door.js'
 import { createOpenDesignDoorModule } from './modules/open-design-door.js'
 import { anthropicOrgModelRules, providerRegistryPath } from './anthropic-org-models.js'
-import { fleetSessionLiveness, fleetSessionsPath } from './fleet-session-liveness.js'
-import { createSessionLivenessPoller, sessionLivenessConfig, combineLiveness } from './session-liveness-mirror.js'
-import { createPresenceSupersede, contextPresenceReader } from './presence-supersede.js'
-import { createFleetStatusPoller, fleetStatusConfig, firstAlive } from './fleet-status-liveness.js'
+import { createSessionLivenessPoller, sessionLivenessConfig } from './session-liveness-mirror.js'
 
 // Compat version: configured value is the FLOOR; the installed Claude Code wins when
 // newer (the API gates new models on client version — see cc-version.ts).

@@ -157,3 +157,24 @@ describe('ProxyClient: решения человека и охлаждение �
     expect(() => mk(path)).not.toThrow()
   })
 })
+
+// 10.12.2026, письмо владельца реестра: у 25 сессий «последний настоящий ход» совпал до миллисекунды — это был
+// момент подъёма прокси, а не ход. Метку надо сохранять на диск, а где её нет — говорить «не знаю», а не подставлять
+// время подъёма.
+describe('ProxyClient: момент последнего настоящего хода переживает перезапуск и не подменяется временем подъёма', () => {
+  const mk = (path: string) => new ProxyClient({ orgWallStatePath: path, quotaStatusPath: join(tmpdir(), '__no_such_quota.json') } as any) as any
+  const tmpPath = () => join(mkdtempSync(join(tmpdir(), '__test_pc_turn_')), 'org-wall-state.json')
+  test('метка хода записана прежним экземпляром — видна новому', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    const t = Date.now() - 5 * 3_600_000
+    a.lastRealTurnAt.set('s-turn', t); a.persistReadings()
+    expect(mk(path).lastRealTurnAt.get('s-turn')).toBe(t)
+  })
+  test('метки старше недели не поднимаются: файл не растёт мёртвыми сессиями', () => {
+    const path = tmpPath()
+    const a = mk(path)
+    a.lastRealTurnAt.set('s-old', Date.now() - 8 * 24 * 3_600_000); a.persistReadings()
+    expect(mk(path).lastRealTurnAt.has('s-old')).toBe(false)
+  })
+})

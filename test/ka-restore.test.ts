@@ -129,6 +129,33 @@ describe('proxy-seen-sessions: настоящий ProxyClient пишет фай�
   })
 })
 
+describe('proxy-seen-sessions: метка хода после перезапуска — настоящая, а не время подъёма (10.12.2026)', () => {
+  test('поднятая из слепка сессия без записанного хода: lastRealTurnUtc = null, а не момент подъёма', async () => {
+    const seen = join(TMP, 'seen-' + seq++ + '.json')
+    const snap = join(TMP, 'seen-restart-snap-' + seq++ + '.json')
+    const wall = join(TMP, 'seen-restart-wall-' + seq++ + '.json')
+    const prev = process.env.CLAUDE_PROXY_SEEN_PATH
+    process.env.CLAUDE_PROXY_SEEN_PATH = seen
+    try {
+      const a = mkClient({ kaSnapshotPath: snap, orgWallStatePath: wall })
+      const r = await a.c.handleRequest(reqBody(), {}, { sessionId: 'turn-1', sourcePid: process.pid })
+      await r.text().catch(() => {})
+      await Bun.sleep(200)
+      const turnAt = (a.c as any).lastRealTurnAt.get('turn-1') as number
+      expect(typeof turnAt).toBe('number')
+      ;(a.c as any).persistReadings()                       // минутный тик
+      a.c.stop()
+      await Bun.sleep(1100)                                  // «пауза между процессами»: время подъёма заведомо позже хода
+      const b = mkClient({ kaSnapshotPath: snap, orgWallStatePath: wall })
+      ;(b.c as any)._writeSeenSessionsForTest()
+      const row = JSON.parse(readFileSync(seen, 'utf8')).sessions.find((x: any) => x.sessionId === 'turn-1')
+      expect(row).toBeDefined()
+      expect(Date.parse(row.lastRealTurnUtc)).toBe(turnAt)  // время ХОДА, а не подъёма
+      b.c.stop()
+    } finally { if (prev === undefined) delete process.env.CLAUDE_PROXY_SEEN_PATH; else process.env.CLAUDE_PROXY_SEEN_PATH = prev }
+  })
+})
+
 describe('KA restore — drop a snapshot that cannot be safely revived', () => {
   test('a long-dead cache is dropped (cache-already-dead), no engine revived', () => {
     const path = join(TMP, 'stale.json')

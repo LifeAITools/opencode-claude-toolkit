@@ -811,6 +811,8 @@ export class ProxyClient {
       for (const [org, c] of Object.entries(d.refreshCooldown)) if (c.until > nowMs) this.orgRefreshCooldown.set(org, c)
       for (const [org, t] of Object.entries(d.lastRefreshAt)) this.orgLastRefreshAt.set(org, t)
       for (const [sid, t] of Object.entries(d.lastQuotaRefusalAt)) this.lastQuotaRefusalAt.set(sid, t)
+      // Метка настоящего хода: старше недели не нужна (сессия мертва), иначе файл копил бы мёртвых.
+      for (const [sid, t] of Object.entries(d.lastRealTurnAt ?? {})) if (nowMs - t <= 7 * 24 * 3_600_000) this.lastRealTurnAt.set(sid, t)
     }
     this.seedOrgUsageFromQuotaStatus()
     this.orgIdResolver = opts.orgIdResolver ?? new FileOrgIdResolver()
@@ -1899,7 +1901,7 @@ export class ProxyClient {
         return {
           sessionId: se.sessionId, model: se.model ?? null,
           orgId: this.sessionPins.get(se.sessionId)?.orgId ?? this.lastServedOrg.get(se.sessionId) ?? null,
-          firstSeenAt: se.firstSeenAt ?? null, lastRealTurnAt: this.lastRealTurnAt.get(se.sessionId) ?? se.lastRequestAt ?? null,
+          firstSeenAt: se.firstSeenAt ?? null, lastRealTurnAt: this.lastRealTurnAt.get(se.sessionId) ?? null,   // нет метки — «не знаю»: время подъёма ходом не считается
           headers,
         }
       })
@@ -1951,6 +1953,7 @@ export class ProxyClient {
         refreshCooldown,
         lastRefreshAt: Object.fromEntries(this.orgLastRefreshAt),
         lastQuotaRefusalAt: Object.fromEntries(this.lastQuotaRefusalAt),
+        lastRealTurnAt: Object.fromEntries([...this.lastRealTurnAt].filter(([, t]) => now - t <= 7 * 24 * 3_600_000)),
       })
     } catch { /* запись — наилучшее усилие */ }
   }

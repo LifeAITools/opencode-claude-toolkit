@@ -46,8 +46,10 @@ export interface DecisionsState {
   refreshCooldown: Record<string, { until: number; attempts: number; needsRelogin: boolean }>
   lastRefreshAt: Record<string, number>
   lastQuotaRefusalAt: Record<string, number>
+  /** Момент последнего НАСТОЯЩЕГО хода сессии (не прогрева): без него после перезапуска «когда сессия работала» неизвестно. */
+  lastRealTurnAt: Record<string, number>
 }
-export const emptyDecisions = (): DecisionsState => ({ humanModes: {}, rotateConsent: [], refreshCooldown: {}, lastRefreshAt: {}, lastQuotaRefusalAt: {} })
+export const emptyDecisions = (): DecisionsState => ({ humanModes: {}, rotateConsent: [], refreshCooldown: {}, lastRefreshAt: {}, lastQuotaRefusalAt: {}, lastRealTurnAt: {} })
 
 interface FileShape {
   version: 1; orgs: Record<string, WallEntry>; usage?: Record<string, UsageEntry>
@@ -110,6 +112,7 @@ export class OrgWallState {
         }
         if (rec(d.lastRefreshAt)) for (const [k, t] of Object.entries(d.lastRefreshAt)) if (num(t)) this.decisionsState.lastRefreshAt[k] = t
         if (rec(d.lastQuotaRefusalAt)) for (const [k, t] of Object.entries(d.lastQuotaRefusalAt)) if (num(t)) this.decisionsState.lastQuotaRefusalAt[k] = t
+        if (rec(d.lastRealTurnAt)) for (const [k, t] of Object.entries(d.lastRealTurnAt)) if (num(t)) this.decisionsState.lastRealTurnAt[k] = t
       }
     } catch { /* нет файла или битый — пустое состояние: подсказка, а не источник истины */ }
   }

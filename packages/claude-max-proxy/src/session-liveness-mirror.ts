@@ -46,13 +46,16 @@ interface Row { sessionId?: unknown; alive?: unknown; known?: unknown; lastSeenA
 /**
  * Номера сессий, которым реестр поставил `warm.decision === 'off'` (дверь с сервера 318c77a5, 09.12.2026).
  * Политику «кого греть» ведёт владелец реестра, прокси её только исполняет (слово фаундера TG 104511).
- * Гасит ТОЛЬКО точное `off` у известной сессии: `on`, нет поля, `known:false` и незнакомое значение — греем
+ * Гасит ТОЛЬКО точное `off`: `on`, нет поля и незнакомое значение — греем
  * (рельса no-cache-cooling: охлаждать только по положительному указанию).
  */
 export function warmOffFromRows(rows: Row[]): Set<string> {
   const out = new Set<string>()
   for (const r of rows) {
-    if (typeof r.sessionId !== 'string' || r.sessionId === '' || r.known === false) continue
+    if (typeof r.sessionId !== 'string' || r.sessionId === '') continue
+    // 🔴 `known:false` НЕ отменяет явный off (10.12.2026, слово фаундера TG 105307): на сессию, которой реестр не знает,
+    // он сам отдаёт off с основанием no_report_for_this_session — это его решение о расходе, а не «мертва».
+    // Прокси исполняет флаг и не перепроверяет, «знает ли реестр сессию»; основание не читается вовсе.
     if (r.warm && r.warm.decision === 'off') out.add(r.sessionId)
   }
   return out

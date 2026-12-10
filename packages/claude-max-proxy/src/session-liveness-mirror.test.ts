@@ -136,7 +136,7 @@ describe('флаг «греть» из реестра присутствия', (
       { sessionId: 'a', known: true, warm: { decision: 'off', basis: 'helper_closed_over_8h' } },
       { sessionId: 'b', known: true, warm: { decision: 'on', basis: 'main_alive_or_unproven_dead' } },
       { sessionId: 'c', known: true },
-      { sessionId: 'd', known: false, warm: { decision: 'off' } },       // нет записи: «не знаю», а не «не греть»
+      { sessionId: 'd', known: false, warm: { decision: 'on' } },        // нет записи, реестр сказал on — греем
       { sessionId: 'e', known: true, warm: { decision: 'выкл' } },       // незнакомое значение — не «off»
       { sessionId: '', known: true, warm: { decision: 'off' } },
     ] as any)
@@ -170,5 +170,26 @@ describe('флаг «греть» из реестра присутствия', (
     })
     await p.refresh(); fail = true; t += 60_000; await p.refresh()
     expect(p.isWarmOff('a')).toBe(true)
+  })
+})
+
+// 10.12.2026, слово фаундера TG 105307 через владельца реестра: на сессию, которой реестр не знает, он отдаёт
+// warm.decision=off с основанием no_report_for_this_session (alive остаётся unknown). Решение о расходе — его;
+// прокси исполняет флаг, а не перепроверяет «знаю ли я сессию».
+describe('флаг off на сессию, которой реестр не знает', () => {
+  test('known:false + decision=off (no_report_for_this_session) → выстрел гасится', () => {
+    const off = warmOffFromRows([
+      { sessionId: 'u1', known: false, alive: 'unknown', warm: { decision: 'off', basis: 'no_report_for_this_session' } },
+      { sessionId: 'u2', known: false, alive: 'unknown', warm: { decision: 'on', basis: 'mirror_has_no_reports_yet' } },
+      { sessionId: 'u3', known: false, alive: 'unknown' },
+    ] as any)
+    expect([...off]).toEqual(['u1'])
+  })
+  test('основание не читается: любое значение при точном off гасит, любое при on греет', () => {
+    const off = warmOffFromRows([
+      { sessionId: 'a', known: true, warm: { decision: 'off', basis: 'любое_новое_основание' } },
+      { sessionId: 'b', known: true, warm: { decision: 'on', basis: 'no_report_for_this_session' } },
+    ] as any)
+    expect([...off]).toEqual(['a'])
   })
 })

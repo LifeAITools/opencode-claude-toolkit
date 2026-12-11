@@ -464,6 +464,7 @@ import { createOpenAICompatModule } from './modules/openai-compat.js'
 import { createSparkResponsesModule } from './modules/spark-responses.js'
 import { createGoDoorModule, goDoorReadiness } from './modules/go-door.js'
 import { createOpenDesignDoorModule } from './modules/open-design-door.js'
+import { createFastPoolDoorModule } from './modules/fast-pool-door.js'
 import { anthropicOrgModelRules, providerRegistryPath } from './anthropic-org-models.js'
 import { createSessionLivenessPoller, sessionLivenessConfig } from './session-liveness-mirror.js'
 import { createProxyLinesReporter, proxyLinesConfig } from './proxy-lines-report.js'
@@ -505,6 +506,7 @@ const modules = [
   createSparkResponsesModule(),
   createGoDoorModule(),
   createOpenDesignDoorModule(),
+  createFastPoolDoorModule(),
 ]
 
 // Load all modules (init + collect routes; failed modules' routes skipped)

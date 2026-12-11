@@ -1,0 +1,142 @@
+/**
+ * Пул для роли lat-fast (12.12.2026, слово фаундера TG 106357/106361): роль садится не на одного провайдера, а на того,
+ * у кого по общей картине квоты больше запаса и медленнее расход. Раньше lat-fast была привязана к OpenDesign, и когда
+ * его квота кончалась, сессии получали отказ, хотя у ZAI почти всё свободно.
+ */
+import { describe, test, expect } from 'bun:test'
+import { chooseProvider, type PoolMember } from './fast-pool.js'
+
+const NOW = Date.parse('2026-12-12T00:00:00Z')
+const H = 3_600_000
+
+const od = (week: number, five = 0.03, over: Partial<PoolMember> = {}): PoolMember => ({
+  provider: 'open-design', model: 'deepseek-v4.1-flash-eco', status: 'active',
+  windows: [{ name: '5h', util: five, resetAt: NOW + 3 * H }, { name: 'week', util: week, resetAt: NOW + 80 * H }], ...over,
+})
+const zai = (week: number, five = 0.01, over: Partial<PoolMember> = {}): PoolMember => ({
+  provider: 'zai', model: 'glm-5.3-flash', status: 'active',
+  windows: [{ name: '5h', util: five, resetAt: NOW + 3 * H }, { name: 'week', util: week, resetAt: NOW + 100 * H }], ...over,
+})
+
+describe('chooseProvider: выбор провайдера для новой сессии быстрой роли', () => {
+  test('у OpenDesign неделя почти кончилась, у ZAI свободно — выбирается ZAI', () => {
+    const r = chooseProvider([od(0.98), zai(0.01)], { nowMs: NOW, seed: 's1' })
+    expect(r?.provider).toBe('zai')
+  })
+  test('у OpenDesign запаса больше — выбирается OpenDesign', () => {
+    const r = chooseProvider([od(0.20), zai(0.90)], { nowMs: NOW, seed: 's1' })
+    expect(r?.provider).toBe('open-design')
+  })
+  test('провайдер исчерпан (exhausted) — не кандидат, даже если запас по числам «хороший»', () => {
+    const r = chooseProvider([od(0.10, 0.03, { status: 'exhausted' }), zai(0.60)], { nowMs: NOW, seed: 's1' })
+    expect(r?.provider).toBe('zai')
+  })
+  test('провайдер без измерений (unreadable/absent) не кандидат: «не измерено» ≠ «свободно»', () => {
+    const r = chooseProvider([od(0.10, 0.03, { status: 'unreadable', windows: [] }), zai(0.60)], { nowMs: NOW, seed: 's1' })
+    expect(r?.provider).toBe('zai')
+  })
+  test('окно в стене (≥ 0.99) — провайдер не кандидат', () => {
+    const r = chooseProvider([zai(0.995), od(0.70)], { nowMs: NOW, seed: 's1' })
+    expect(r?.provider).toBe('open-design')
+  })
+  test('никто не годен — null, без выдумки: вызывающий отдаёт честный отказ', () => {
+    expect(chooseProvider([od(0.99, 0.03, { status: 'exhausted' }), zai(0.1, 0.01, { status: 'absent', windows: [] })], { nowMs: NOW, seed: 's' })).toBeNull()
+    expect(chooseProvider([], { nowMs: NOW, seed: 's' })).toBeNull()
+  })
+  test('быстрый расход пятичасового окна учитывается: «упрётся до сброса» хуже «не упрётся»', () => {
+    const hot = od(0.30, 0.50)   // 5ч уже 50%
+    const r = chooseProvider([hot, zai(0.30, 0.05)], { nowMs: NOW, seed: 's', ratesByProvider: new Map([['open-design', { '5h': 0.40 }], ['zai', { '5h': 0.05 }]]) })
+    expect(r?.provider).toBe('zai')
+  })
+  test('равные — решение детерминированно по номеру сессии (одна сессия не прыгает)', () => {
+    const a = chooseProvider([od(0.30), zai(0.30)], { nowMs: NOW, seed: 'one' })
+    const b = chooseProvider([od(0.30), zai(0.30)], { nowMs: NOW, seed: 'one' })
+    expect(a?.provider).toBe(b?.provider)
+  })
+  test('результат называет причину и модель — для журнала и для отчёта о распределении', () => {
+    const r = chooseProvider([od(0.98), zai(0.01)], { nowMs: NOW, seed: 's1' })
+    expect(r?.model).toBe('glm-5.3-flash')
+    expect(typeof r?.why).toBe('string')
+  })
+})
+
+import { FastPoolPins, membersFromUnified } from './fast-pool.js'
+
+describe('FastPoolPins: один выбор на сессию, живая сессия не переезжает', () => {
+  test('первый выбор запоминается, второй вызов отдаёт тот же провайдер даже если расклад изменился', () => {
+    const pins = new FastPoolPins()
+    const first = pins.resolve('sess-1', () => ({ provider: 'open-design', model: 'deepseek-v4.1-flash-eco', why: 'a' }), NOW)
+    const second = pins.resolve('sess-1', () => ({ provider: 'zai', model: 'glm-5.3-flash', why: 'b' }), NOW + H)
+    expect(first?.provider).toBe('open-design')
+    expect(second?.provider).toBe('open-design')
+    expect(second?.pinned).toBe(true)
+  })
+  test('другая сессия выбирает заново', () => {
+    const pins = new FastPoolPins()
+    pins.resolve('sess-1', () => ({ provider: 'open-design', model: 'm', why: 'a' }), NOW)
+    const r = pins.resolve('sess-2', () => ({ provider: 'zai', model: 'glm-5.3-flash', why: 'b' }), NOW)
+    expect(r?.provider).toBe('zai')
+    expect(r?.pinned).toBe(false)
+  })
+  test('выбор не нашёл провайдера — закрепления нет, следующий вызов пробует заново', () => {
+    const pins = new FastPoolPins()
+    expect(pins.resolve('s', () => null, NOW)).toBeNull()
+    expect(pins.resolve('s', () => ({ provider: 'zai', model: 'm', why: 'x' }), NOW)?.provider).toBe('zai')
+  })
+  test('закрепление старше срока (12 ч) забывается: сессия, пришедшая через сутки, выбирает заново', () => {
+    const pins = new FastPoolPins()
+    pins.resolve('s', () => ({ provider: 'open-design', model: 'm', why: 'a' }), NOW)
+    const r = pins.resolve('s', () => ({ provider: 'zai', model: 'm2', why: 'b' }), NOW + 13 * H)
+    expect(r?.provider).toBe('zai')
+  })
+  test('без номера сессии закрепить нечего — выбор каждый раз свежий, без падения', () => {
+    const pins = new FastPoolPins()
+    expect(pins.resolve(null, () => ({ provider: 'zai', model: 'm', why: 'x' }), NOW)?.pinned).toBe(false)
+  })
+  test('закрепления переживают перезапуск (файл), рельса restart-is-seamless', () => {
+    const { mkdtempSync } = require('fs'); const { tmpdir } = require('os'); const { join } = require('path')
+    const path = join(mkdtempSync(join(tmpdir(), '__fp_')), 'fast-pool-pins.json')
+    new FastPoolPins(path).resolve('s', () => ({ provider: 'zai', model: 'glm-5.3-flash', why: 'x' }), NOW)
+    expect(new FastPoolPins(path).resolve('s', () => null, NOW + 1000)?.provider).toBe('zai')
+  })
+})
+
+describe('membersFromUnified: участники пула из общей картины квоты', () => {
+  const doc = { accounts: [
+    { provider: 'open-design', account: 'a', status: 'active', windows: [{ name: '5h', usedFraction: 0.1, resetsAt: '2026-12-12T03:00:00Z' }, { name: 'week', usedFraction: 0.5, resetsAt: '2026-12-15T00:00:00Z' }] },
+    { provider: 'open-design', account: 'b', status: 'exhausted', windows: [{ name: 'week', usedFraction: 1, resetsAt: '2026-12-14T00:00:00Z' }] },
+    { provider: 'zai', account: 'zai-coding-plan', status: 'active', windows: [{ name: '5h', usedFraction: 0.01, resetsAt: '2026-12-12T03:22:00Z' }, { name: 'week', usedFraction: 0.01, resetsAt: '2026-12-16T09:00:00Z' }] },
+    { provider: 'anthropic-x', account: 'z', status: 'active', windows: [] },
+  ] }
+  const cfg = [{ provider: 'open-design', model: 'deepseek-v4.1-flash-eco' }, { provider: 'zai', model: 'glm-5.3-flash' }]
+  test('по одному участнику на провайдера из списка пула; чужие провайдеры не попадают', () => {
+    const m = membersFromUnified(doc as any, cfg)
+    expect(m.map(x => x.provider).sort()).toEqual(['open-design', 'zai'])
+  })
+  test('у провайдера с несколькими организациями берётся ЛУЧШАЯ живая: исчерпанная не прячет рабочую', () => {
+    const od = membersFromUnified(doc as any, cfg).find(x => x.provider === 'open-design')!
+    expect(od.status).toBe('active')
+    expect(od.windows.find(w => w.name === 'week')!.util).toBe(0.5)
+  })
+  test('все организации провайдера исчерпаны — участник exhausted', () => {
+    const d = { accounts: [{ provider: 'open-design', account: 'b', status: 'exhausted', windows: [{ name: 'week', usedFraction: 1, resetsAt: '2026-12-14T00:00:00Z' }] }] }
+    expect(membersFromUnified(d as any, [cfg[0]!])[0]!.status).toBe('exhausted')
+  })
+  test('провайдера нет в картине вовсе — участник absent, не «свободен»', () => {
+    expect(membersFromUnified({ accounts: [] } as any, [cfg[1]!])[0]!.status).toBe('absent')
+  })
+})
+
+import { parsePoolConfig } from './modules/fast-pool-door.js'
+describe('parsePoolConfig: файл ~/.claude/fast-pool.json', () => {
+  test('выключено по умолчанию: пустое, без enabled:true или без участников', () => {
+    expect(parsePoolConfig({}).enabled).toBe(false)
+    expect(parsePoolConfig({ enabled: true, members: [] }).enabled).toBe(false)
+    expect(parsePoolConfig({ enabled: false, members: [{ provider: 'zai', model: 'm' }] }).enabled).toBe(false)
+  })
+  test('включено только при enabled:true и хотя бы одном валидном участнике; мусор отбрасывается', () => {
+    const c = parsePoolConfig({ enabled: true, members: [{ provider: 'zai', model: 'glm-5.3-flash' }, { provider: '', model: 'x' }, null, { provider: 'a' }] })
+    expect(c.enabled).toBe(true)
+    expect(c.members).toEqual([{ provider: 'zai', model: 'glm-5.3-flash' }])
+  })
+})

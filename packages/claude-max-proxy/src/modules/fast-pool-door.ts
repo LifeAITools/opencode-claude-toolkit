@@ -1,0 +1,66 @@
+/**
+ * Дверь пула быстрой роли: GET /admin/fast-pool?session=<id> (12.12.2026, слово фаундера TG 106357/106361).
+ *
+ * Хук посредника (LiteLLM, до вызова) видит роль lat-fast и спрашивает здесь: «на какого провайдера сажать эту сессию».
+ * Решение принимает ПРОКСИ — у него общая картина квоты и скорость расхода; хук только подставляет имя модели.
+ * Выбор один раз на сессию и закрепляется (живую сессию не переселяем: смена модели рвёт кэш).
+ *
+ * ВЫКЛЮЧЕНО ПО УМОЛЧАНИЮ: без файла ~/.claude/fast-pool.json с "enabled": true дверь отвечает `{enabled:false}`, и хук
+ * оставляет роль на прежней модели. Включает человек, словом. Файл перечитывается при изменении, без перезапуска.
+ *   { "enabled": true, "members": [
+ *       { "provider": "open-design", "model": "lat-fast-od" },
+ *       { "provider": "zai",         "model": "glm-5.3-flash" } ] }
+ */
+import { readFileSync, existsSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { ProxyModule, RouteDefinition } from '../module.js'
+import { chooseProvider, FastPoolPins, membersFromUnified, type PoolConfigEntry } from '../fast-pool.js'
+import { UNIFIED_QUOTA_JSON } from '../quota-unified.js'
+import { CLAUDE_LOCAL } from '../quota-paths.js'
+
+const CONFIG_PATH = process.env.FAST_POOL_CONFIG ?? join(homedir(), '.claude', 'fast-pool.json')
+const PINS_PATH = process.env.FAST_POOL_PINS ?? join(CLAUDE_LOCAL, 'fast-pool-pins.json')
+
+interface PoolConfig { enabled: boolean; members: PoolConfigEntry[] }
+let cfgCache: { mtimeMs: number; cfg: PoolConfig } | null = null
+
+export function parsePoolConfig(raw: any): PoolConfig {
+  const members = Array.isArray(raw?.members)
+    ? raw.members.filter((m: any) => m && typeof m.provider === 'string' && m.provider && typeof m.model === 'string' && m.model)
+        .map((m: any) => ({ provider: m.provider, model: m.model }))
+    : []
+  return { enabled: raw?.enabled === true && members.length > 0, members }
+}
+
+function loadConfig(): PoolConfig {
+  try {
+    if (!existsSync(CONFIG_PATH)) return { enabled: false, members: [] }
+    const m = statSync(CONFIG_PATH).mtimeMs
+    if (cfgCache && cfgCache.mtimeMs === m) return cfgCache.cfg
+    const cfg = parsePoolConfig(JSON.parse(readFileSync(CONFIG_PATH, 'utf8')))
+    cfgCache = { mtimeMs: m, cfg }
+    return cfg
+  } catch { return { enabled: false, members: [] } }
+}
+
+const pins = new FastPoolPins(PINS_PATH)
+
+export function createFastPoolDoorModule(): ProxyModule {
+  const routes: RouteDefinition[] = [{
+    method: 'GET',
+    path: '/admin/fast-pool',
+    handler: async (req) => {
+      const cfg = loadConfig()
+      if (!cfg.enabled) return Response.json({ enabled: false })
+      const session = new URL(req.url).searchParams.get('session')
+      let doc: any = null
+      try { doc = JSON.parse(readFileSync(UNIFIED_QUOTA_JSON, 'utf8')) } catch { /* картины нет — выбор вернёт null */ }
+      const now = Date.now()
+      const r = pins.resolve(session, () => chooseProvider(membersFromUnified(doc ?? {}, cfg.members), { nowMs: now, seed: session ?? '' }), now)
+      if (!r) return Response.json({ enabled: true, provider: null, reason: 'ни один провайдер пула не годен (исчерпан, не измерен или у стены)' })
+      return Response.json({ enabled: true, provider: r.provider, model: r.model, pinned: r.pinned, why: r.why })
+    },
+  }]
+  return { name: 'fast-pool-door', routes, init() { /* без состояния, кроме закреплений на диске */ } }
+}

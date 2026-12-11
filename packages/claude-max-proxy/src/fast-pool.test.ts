@@ -140,3 +140,30 @@ describe('parsePoolConfig: файл ~/.claude/fast-pool.json', () => {
     expect(c.members).toEqual([{ provider: 'zai', model: 'glm-5.3-flash' }])
   })
 })
+
+import { ratesByProviderFromSamples } from './fast-pool.js'
+describe('ratesByProviderFromSamples: скорость расхода каждого провайдера пула из общего ряда замеров', () => {
+  const t0 = Date.parse('2026-12-12T00:00:00Z')
+  const line = (provider: string, ms: number, orgs: any[]) => JSON.stringify({ ts: new Date(ms).toISOString(), ms, provider, orgs })
+  const text = [
+    line('zai', t0, [{ name: 'zai-coding-plan', windows: [{ window: '5h', util: 0.10 }, { window: 'week', util: 0.10 }] }]),
+    line('zai', t0 + 20 * 60_000, [{ name: 'zai-coding-plan', windows: [{ window: '5h', util: 0.30 }, { window: 'week', util: 0.11 }] }]),
+    line('open-design', t0, [{ name: 'a', windows: [{ window: '5h', util: 0.10 }, { window: 'week', util: 0.50 }] }]),
+    line('open-design', t0 + 20 * 60_000, [{ name: 'a', windows: [{ window: '5h', util: 0.12 }, { window: 'week', util: 0.50 }] }]),
+  ].join('\n')
+  test('доля окна в час по провайдеру: ZAI жжёт 5ч в 10 раз быстрее OpenDesign', () => {
+    const r = ratesByProviderFromSamples(text, ['zai', 'open-design'], t0 + 20 * 60_000)
+    expect(r.get('zai')!['5h']).toBeCloseTo(0.6, 2)          // +0.20 за 20 мин = 0.6 в час
+    expect(r.get('open-design')!['5h']).toBeCloseTo(0.06, 2)  // +0.02 за 20 мин = 0.06 в час
+  })
+  test('у провайдера несколько организаций — берётся САМАЯ БЫСТРАЯ (осторожно), а не среднее', () => {
+    const t = [
+      line('open-design', t0, [{ name: 'a', windows: [{ window: '5h', util: 0.10 }] }, { name: 'b', windows: [{ window: '5h', util: 0.10 }] }]),
+      line('open-design', t0 + 20 * 60_000, [{ name: 'a', windows: [{ window: '5h', util: 0.11 }] }, { name: 'b', windows: [{ window: '5h', util: 0.40 }] }]),
+    ].join('\n')
+    expect(ratesByProviderFromSamples(t, ['open-design'], t0 + 20 * 60_000).get('open-design')!['5h']).toBeCloseTo(0.9, 2)
+  })
+  test('нет ряда у провайдера — его нет в карте (честно «не знаю», а не «расхода нет»)', () => {
+    expect(ratesByProviderFromSamples('', ['zai'], t0).has('zai')).toBe(false)
+  })
+})

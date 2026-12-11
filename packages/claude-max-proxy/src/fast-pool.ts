@@ -146,3 +146,28 @@ export function membersFromUnified(doc: { accounts?: any[] }, cfg: PoolConfigEnt
   }
   return out
 }
+
+// ── Скорость расхода провайдеров из общего ряда замеров ─────────────────────────────────────────────
+
+import { recentRatesFromSamples } from './placement-rates.js'
+
+/**
+ * Доля окна в час по КАЖДОМУ провайдеру пула (слово фаундера TG 106357: «балансировщик должен оценивать скорость
+ * исчерпания, чтобы не сажать больше, чем надо»). Источник — тот же ряд `quota-samples.jsonl`, что у дверей Open Design и Go.
+ * 🔴 У провайдера несколько организаций — берётся САМАЯ БЫСТРАЯ: пул решает «куда сажать», и худший случай честнее среднего.
+ * Нет ряда у провайдера — его нет в карте: это «не знаю», а не «расхода нет» (анализатор тогда берёт среднюю с начала окна).
+ */
+export function ratesByProviderFromSamples(text: string, providers: string[], nowMs: number): Map<string, Record<string, number>> {
+  const out = new Map<string, Record<string, number>>()
+  for (const provider of providers) {
+    const perOrg = recentRatesFromSamples(text, { provider, nowMs })
+    const fastest: Record<string, number> = {}
+    for (const rates of perOrg.values()) {
+      for (const [win, r] of Object.entries(rates)) {
+        if (typeof r === 'number' && Number.isFinite(r) && (fastest[win] === undefined || r > fastest[win]!)) fastest[win] = r
+      }
+    }
+    if (Object.keys(fastest).length > 0) out.set(provider, fastest)
+  }
+  return out
+}

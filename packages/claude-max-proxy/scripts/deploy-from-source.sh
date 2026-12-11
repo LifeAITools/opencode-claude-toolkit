@@ -545,6 +545,7 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=$BUN $SRC_REPO/packages/claude-max-proxy/scripts/placement-sample.ts --provider opencode-go
 ExecStart=$BUN $SRC_REPO/packages/claude-max-proxy/scripts/placement-sample.ts --provider open-design
+ExecStart=$BUN $SRC_REPO/packages/claude-max-proxy/scripts/placement-sample.ts --provider zai
 StandardOutput=append:$HOME/.claude/claude-max-placement-sample.log
 StandardError=append:$HOME/.claude/claude-max-placement-sample.log
 UNIT

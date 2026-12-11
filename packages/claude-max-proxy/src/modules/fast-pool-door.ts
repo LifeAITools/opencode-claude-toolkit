@@ -8,14 +8,14 @@
  * ВЫКЛЮЧЕНО ПО УМОЛЧАНИЮ: без файла ~/.claude/fast-pool.json с "enabled": true дверь отвечает `{enabled:false}`, и хук
  * оставляет роль на прежней модели. Включает человек, словом. Файл перечитывается при изменении, без перезапуска.
  *   { "enabled": true, "members": [
- *       { "provider": "open-design", "model": "lat-fast-od" },
+ *       { "provider": "open-design", "model": "deepseek-v4.1-flash-eco-od" },
  *       { "provider": "zai",         "model": "glm-5.3-flash" } ] }
  */
 import { readFileSync, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ProxyModule, RouteDefinition } from '../module.js'
-import { chooseProvider, FastPoolPins, membersFromUnified, type PoolConfigEntry } from '../fast-pool.js'
+import { chooseProvider, FastPoolPins, membersFromUnified, ratesByProviderFromSamples, type PoolConfigEntry } from '../fast-pool.js'
 import { UNIFIED_QUOTA_JSON } from '../quota-unified.js'
 import { CLAUDE_LOCAL } from '../quota-paths.js'
 
@@ -44,6 +44,19 @@ function loadConfig(): PoolConfig {
   } catch { return { enabled: false, members: [] } }
 }
 
+const SAMPLES_PATH = process.env.QUOTA_SAMPLES_PATH ?? join(homedir(), '.claude-local', 'quota-samples.jsonl')
+/** Ряд читается не чаще раза в минуту: производная за минуту не меняется, а читать файл на каждый запрос незачем. */
+const RATES_TTL_MS = 60_000
+let ratesMemo: { at: number; key: string; rates: Map<string, Record<string, number>> } | null = null
+function poolRates(providers: string[], now: number): Map<string, Record<string, number>> {
+  const key = providers.join(',')
+  if (ratesMemo && ratesMemo.key === key && now - ratesMemo.at < RATES_TTL_MS) return ratesMemo.rates
+  let rates = new Map<string, Record<string, number>>()
+  try { rates = ratesByProviderFromSamples(readFileSync(SAMPLES_PATH, 'utf8'), providers, now) } catch { /* нет ряда — нет производной */ }
+  ratesMemo = { at: now, key, rates }
+  return rates
+}
+
 const pins = new FastPoolPins(PINS_PATH)
 
 export function createFastPoolDoorModule(): ProxyModule {
@@ -57,7 +70,7 @@ export function createFastPoolDoorModule(): ProxyModule {
       let doc: any = null
       try { doc = JSON.parse(readFileSync(UNIFIED_QUOTA_JSON, 'utf8')) } catch { /* картины нет — выбор вернёт null */ }
       const now = Date.now()
-      const r = pins.resolve(session, () => chooseProvider(membersFromUnified(doc ?? {}, cfg.members), { nowMs: now, seed: session ?? '' }), now)
+      const r = pins.resolve(session, () => chooseProvider(membersFromUnified(doc ?? {}, cfg.members), { nowMs: now, seed: session ?? '', ratesByProvider: poolRates(cfg.members.map(m => m.provider), now) }), now)
       if (!r) return Response.json({ enabled: true, provider: null, reason: 'ни один провайдер пула не годен (исчерпан, не измерен или у стены)' })
       return Response.json({ enabled: true, provider: r.provider, model: r.model, pinned: r.pinned, why: r.why })
     },

@@ -20,6 +20,7 @@
  *   }
  * Нет файла / битый / enabled=false — регулятор не участвует, и это видно в причине выбора.
  */
+import { ForecastLog } from './placement-forecast-log.js'
 import { readFileSync, statSync, writeFileSync, renameSync, mkdirSync } from 'fs'
 import { dirname } from 'path'
 import { homedir } from 'os'
@@ -230,7 +231,10 @@ export class PlacementController {
   private dirty = false
 
   /** `path` необязателен: без него контроллер живёт в памяти и ничего не пишет (прежнее поведение испытаний). */
+  /** Журнал «прогноз → итог окна» (11.12.2026). Только у боевого контроллера (есть путь состояния); проба без пути его не заводит. */
+  private readonly forecastLog: ForecastLog | null
   constructor(private readonly path?: string, nowMs: number = Date.now()) {
+    this.forecastLog = path ? new ForecastLog(path.replace(/placement-state\.json$/, '') + 'placement-forecast.jsonl') : null
     if (!path) return
     try {
       const raw = JSON.parse(readFileSync(path, 'utf8')) as Partial<PersistedController>
@@ -339,6 +343,8 @@ export class PlacementController {
     }, cfg.gains, cfg.limits, cfg.adapt)
     this.lastStepAt.set(orgId, nowMs)
     this.dirty = true
+    // Прогноз и итог окна — только наблюдение, на вес не влияет; без границы окна итог не выводится.
+    this.forecastLog?.noteForecast(orgId, { nowMs, util: w5.util, forecast: out.terms.forecast, resetAt: w5.resetAt ?? null, braked: out.braked })
     this.lastOut.set(orgId, { weight: out.weight, mode, braked: out.braked, reason: out.reason, terms: out.terms, at: nowMs })
     // 🔴 НЕДЕЛЯ — ВТОРОЙ ТОРМОЗ (слово фаундера 14.11.2026, TG 85965: «PID на основе данных об
     // окне, данных об остатке дней до исчерпания»). ПИД ведёт 5ч-окно, а неделя — другое окно

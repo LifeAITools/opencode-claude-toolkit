@@ -271,6 +271,7 @@ Environment=WARM_DECISION_SECRET_FILE=%h/.synqtask-launch-reporter.env
 # приходит только от сборщика по положительному свидетельству; «не знаю» и нет строки — греем как раньше.
 # Нет адреса — источник выключен. Учётка та же, что у «греть ли» (читает присутствие, запись ей не нужна).
 Environment=SESSION_LIVENESS_URL=http://127.0.0.1:3747/api/presence/sessions
+Environment=PROXY_LINES_URL=http://127.0.0.1:3747/api/presence/proxy-lines
 
 [Install]
 WantedBy=default.target

@@ -295,6 +295,17 @@ const proxyClient = new ProxyClient({
 })
 listHeldSessionIds = () => proxyClient.listSessions().map((x) => x.sessionId)
 
+// Отчёт линий кэша реестру присутствия (11.12.2026): помощник делит номер сессии с родителем и
+// виден только как отдельная линия. Прокси сообщает факты, решение «греть» остаётся за реестром.
+// Выключен, пока не задан PROXY_LINES_URL.
+const proxyLinesReporter = createProxyLinesReporter({
+  config: proxyLinesConfig(),
+  listLines: () => proxyClient.listPrefixLines(),
+  cacheTtlSec: cfg.kaCacheTtlSec,
+  onError: (msg) => console.error(`[claude-max-proxy] отчёт линий кэша не принят реестром: ${msg}`),
+})
+proxyLinesReporter.start()
+
 // ═══ Credentials watcher ═══════════════════════════════════════════
 //
 // Token cache in upstream.ts only invalidates on 401. But quota-exhaustion
@@ -455,6 +466,7 @@ import { createGoDoorModule, goDoorReadiness } from './modules/go-door.js'
 import { createOpenDesignDoorModule } from './modules/open-design-door.js'
 import { anthropicOrgModelRules, providerRegistryPath } from './anthropic-org-models.js'
 import { createSessionLivenessPoller, sessionLivenessConfig } from './session-liveness-mirror.js'
+import { createProxyLinesReporter, proxyLinesConfig } from './proxy-lines-report.js'
 
 // Compat version: configured value is the FLOOR; the installed Claude Code wins when
 // newer (the API gates new models on client version — see cc-version.ts).

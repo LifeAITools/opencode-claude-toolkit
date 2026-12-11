@@ -410,6 +410,10 @@ interface PrefixHistoryEntry {
    *  FALSE `avoidable:ttl-expiry` (the predictor saw only real-request idle)
    *  and the rewrite guard blocks a request whose cache is actually hot. */
   lastKaAt?: number
+  /** Имя помощника из заголовка `x-claude-code-agent-id` (у главной линии нет).
+   *  Нужно отчёту линий реестру присутствия: помощник делит номер сессии с родителем,
+   *  различает его только линия кэша и это имя. */
+  agentId?: string
 }
 
 // ═══ Request context (per handleRequest call) ══════════════════════
@@ -923,6 +927,18 @@ export class ProxyClient {
 
   /** List all tracked sessions (for stats endpoints). */
   listSessions(): Session<KeepaliveEngine>[] { return this.store.list() }
+
+  /** Линии кэша держимых сессий — для отчёта реестру присутствия (помощник = своя линия, тот же номер сессии). */
+  listPrefixLines(): Array<{ key: string; agentId: string | null; lastReqAt: number; lastKaAt?: number }> {
+    const held = new Set(this.listSessions().map((x) => x.sessionId))
+    const out: Array<{ key: string; agentId: string | null; lastReqAt: number; lastKaAt?: number }> = []
+    for (const [key, e] of this.prefixHistory) {
+      const sid = key.slice(0, key.indexOf(':'))
+      if (!held.has(sid)) continue
+      out.push({ key, agentId: e.agentId ?? null, lastReqAt: e.lastReqAt, lastKaAt: e.lastKaAt })
+    }
+    return out
+  }
 
   /** Total session count. */
   sessionCount(): number { return this.store.size() }
@@ -3235,7 +3251,7 @@ export class ProxyClient {
       })
     } else {
       session.engine.notifyRealRequestStart(model, parsedBody, upstreamHeaders)
-      if (assessed) this.commitPrefixHistory(assessed.commit)
+      if (assessed) this.commitPrefixHistory(assessed.commit, ctx.agentId)
     }
 
     // Pre-request rewrite-burst guard
@@ -4828,11 +4844,14 @@ export class ProxyClient {
   private commitPrefixHistory(c: {
     key: string; ph: ReturnType<typeof prefixHashes>; now: number
     orgId: string | null; prevLastKaAt: number | undefined; system: unknown; tools: unknown
-  }): void {
+  }, agentId?: string | null): void {
     this.lineagePrefix.set(c.key, { system: c.system, tools: c.tools })
     // Carry prevLastKaAt forward — a real request resets lastReqAt, but the
     // KA-fire timeline is independent and must survive this overwrite.
-    this.prefixHistory.set(c.key, { hashes: c.ph, lastReqAt: c.now, orgId: c.orgId, lastKaAt: c.prevLastKaAt })
+    this.prefixHistory.set(c.key, {
+      hashes: c.ph, lastReqAt: c.now, orgId: c.orgId, lastKaAt: c.prevLastKaAt,
+      ...(agentId ? { agentId } : {}),
+    })
     this.kaReviveDropped.delete(c.key)
   }
 
@@ -5037,6 +5056,7 @@ function loadPrefixHistory(path: string): Map<string, PrefixHistoryEntry> {
           lastReqAt: v.lastReqAt,
           orgId: typeof v.orgId === 'string' ? v.orgId : null,
           lastKaAt: typeof v.lastKaAt === 'number' ? v.lastKaAt : undefined,
+          ...(typeof v.agentId === 'string' && v.agentId ? { agentId: v.agentId } : {}),
         })
       }
     }

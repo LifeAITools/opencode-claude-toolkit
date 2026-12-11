@@ -20,6 +20,13 @@ export const POOL_WALL_UTIL = 0.99
 
 export interface PoolWindow { name: string; util: number | null; resetAt: number | null }
 export interface PoolMember {
+  /**
+   * Доля новых сессий, которую участник вправе принять (0..1). Нужна, пока скорость его расхода неизвестна: у ZAI квота
+   * отдаётся в процентах без абсолютного размера окна, и поток роли целиком мог бы упереться в предел за минуты. Решение по
+   * номеру сессии (детерминированно): сессия «в доле» идёт участнику, остальные — другим годным. Единственный годный участник
+   * доли не знает (иначе новая сессия осталась бы без места).
+   */
+  maxShare?: number
   provider: string
   /** Модель, на которую ведёт участник (имя в посреднике). */
   model: string
@@ -55,9 +62,16 @@ export function chooseProvider(
     weekGoal: true,
     recentRates: opts.ratesByProvider?.get(m.provider) ?? null,
   }))
-  const plan = planPlacement(orgs, now, opts.seed ?? '')
+  // Ограничитель доли: участник с `maxShare` принимает сессию, только если её хеш попал в его долю; иначе он на этот выбор
+  // не кандидат. Если из-за этого годных не остаётся (он единственный), доля не действует.
+  const fnv = (str: string) => { let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0 } return (h >>> 0) / 2 ** 32 }
+  const inShare = (m: PoolMember) => typeof m.maxShare !== 'number' || fnv(`${opts.seed ?? ''}|share|${m.provider}`) < m.maxShare
+  const admitted = live.filter(inShare)
+  const pool = admitted.length > 0 ? admitted : live
+  const poolOrgs = orgs.filter(o => pool.some(m => m.provider === o.name))
+  const plan = planPlacement(poolOrgs, now, opts.seed ?? '')
   if (!plan.org) return null
-  const picked = live.find(m => m.provider === plan.org!.name)
+  const picked = pool.find(m => m.provider === plan.org!.name)
   if (!picked) return null
   return { provider: picked.provider, model: picked.model, why: plan.reason }
 }
@@ -117,7 +131,7 @@ export class FastPoolPins {
 
 // ── Участники пула из общей картины квоты ───────────────────────────────────────────────────────────
 
-export interface PoolConfigEntry { provider: string; model: string }
+export interface PoolConfigEntry { provider: string; model: string; maxShare?: number }
 const STATUS_RANK: Record<string, number> = { active: 0, exhausted: 1, unreadable: 2, absent: 3 }
 
 /**
@@ -129,7 +143,7 @@ export function membersFromUnified(doc: { accounts?: any[] }, cfg: PoolConfigEnt
   const out: PoolMember[] = []
   for (const c of cfg) {
     const accs = (Array.isArray(doc?.accounts) ? doc.accounts : []).filter(a => a?.provider === c.provider)
-    if (accs.length === 0) { out.push({ provider: c.provider, model: c.model, status: 'absent', windows: [] }); continue }
+    if (accs.length === 0) { out.push({ provider: c.provider, model: c.model, status: 'absent', windows: [], ...(typeof c.maxShare === 'number' ? { maxShare: c.maxShare } : {}) }); continue }
     const weekUtil = (a: any) => {
       const w = (a.windows ?? []).find((x: any) => x?.name === 'week')
       return typeof w?.usedFraction === 'number' ? w.usedFraction : 1
@@ -138,6 +152,7 @@ export function membersFromUnified(doc: { accounts?: any[] }, cfg: PoolConfigEnt
       (STATUS_RANK[String(a.status)] ?? 9) - (STATUS_RANK[String(b.status)] ?? 9) || weekUtil(a) - weekUtil(b))[0]
     out.push({
       provider: c.provider, model: c.model, status: String(best.status ?? 'unreadable'),
+      ...(typeof c.maxShare === 'number' ? { maxShare: c.maxShare } : {}),
       windows: (best.windows ?? []).map((w: any) => ({
         name: String(w.name), util: typeof w.usedFraction === 'number' ? w.usedFraction : null,
         resetAt: w.resetsAt ? Date.parse(w.resetsAt) : null,

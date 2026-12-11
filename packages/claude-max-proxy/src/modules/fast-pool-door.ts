@@ -28,7 +28,7 @@ let cfgCache: { mtimeMs: number; cfg: PoolConfig } | null = null
 export function parsePoolConfig(raw: any): PoolConfig {
   const members = Array.isArray(raw?.members)
     ? raw.members.filter((m: any) => m && typeof m.provider === 'string' && m.provider && typeof m.model === 'string' && m.model)
-        .map((m: any) => ({ provider: m.provider, model: m.model }))
+        .map((m: any) => ({ provider: m.provider, model: m.model, ...(typeof m.maxShare === 'number' && m.maxShare > 0 && m.maxShare <= 1 ? { maxShare: m.maxShare } : {}) }))
     : []
   return { enabled: raw?.enabled === true && members.length > 0, members }
 }

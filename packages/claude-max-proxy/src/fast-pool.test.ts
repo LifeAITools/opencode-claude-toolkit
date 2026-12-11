@@ -167,3 +167,31 @@ describe('ratesByProviderFromSamples: скорость расхода каждо
     expect(ratesByProviderFromSamples('', ['zai'], t0).has('zai')).toBe(false)
   })
 })
+
+describe('chooseProvider: ограничитель разгона нового участника (доля), пока скорость расхода неизвестна', () => {
+  const t0 = Date.parse('2026-12-12T00:00:00Z')
+  test('участник с maxShare 0.2 получает не больше ~20% новых сессий, остальное идёт на другого', () => {
+    const members = [
+      { provider: 'open-design', model: 'm1', status: 'active', windows: [{ name: '5h', util: 0.1, resetAt: t0 + 3 * H }, { name: 'week', util: 0.20, resetAt: t0 + 80 * H }] },
+      { provider: 'zai', model: 'm2', status: 'active', maxShare: 0.2, windows: [{ name: '5h', util: 0.01, resetAt: t0 + 3 * H }, { name: 'week', util: 0.01, resetAt: t0 + 100 * H }] },
+    ] as any
+    const got = { 'open-design': 0, zai: 0 } as Record<string, number>
+    for (let i = 0; i < 1000; i++) { const r = chooseProvider(members, { nowMs: t0, seed: 'sess-' + i }); if (r) got[r.provider]!++ }
+    expect(got.zai! / 1000).toBeGreaterThan(0.12)
+    expect(got.zai! / 1000).toBeLessThan(0.28)
+  })
+  test('если другой участник исчерпан, ограничитель не оставляет без места: берём единственного годного', () => {
+    const members = [
+      { provider: 'open-design', model: 'm1', status: 'exhausted', windows: [{ name: 'week', util: 1, resetAt: t0 + 80 * H }] },
+      { provider: 'zai', model: 'm2', status: 'active', maxShare: 0.2, windows: [{ name: '5h', util: 0.01, resetAt: t0 + 3 * H }, { name: 'week', util: 0.01, resetAt: t0 + 100 * H }] },
+    ] as any
+    for (let i = 0; i < 50; i++) expect(chooseProvider(members, { nowMs: t0, seed: 's' + i })?.provider).toBe('zai')
+  })
+  test('без maxShare поведение прежнее (никаких долей)', () => {
+    const members = [
+      { provider: 'open-design', model: 'm1', status: 'active', windows: [{ name: '5h', util: 0.1, resetAt: t0 + 3 * H }, { name: 'week', util: 0.98, resetAt: t0 + 80 * H }] },
+      { provider: 'zai', model: 'm2', status: 'active', windows: [{ name: '5h', util: 0.01, resetAt: t0 + 3 * H }, { name: 'week', util: 0.01, resetAt: t0 + 100 * H }] },
+    ] as any
+    expect(chooseProvider(members, { nowMs: t0, seed: 'x' })?.provider).toBe('zai')
+  })
+})

@@ -30,6 +30,7 @@ import { loadProviderRegistry, keyEnvFor, canReseatSession, type ProviderRegistr
 import { UNIFIED_QUOTA_JSON } from '../quota-unified.js'
 import { planPlacement, type PlacementOrg } from '../placement.js'
 import { recentRatesFromSamples } from '../placement-rates.js'
+import { shouldRetryOd, odRetryDelayMs, OD_RETRY_DELAYS_MS } from '../open-design-retry.js'
 import { chunkTiming } from '../stream-timing.js'
 import {
   compactSpend, fractionPerToken, realtimeFractionPerHour, spendTokensOfUsage,
@@ -893,10 +894,39 @@ async function serve(req: Request): Promise<Response> {
 
   let upstream: Response
   const headersLimitMs = odUpstreamHeadersTimeoutMs()
-  const upstreamCtl = new AbortController()
-  const headersTimer = setTimeout(() => upstreamCtl.abort(new OdUpstreamSilence('headers', headersLimitMs)), headersLimitMs)
+  let upstreamCtl = new AbortController()
+  let headersTimer = setTimeout(() => upstreamCtl.abort(new OdUpstreamSilence('headers', headersLimitMs)), headersLimitMs)
   try {
-    upstream = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: upstreamCtl.signal })
+    // 🔴 ПОВТОР ДО НАЧАЛА ОТВЕТА (12.12.2026, слово фаундера TG 106385). 520/524/525 и сетевой обрыв приходят до первого
+    // байта тела: клиенту ничего не отдано, повтор того же тела безопасен. Слот держим на всё время (он взят выше, один раз),
+    // поэтому повтор не задваивает занятость. Тишину поставщика (свой таймаут заголовков) НЕ повторяем: запрос мог исполняться.
+    // См. open-design-retry.ts: что повторяем, а что нет, и почему.
+    let attempt = 0
+    for (;;) {
+      let res: Response | null = null
+      let netErr: unknown = null
+      try {
+        res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: upstreamCtl.signal })
+      } catch (e) { netErr = e }
+      const silent = netErr !== null && upstreamCtl.signal.aborted && upstreamCtl.signal.reason instanceof OdUpstreamSilence
+      const retry = shouldRetryOd({ status: res ? res.status : null, attempt, networkError: netErr !== null, silence: silent })
+      if (!retry) {
+        if (netErr !== null) throw netErr
+        upstream = res!
+        break
+      }
+      const delayMs = odRetryDelayMs(attempt, { retryAfterSec: res ? parseFloat(res.headers.get('retry-after') ?? '') : null })
+      ctx.emit({
+        level: 'info', kind: EVENT.OD_RETRY, sessionId, model,
+        msg: `дверь OpenDesign: ${chosen.email} → ${res ? res.status : 'обрыв'} до начала ответа, повтор ${attempt + 1}/${OD_RETRY_DELAYS_MS.length} через ${delayMs} мс`,
+      })
+      try { await res?.body?.cancel() } catch { /* освободить соединение */ }
+      clearTimeout(headersTimer)
+      await new Promise(r => setTimeout(r, delayMs))
+      attempt++
+      upstreamCtl = new AbortController()
+      headersTimer = setTimeout(() => upstreamCtl.abort(new OdUpstreamSilence('headers', headersLimitMs)), headersLimitMs)
+    }
   } catch (err: any) {
     clearTimeout(headersTimer)
     const silence = upstreamCtl.signal.aborted ? upstreamCtl.signal.reason : null

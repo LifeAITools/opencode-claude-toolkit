@@ -112,6 +112,7 @@ export type EventKind =
   | 'OD_COMPLETE'
   | 'OD_ERROR'
   | 'OD_ABORTED'
+  | 'OD_RETRY'
   /** Слот одновременности был занят — вызов ждал в ограниченной очереди (и сколько). */
   | 'OD_SLOT_WAIT'
   /** Слот не дождались: отказ названный, с `retry-after`, а не 400 поставщика. */
@@ -225,6 +226,7 @@ export const EVENT = {
   OD_COMPLETE: 'OD_COMPLETE',
   OD_ERROR: 'OD_ERROR',
   OD_ABORTED: 'OD_ABORTED',
+  OD_RETRY: 'OD_RETRY',
   OD_SLOT_WAIT: 'OD_SLOT_WAIT',
   OD_ORG_MOVED: 'OD_ORG_MOVED',
   OD_SLOT_TIMEOUT: 'OD_SLOT_TIMEOUT',

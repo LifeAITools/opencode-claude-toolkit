@@ -1784,7 +1784,11 @@ export class ProxyClient {
         // Прежняя редакция теряла флаг на первом же замере, и организация с неделей 1.00 снова
         // становилась кандидатом при рождении сессии — ровно то, что случилось в 17:48:42Z.
         const prev = this.orgUsage.get(orgId)
-        this.orgUsage.set(orgId, { orgId, windows, measuredAt, ...(prev?.exhausted ? { exhausted: true } : {}) })
+        // 🔴 Исключение из правила выше: стена «повторить позже» без названного окна (отказ по счётчику одной модели,
+        // 11.12.2026) снимается свежим замером, и вместе с ней флаг `exhausted` — иначе организация закрыта до конца срока.
+        const releasedWall = this.orgWalls.releaseRetryWall(orgId, windows)
+        this.orgUsage.set(orgId, { orgId, windows, measuredAt, ...(prev?.exhausted && !releasedWall ? { exhausted: true } : {}) })
+        if (releasedWall) this.events.emit({ level: 'info', kind: 'ORG_WALL_RELEASED', orgId, source: 'oauth-usage', msg: 'стена «повторить позже» снята: свежий замер поставщика, все окна ниже полного' })
         this.events.emit({
           level: 'info', kind: 'ORG_USAGE_MEASURED', orgId, source: 'oauth-usage',
           measuredAt: new Date(measuredAt).toISOString(),
@@ -1829,6 +1833,9 @@ export class ProxyClient {
     const windows = usageToWindows(res.data as OauthUsage)
     const measuredAt = Date.now()
     this.orgUsage.set(orgId, { orgId, windows, measuredAt })
+    if (this.orgWalls.releaseRetryWall(orgId, windows)) {
+      this.events.emit({ level: 'info', kind: 'ORG_WALL_RELEASED', orgId, source: 'oauth-usage:remeasure', msg: 'стена «повторить позже» снята: свежий замер поставщика, все окна ниже полного' })
+    }
     const view = windows.map(w => ({ window: w.name, util: w.util, resetAt: w.resetAt ? new Date(w.resetAt).toISOString() : null }))
     // Недельные счётчики по моделям (Fable и др.) — только в ответ и в событие, в выбор не идут.
     const modelWeekly = modelScopedWeekly(res.data as OauthUsage)

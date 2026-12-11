@@ -201,6 +201,30 @@ export class OrgWallState {
     this.persist()
   }
 
+  /**
+   * 🔴 СТЕНА «ПОВТОРИТЬ ПОЗЖЕ» СНИМАЕТСЯ СВЕЖИМ ЗАМЕРОМ (11.12.2026, слово фаундера TG 105853: после ручного
+   * сброса Fable на elisevruslan новые сессии на неё не садились). 01:59Z поставщик отказал по недельному
+   * счётчику ОДНОЙ модели (Fable) и назвал только `retry-after` на ~6 суток; общие окна были ниже 100%, поэтому
+   * срок окна записать было нечем и легла стена типа `retry`. Снимается она «первым успешным ходом через
+   * организацию», а организацию в стене не выбирают для посадки, — замкнутый круг: сброс человеком её не рвал.
+   *
+   * Снимаем ТОЛЬКО когда выполнено всё: в стене нет ни одного названного окна (`5h`/`week` — поставщик назвал
+   * срок сам, и он верен), а свежий замер самого поставщика показывает КАЖДОЕ окно измеренным и ниже полного.
+   * «Не измерено» (нет окон, окно без числа) не равно «свободно» — стену не трогаем.
+   * Возвращает true, если стена снята.
+   */
+  releaseRetryWall(orgId: string, windows: Array<{ name: string; util: number | null }>): boolean {
+    const e = this.orgs[orgId]
+    if (!e) return false
+    const keys = Object.keys(e.resetAt)
+    if (keys.length === 0 || keys.some(k => k !== 'retry')) return false
+    if (windows.length === 0) return false
+    if (windows.some(w => typeof w.util !== 'number' || !Number.isFinite(w.util) || w.util >= 1)) return false
+    delete this.orgs[orgId]
+    this.persist()
+    return true
+  }
+
   /** Выбросить записи, у которых все сроки прошли: файл не растёт. */
   prune(now: number): void {
     let changed = false

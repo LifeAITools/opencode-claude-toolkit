@@ -15,6 +15,7 @@ import { join } from 'path'
 import { chooseBirthOrg, chooseNonWalledFallback, usageToWindows } from '../src/anthropic-birth-placement.js'
 import { PlacementController, parsePlacementControl, CALIBRATED } from '../src/placement-control.js'
 import { planPlacement } from '../src/placement.js'
+import { OrgWallState } from '../src/org-wall-state'
 import { ProxyClient, type ProxyClientOptions } from '../src/proxy-client.js'
 import { OrgVault } from '../src/org-vault.js'
 
@@ -215,6 +216,42 @@ describe('опрос запаса — уважает 429 этого справо
     ;(c2 as any).orgWalls.noteUsageCall('org-a', Date.now() - 90 * 60_000)
     await c2._refreshOrgUsage()
     expect(calls2).toBe(0)                // пауза пережила перезапуск — звонка нет
+    c2.stop()
+  })
+
+  test('СТЕНА «ПОВТОРИТЬ ПОЗЖЕ» СНИМАЕТСЯ СВЕЖИМ ЗАМЕРОМ, а стена по сроку окна остаётся (11.12.2026, TG 105853: elisevruslan после ручного сброса Fable)', async () => {
+    // Поставщик отказал по недельному счётчику одной модели (Fable), назвал только retry-after (~6 суток), общие окна ниже 100%.
+    const wallPath = join(TMP, `wall-${seq++}.json`)
+    const mk = (reader: any) => {
+      const vault = new OrgVault(join(TMP, `vault-${seq++}.json`))
+      vault.upsert({ orgId: 'org-a', accessToken: 'tok-a', refreshToken: null, expiresAt: Date.now() + H, capturedAt: Date.now() })
+      writeActiveCreds('tok-a', Date.now() + H)
+      return new ProxyClient({
+        config: { kaCacheTtlSec: 1, orgProactiveRefreshSec: 0 },
+        credentialsProvider: { getAccessToken: async () => 'tok-a', invalidate() {} },
+        upstreamFetcher: { fetch: async () => new Response(SSE, { status: 200 }) },
+        orgUsageReader: reader,
+        prefixHistoryPath: join(TMP, `ph-${seq++}.json`),
+        orgIdResolver: { current: () => 'org-a', invalidate() {} },
+        rewriteBlockDumpDir: join(TMP, 'dumps'), proxyStartedAt: 0, orgVault: vault, orgWallStatePath: wallPath, ...ISOLATED,
+      } as ProxyClientOptions)
+    }
+    const fresh = { data: { five_hour: { utilization: 0, resets_at: new Date(Date.now() + 3 * H).toISOString() }, seven_day: { utilization: 51, resets_at: new Date(Date.now() + 100 * H).toISOString() } } }
+    const c = mk({ read: async () => fresh })
+    c._ageOrgUsageStart(2 * H)
+    ;(c as any).orgWalls.noteWall('org-a', { retry: Date.now() + 140 * H }, Date.now())
+    expect((c as any).orgWalls.isWalled('org-a', Date.now())).toBe(true)
+    await c._refreshOrgUsage()
+    expect((c as any).orgWalls.isWalled('org-a', Date.now())).toBe(false)     // снята
+    c.stop()
+    // Стена по названному сроку окна тем же замером НЕ снимается.
+    const wallPath2 = join(TMP, `wall-${seq++}.json`)
+    const c2 = mk({ read: async () => fresh })
+    ;(c2 as any).orgWalls = new OrgWallState(wallPath2)
+    c2._ageOrgUsageStart(2 * H)
+    ;(c2 as any).orgWalls.noteWall('org-a', { week: Date.now() + 50 * H }, Date.now())
+    await c2._refreshOrgUsage()
+    expect((c2 as any).orgWalls.isWalled('org-a', Date.now())).toBe(true)
     c2.stop()
   })
 

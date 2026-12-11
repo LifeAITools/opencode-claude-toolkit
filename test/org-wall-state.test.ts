@@ -130,3 +130,46 @@ describe('OrgWallState: пауза справочного опроса квот�
     expect(b.usagePauseUntil('x', NOW)).toBeNull()
   })
 })
+
+describe('OrgWallState.releaseRetryWall: стена «повторить позже» снимается свежим замером, стена по сроку окна — нет', () => {
+  test('retry-стена и ВСЕ окна по свежему замеру ниже полного → стена снята и на диске', () => {
+    const p = tmp()
+    const a = new OrgWallState(p)
+    // 11.12 01:59Z elisevruslan: поставщик отказал по недельному счётчику Fable (retry-after ~6 суток), общие окна были ниже 100%.
+    a.noteWall('elis', { retry: NOW + 140 * H }, NOW)
+    expect(a.isWalled('elis', NOW)).toBe(true)
+    const released = a.releaseRetryWall('elis', [{ name: '5h', util: 0 }, { name: 'week', util: 0.51 }])
+    expect(released).toBe(true)
+    expect(a.isWalled('elis', NOW)).toBe(false)
+    expect(new OrgWallState(p).isWalled('elis', NOW)).toBe(false)   // и после перезапуска
+  })
+  test('окно названо в стене (week) — свежий замер её НЕ снимает: поставщик назвал срок сам', () => {
+    const a = new OrgWallState(tmp())
+    a.noteWall('x', { week: NOW + 50 * H }, NOW)
+    expect(a.releaseRetryWall('x', [{ name: '5h', util: 0 }, { name: 'week', util: 0.2 }])).toBe(false)
+    expect(a.isWalled('x', NOW)).toBe(true)
+  })
+  test('retry вместе с названным окном — стена остаётся целиком', () => {
+    const a = new OrgWallState(tmp())
+    a.noteWall('x', { retry: NOW + 5 * H, '5h': NOW + 2 * H }, NOW)
+    expect(a.releaseRetryWall('x', [{ name: '5h', util: 0.1 }, { name: 'week', util: 0.1 }])).toBe(false)
+    expect(a.isWalled('x', NOW)).toBe(true)
+  })
+  test('окно у полного (≥ 1) — retry-стена остаётся: замер не доказывает, что пускать можно', () => {
+    const a = new OrgWallState(tmp())
+    a.noteWall('x', { retry: NOW + 5 * H }, NOW)
+    expect(a.releaseRetryWall('x', [{ name: '5h', util: 1 }, { name: 'week', util: 0.2 }])).toBe(false)
+    expect(a.isWalled('x', NOW)).toBe(true)
+  })
+  test('нет окон в замере или окно без числа — не снимаем: «не измерено» ≠ «свободно»', () => {
+    const a = new OrgWallState(tmp())
+    a.noteWall('x', { retry: NOW + 5 * H }, NOW)
+    expect(a.releaseRetryWall('x', [])).toBe(false)
+    expect(a.releaseRetryWall('x', [{ name: '5h', util: null }, { name: 'week', util: 0.2 }])).toBe(false)
+    expect(a.isWalled('x', NOW)).toBe(true)
+  })
+  test('нет записи об организации — ничего не меняет', () => {
+    const a = new OrgWallState(tmp())
+    expect(a.releaseRetryWall('нет', [{ name: '5h', util: 0 }, { name: 'week', util: 0 }])).toBe(false)
+  })
+})

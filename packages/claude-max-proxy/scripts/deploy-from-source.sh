@@ -358,6 +358,36 @@ StandardOutput=append:$HOME/.claude/claude-max-open-design-quota.log
 StandardError=append:$HOME/.claude/claude-max-open-design-quota.log
 UNIT
 
+# Z.ai GLM Coding Plan (12.12.2026, слово фаундера TG 106330): расход пятичасового и недельного окна в общую картину
+# квоты. Только чтение (GET api.z.ai/api/monitor/usage/quota/limit), ключ ZAI_API_KEY берётся из окружения или из
+# kiberos-app/litellm/.env, в юнит секрет не кладётся. Сбросы недели, о которых говорит фаундер, API не отдаёт.
+cat > "$UNIT_DIR/claude-max-zai-quota.service" <<UNIT
+[Unit]
+Description=claude-max-zai-quota — Z.ai GLM Coding Plan remaining quota -> quota-status-zai.json
+Documentation=file://$INSTALLED/src/zai-quota.ts
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$BUN $INSTALLED/src/zai-quota.ts
+StandardOutput=append:$HOME/.claude/claude-max-zai-quota.log
+StandardError=append:$HOME/.claude/claude-max-zai-quota.log
+UNIT
+
+cat > "$UNIT_DIR/claude-max-zai-quota.timer" <<UNIT
+[Unit]
+Description=Refresh Z.ai GLM Coding Plan quota every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=claude-max-zai-quota.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+
 # Одноразовый переключатель «после ручного сброса Fable» (слово фаундера 27.11.2026): следит за
 # недельным счётчиком Fable на названной организации; при резком падении (кнопка сброса в панели)
 # один раз переписывает orgModels в placement.json и сам снимает взвод. Нет ~/.claude-local/fable-switch.json
@@ -566,6 +596,7 @@ UNIT
 systemctl --user daemon-reload
 systemctl --user enable --now claude-max-alibaba-quota.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-alibaba-quota.timer"
 systemctl --user enable --now claude-max-open-design-quota.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-open-design-quota.timer"
+systemctl --user enable --now claude-max-zai-quota.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-zai-quota.timer"
 systemctl --user enable --now catalog-availability.timer >/dev/null 2>&1 || log "WARN: could not enable catalog-availability.timer"
 systemctl --user enable --now claude-max-fable-switch.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-fable-switch.timer"
 systemctl --user enable --now claude-max-quota-unified.timer >/dev/null 2>&1 || log "WARN: could not enable claude-max-quota-unified.timer"

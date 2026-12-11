@@ -43,6 +43,11 @@ export interface PlacementControlConfig {
    * `soft` — прежнее: тормоз отступает на равную или лучшую по общему порядку выбора.
    */
   brakeMode: 'hard' | 'soft'
+  /**
+   * 🔴 `preferOrgs` (слово фаундера 11.12.2026, TG 105937): организации (orgId или префикс) по порядку предпочтения.
+   * Пока предпочитаемая не заторможена и не у недельной стены, новая сессия садится на неё. Пусто — как раньше.
+   */
+  preferOrgs: string[]
   modelGuardScope: ModelGuardScope
   balanceTargetUtil: number
   /**
@@ -64,6 +69,7 @@ export interface PlacementControlConfig {
 /** Коэффициенты калибровки 12.11.2026 (research/placement-pid-calibration-2026-11.md). */
 export const CALIBRATED: Omit<PlacementControlConfig, 'enabled' | 'drain'> = {
   brakeMode: 'hard',
+  preferOrgs: [],
   modelGuardScope: 'all',
   balanceTargetUtil: 0.97,
   weekBrakeUtil: 0.98,
@@ -144,6 +150,7 @@ export function parsePlacementControl(raw: any): PlacementControlConfig {
   return {
     enabled: raw?.enabled === true,
     brakeMode: raw?.brakeMode === 'soft' ? 'soft' : 'hard',
+    preferOrgs: Array.isArray(raw?.preferOrgs) ? raw.preferOrgs.filter((x: unknown): x is string => typeof x === 'string' && x.trim() !== '') : [],
     modelGuardScope: raw?.modelGuardScope === 'new' ? 'new' : 'all',
     balanceTargetUtil: num(raw?.balanceTargetUtil, CALIBRATED.balanceTargetUtil, 0.5, 0.99),
     weekBrakeUtil: num(raw?.weekBrakeUtil, CALIBRATED.weekBrakeUtil, 0.5, 1),

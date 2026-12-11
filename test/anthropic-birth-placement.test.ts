@@ -1255,3 +1255,67 @@ describe('chooseBirthOrg: текущая скорость расхода (09.12.
     expect(chooseBirthOrg({ ...base(), recentRates: () => null }).orgId).toBe('oel')
   })
 })
+
+describe('chooseBirthOrg — preferOrgs: «сначала эта организация, пока её не заторможено» (11.12.2026, слово фаундера TG 105937)', () => {
+  // Живая картина 11:20Z: relishev (окно 6%, неделя 22%, сброс через 156 ч) против elisevruslan (окно 15%, неделя 2%,
+  // сброс через 123 ч). Ранжир по недельной нужде отдавал новых elisevruslan: «нужнее» — у неё меньше выбрано недели.
+  const rd = (orgId: string, u5: number, uWeek: number, weekResetH: number) => ({
+    orgId, measuredAt: NOW,
+    windows: [
+      { name: '5h', util: u5, resetAt: NOW + 3 * H },
+      { name: 'week', util: uWeek, resetAt: NOW + weekResetH * H },
+    ],
+  })
+  const W1 = { weight: 1, mode: 'balance', reason: '' }
+  const base = (over: Partial<Parameters<typeof chooseBirthOrg>[0]> = {}) => ({
+    candidates: [alive('relishev'), alive('elis')],
+    readings: new Map([['relishev', rd('relishev', 0.06, 0.22, 156)], ['elis', rd('elis', 0.15, 0.02, 123)]]),
+    pinsByOrg: new Map([['relishev', 10], ['elis', 4]]),
+    nowMs: NOW, maxReadingAgeMs: 15 * 60_000, seed: 's1',
+    weights: new Map([['relishev', W1], ['elis', W1]]),
+    ...over,
+  } as Parameters<typeof chooseBirthOrg>[0])
+
+  test('КОНТРОЛЬ: без списка предпочтения выигрывает elisevruslan — ровно то, на что пожаловался фаундер', () => {
+    expect(chooseBirthOrg(base()).orgId).toBe('elis')
+  })
+  test('предпочитаемая relishev не заторможена — новая сессия идёт на неё', () => {
+    expect(chooseBirthOrg(base({ preferOrgs: ['relishev'] })).orgId).toBe('relishev')
+  })
+  test('предпочитаемая заторможена (вес 0) — тормоз сильнее предпочтения, идём на другую', () => {
+    const r = chooseBirthOrg(base({
+      preferOrgs: ['relishev'],
+      weights: new Map([['relishev', { weight: 0, mode: 'balance', reason: 'тормоз' }], ['elis', W1]]),
+    }))
+    expect(r.orgId).toBe('elis')
+  })
+  test('предпочитаемая упёрлась в недельную стену — предпочтение стену не обходит', () => {
+    const r = chooseBirthOrg(base({
+      preferOrgs: ['relishev'],
+      readings: new Map([['relishev', rd('relishev', 0.06, 1.0, 156)], ['elis', rd('elis', 0.15, 0.02, 123)]]),
+    }))
+    expect(r.orgId).toBe('elis')
+  })
+  test('предпочитаемой нет среди живых кандидатов — выбор как обычно, без падения', () => {
+    expect(chooseBirthOrg(base({ preferOrgs: ['нет-такой'] })).orgId).toBe('elis')
+  })
+  test('две в списке — первая из незаторможенных по порядку списка', () => {
+    const r = chooseBirthOrg(base({
+      candidates: [alive('a'), alive('b'), alive('c')],
+      readings: new Map([['a', rd('a', 0.1, 0.2, 100)], ['b', rd('b', 0.1, 0.2, 100)], ['c', rd('c', 0.05, 0.01, 50)]]),
+      pinsByOrg: new Map(),
+      weights: new Map([['a', { weight: 0, mode: 'balance', reason: '' }], ['b', W1], ['c', W1]]),
+      preferOrgs: ['a', 'b'],
+    }))
+    expect(r.orgId).toBe('b')
+  })
+
+  test('в файле можно назвать организацию префиксом orgId, как в orgModels', () => {
+    expect(chooseBirthOrg(base({ preferOrgs: ['relish'] })).orgId).toBe('relishev')
+  })
+  test('разбор placement.json: preferOrgs читается, мусор отбрасывается, нет поля — пусто', () => {
+    expect(parsePlacementControl({ preferOrgs: ['b3219c9b', '', 5, null, '  '] }).preferOrgs).toEqual(['b3219c9b'])
+    expect(parsePlacementControl({}).preferOrgs).toEqual([])
+    expect(parsePlacementControl({ preferOrgs: 'b3219c9b' }).preferOrgs).toEqual([])
+  })
+})

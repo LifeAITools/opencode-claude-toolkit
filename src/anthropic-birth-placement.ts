@@ -158,6 +158,15 @@ export interface BirthPlacementInput {
    */
   hardBrake?: boolean
   /**
+   * 🔴 ПРЕДПОЧТЕНИЕ ОРГАНИЗАЦИИ (слово фаундера 11.12.2026, TG 105937, «Сначала relishev»): пока организация из
+   * списка НЕ заторможена регулятором и не в стене, новая сессия идёт на неё, а не туда, где ранжир видит
+   * большую недельную нужду. Нужно, когда недельный остаток одной организации сгорает раньше и его надо
+   * выжечь. Тормоз (вес 0) и недельная стена сильнее предпочтения: оно ничего не обходит, а только ставит
+   * организацию первой среди допущенных. Порядок в списке — порядок предпочтения. Нет поля — как раньше.
+   * Режим `drain` для этого не годится: он считает прогноз до срока в днях и дважды ставил вес 0.
+   */
+  preferOrgs?: string[]
+  /**
    * 🔴 СТЕНА, ПЕРЕЖИВШАЯ ПЕРЕЗАПУСК (слово фаундера 09.12.2026, TG 104418, задача 18d547e4). Организация,
    * про которую поставщик УЖЕ сказал «отказ до такого-то сброса» (src/org-wall-state.ts, хранится на диске),
    * не кандидат, даже если свежий замер окон выглядит пустым. Нет функции — прежнее поведение.
@@ -224,6 +233,13 @@ export function chooseBirthOrg(input: BirthPlacementInput): BirthPlacementResult
     : live.filter((a, i) => !brakedOut(a) || (firstFree >= 0 && i < firstFree))
   const ctlText = [...input.weights].map(([o, w]) => `${o.slice(0, 8)} ${w.mode} w=${w.weight.toFixed(2)}`).join('; ')
   if (usable.length === 0) return { orgId: null, plan, skipped: 'регулятор затормозил все организации — прежний выбор', control: ctlText }
+  // Предпочтение: первая по списку организация, которую тормоз и недельная стена пропустили (она уже в `usable`).
+  if (input.preferOrgs && input.preferOrgs.length > 0) {
+    for (const name of input.preferOrgs) {
+      const hit = usable.find(a => (a.name === name || a.name.startsWith(name)) && weekOk(a))
+      if (hit) return { orgId: hit.name, plan, skipped: null, control: ctlText }
+    }
+  }
   const drainers = usable.filter(a => input.weights!.get(a.name)?.mode === 'drain' && (input.weights!.get(a.name)?.weight ?? 0) > 0)
   if (drainers.length > 0) {
     const d = drainers[0]!

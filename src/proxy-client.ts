@@ -2094,7 +2094,7 @@ export class ProxyClient {
     this.lastBirthAt = now
     const r = chooseBirthOrg({
       candidates, readings: this.orgUsage, pinsByOrg, nowMs: now,
-      maxReadingAgeMs: ORG_USAGE_MAX_AGE_MS, seed: sessionId, weights, hardBrake: ctl.brakeMode === 'hard',
+      maxReadingAgeMs: ORG_USAGE_MAX_AGE_MS, seed: sessionId, weights, hardBrake: ctl.brakeMode === 'hard', preferOrgs: ctl.preferOrgs,
       recentRates: (orgId: string) => this.windowRates.ratesFor(orgId, ['5h', 'week'], now),
       isWalled: (orgId: string) => this.orgWalls.isWalled(orgId, now),
     })

@@ -1,5 +1,5 @@
 /**
- * Дверь пула быстрой роли: GET /admin/fast-pool?session=<id> (12.12.2026, слово фаундера TG 106357/106361).
+ * Дверь пула быстрой роли: GET /pool/fast?session=<id> (путь вне /admin: контрольная плоскость закрыта для контейнера; здесь только чтение выбора) (12.12.2026, слово фаундера TG 106357/106361).
  *
  * Хук посредника (LiteLLM, до вызова) видит роль lat-fast и спрашивает здесь: «на какого провайдера сажать эту сессию».
  * Решение принимает ПРОКСИ — у него общая картина квоты и скорость расхода; хук только подставляет имя модели.
@@ -49,7 +49,7 @@ const pins = new FastPoolPins(PINS_PATH)
 export function createFastPoolDoorModule(): ProxyModule {
   const routes: RouteDefinition[] = [{
     method: 'GET',
-    path: '/admin/fast-pool',
+    path: '/pool/fast',
     handler: async (req) => {
       const cfg = loadConfig()
       if (!cfg.enabled) return Response.json({ enabled: false })

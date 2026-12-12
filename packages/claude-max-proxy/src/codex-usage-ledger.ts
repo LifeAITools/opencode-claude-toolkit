@@ -22,6 +22,8 @@ export interface CodexUsageRow {
   /** Weekly meter reading right after this turn, percent 0..100 (whole numbers as the provider sends them). */
   weekPct: number | null
   weekResetAt: string | null
+  /** Профессия агента из первых абзацев инструкций («coder», «architect»…). null — не распознана; поле необязательно у старых строк. */
+  role?: string | null
 }
 
 /** One file per weekly window: `codex-usage-2026-12-19.jsonl`. No reset known → `codex-usage-unknown.jsonl`. */
@@ -110,4 +112,19 @@ export function priceModels(spans: StepSpan[], minShare = 0.85): ModelCost[] {
     pctPerMillionFresh: a.fresh > 0 ? (a.pct / a.fresh) * 1e6 : null,
     pctPerMillionOut: a.out > 0 ? (a.pct / a.out) * 1e6 : null,
   }))
+}
+
+/**
+ * Профессия агента из инструкций запроса: первая строка вида «You are the <профессия>…» после общей строки
+ * «You are an AI agent powered by …». Нужна, чтобы расход по профессиям считался СРАЗУ, а не по телу запроса,
+ * которое диск стирает за 1–2 часа (потолок 500 МБ при 360 КБ на запрос; замер 12.12.2026: у 78% расхода тела уже нет).
+ * Возвращает короткую метку (до 40 знаков) или null; ничего не угадывает.
+ */
+export function roleFromInstructions(instructions: string | undefined | null): string | null {
+  if (!instructions) return null
+  for (const para of instructions.split(/\n\s*\n/).slice(0, 4)) {
+    const m = para.trim().match(/^You are (?:the |a |an )?([A-Za-z][A-Za-z \-]{2,60}?)(?:[.,—:]|\s+of\s+|\s+in\s+|$)/)
+    if (m && !/^AI agent/i.test(m[1]) && !/^an? agent of/i.test(para.trim()) && !/^interacting/i.test(m[1])) return m[1].trim().slice(0, 40).toLowerCase()
+  }
+  return null
 }

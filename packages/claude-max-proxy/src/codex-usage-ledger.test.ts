@@ -55,3 +55,18 @@ describe('codex usage ledger', () => {
     expect(attributeWeekSteps([row(0, 'sol', 100, null), row(1, 'sol', 100, null)])).toEqual([])
   })
 })
+
+describe('roleFromInstructions', () => {
+  const { roleFromInstructions } = require('./codex-usage-ledger')
+  test('takes the profession line, skipping the generic first line', () => {
+    expect(roleFromInstructions('You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent.\n\nYou are an agent of an organization.')).toBe('coding agent')
+    expect(roleFromInstructions('You are an AI agent powered by DeepSeek Harness.\n\nYou are the validator. Your question is one.')).toBe('validator')
+    expect(roleFromInstructions('You are an AI agent powered by DeepSeek Harness.\n\nYou are the project lead of a project in this organization.')).toBe('project lead')
+  })
+  test('says null when there is nothing to recognise, never guesses', () => {
+    expect(roleFromInstructions(undefined)).toBeNull()
+    expect(roleFromInstructions('')).toBeNull()
+    expect(roleFromInstructions('Plain text with no role at all.')).toBeNull()
+    expect(roleFromInstructions('You are an AI agent powered by DeepSeek Harness.')).toBeNull()
+  })
+})

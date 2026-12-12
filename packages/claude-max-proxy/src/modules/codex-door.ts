@@ -30,7 +30,7 @@ import { CLAUDE_LOCAL } from '../quota-paths.js'
 import { readCallerSession, resolveSessionIdentity } from '../session-identity.js'
 import { hasMarkerInLastUserMessage } from './go-door.js'
 import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.js'
-import { appendCodexUsage } from '../codex-usage-ledger.js'
+import { appendCodexUsage, roleFromInstructions } from '../codex-usage-ledger.js'
 import { resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
   translateToResponsesBody,
@@ -282,6 +282,19 @@ export interface CodexWire {
 }
 
 /** One in-flight-call counter for the whole door: the plan's concurrency limit is not published. */
+/** Профессия сессии из её инструкций: определяется один раз и помнится, пока дверь жива (тело запроса диск стирает за часы). */
+const roleBySession = new Map<string, string | null>()
+function sessionRole(sessionId: string | undefined, body: MessagesRequest): string | null {
+  if (!sessionId) return null
+  if (roleBySession.has(sessionId)) return roleBySession.get(sessionId) ?? null
+  const sys = (body as { system?: unknown }).system
+  const text = typeof sys === 'string' ? sys : Array.isArray(sys) ? sys.map((b: any) => (typeof b === 'string' ? b : b?.text ?? '')).join('\n\n') : ''
+  const role = roleFromInstructions(text)
+  if (roleBySession.size > 5000) roleBySession.clear()
+  roleBySession.set(sessionId, role)
+  return role
+}
+
 let inflightCalls = 0
 export function codexInflight(): number { return inflightCalls }
 
@@ -424,6 +437,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       reasoning: final?.usage?.output_tokens_details?.reasoning_tokens ?? null,
       weekPct: week && week.usedFraction !== null ? Math.round(week.usedFraction * 100) : null,
       weekResetAt: week?.resetAt ?? null,
+      role: sessionRole(sessionId, body),
     })
   }
 

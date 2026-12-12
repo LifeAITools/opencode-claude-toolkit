@@ -481,7 +481,10 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   }
 
   const messageId = `msg_codex_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
-  return transformResponsesSSEToAnthropic(tapCompleted(upstream, (res) => { final = res }), { messageId, model: body.model, onComplete: meter, eventNames: true })
+  return transformResponsesSSEToAnthropic(tapCompleted(upstream, (res) => { final = res }), { messageId, model: body.model, onComplete: meter, eventNames: true,
+    // Отказ поставщика внутри потока раньше превращался в пустой «завершённый» ответ 0/0/0 (EMPTY_RESPONSE у клиента), причина терялась.
+    onFailure: (f, durationMs) => emit({ level: 'error', kind: EVENT.CODEX_ERROR, sessionId, model: body.model, durationMs, code: f.code, errorType: f.type, msg: `provider stream failure: ${f.message}`.slice(0, 300) }),
+  })
 }
 
 // ─── Module ───────────────────────────────────────────────────────────────────────────────────────

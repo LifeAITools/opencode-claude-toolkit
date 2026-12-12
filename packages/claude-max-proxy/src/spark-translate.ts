@@ -429,6 +429,22 @@ export interface SparkSSEOpts {
    * streamed traffic, which is nearly all of it.
    */
   onComplete?: (usage: { input_tokens: number; output_tokens: number; cached_tokens: number }, durationMs: number) => void
+  /**
+   * Fired EXACTLY ONCE INSTEAD of `onComplete` when the provider's stream carried a failure (`response.failed` /
+   * `error` event) or ended with no event at all. The consumer gets a real Anthropic `error` event, never an empty
+   * "completed" answer (12.12.2026: 371 of 30 401 Codex answers reached the harness as `end_turn` with 0/0/0 and were
+   * read as EMPTY_RESPONSE, so the harness retried a refusal that retrying cannot cure, and the reason was never logged).
+   */
+  onFailure?: (failure: { code: string | null; message: string; type: string }, durationMs: number) => void
+}
+
+/** Anthropic error `type` for a provider failure code: what a client decides to retry on. */
+export function sparkFailureType(code: string | null, message: string): string {
+  const hay = `${code ?? ''} ${message}`.toLowerCase()
+  if (/rate.?limit|too many requests|quota|usage_limit/.test(hay)) return 'rate_limit_error'
+  if (/context.?length|too long|maximum context|input items|invalid_request|invalid_prompt/.test(hay)) return 'invalid_request_error'
+  if (/overload|server_is_overloaded|capacity/.test(hay)) return 'overloaded_error'
+  return 'api_error'
 }
 
 export async function transformResponsesSSEToAnthropic(
@@ -448,6 +464,8 @@ export async function transformResponsesSSEToAnthropic(
   let sawToolBlock = false
   let usage = { input_tokens: 0, output_tokens: 0, cached_tokens: 0 }
   let finalStop: 'end_turn' | 'tool_use' | 'max_tokens' | null = null
+  let failure: { code: string | null; message: string } | null = null
+  let sawAnyEvent = false
   const t0 = Date.now()
 
   const out = new ReadableStream<Uint8Array>({
@@ -513,7 +531,15 @@ export async function transformResponsesSSEToAnthropic(
               let ev: any
               try { ev = JSON.parse(payload) } catch { continue }
               const t = ev.type as string
+              sawAnyEvent = true
               captureUsage(ev)
+              if (t === 'response.failed' || t === 'error') {
+                const e = ev?.response?.error ?? ev?.error ?? ev
+                failure = {
+                  code: typeof e?.code === 'string' ? e.code : (typeof e?.type === 'string' ? e.type : null),
+                  message: String(e?.message ?? ev?.message ?? `provider reported ${t}`).slice(0, 400),
+                }
+              }
               if (t === 'response.output_text.delta') {
                 ensureStart()
                 let st = items.get(ev.item_id)
@@ -555,6 +581,14 @@ export async function transformResponsesSSEToAnthropic(
       } finally {
         for (const st of items.values()) closeBlock(st.index)
         items.clear()
+        if (!failure && !sawAnyEvent) failure = { code: 'empty_stream', message: 'provider stream ended without any event' }
+        if (failure) {
+          const type = sparkFailureType(failure.code, failure.message)
+          send({ type: 'error', error: { type, message: failure.message } })
+          try { opts.onFailure?.({ ...failure, type }, Date.now() - t0) } catch { /* logging must not break the stream tail */ }
+          controller.close()
+          return
+        }
         send({
           type: 'message_delta',
           delta: { stop_reason: finalStop ?? (sawToolBlock ? 'tool_use' : 'end_turn'), stop_sequence: null },

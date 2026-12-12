@@ -259,6 +259,52 @@ async function collectAnthropicEvents(response: Response): Promise<any[]> {
 }
 
 describe('transformResponsesSSEToAnthropic', () => {
+  // 12.12.2026: отказ поставщика внутри потока (response.failed / error) и пустой поток раньше превращались в HTTP 200
+  // с end_turn и usage 0/0/0 — клиент читал это как EMPTY_RESPONSE и повторял отказ, который повтором не лечится.
+  describe('отказ поставщика внутри потока', () => {
+    const run = async (evs: any[]) => {
+      const failures: any[] = []; const completes: any[] = []
+      const out = await transformResponsesSSEToAnthropic(makeResponsesSSE(evs), {
+        messageId: 'm', model: 'x', eventNames: true,
+        onFailure: (f) => failures.push(f), onComplete: (u) => completes.push(u),
+      })
+      return { events: await collectAnthropicEvents(out), failures, completes }
+    }
+    test('response.failed → событие error с причиной поставщика, без end_turn, onComplete не вызван', async () => {
+      const { events, failures, completes } = await run([
+        { type: 'response.created', response: {} },
+        { type: 'response.failed', response: { status: 'failed', error: { code: 'context_length_exceeded', message: 'input too long' } } },
+      ])
+      const err = events.find(e => e.type === 'error')
+      expect(err.error.type).toBe('invalid_request_error')
+      expect(err.error.message).toBe('input too long')
+      expect(events.some(e => e.type === 'message_stop')).toBe(false)
+      expect(failures).toHaveLength(1)
+      expect(failures[0]).toMatchObject({ code: 'context_length_exceeded', type: 'invalid_request_error' })
+      expect(completes).toHaveLength(0)
+    })
+    test('error с rate_limit → тип rate_limit_error (его клиент повторяет)', async () => {
+      const { events } = await run([{ type: 'error', code: 'rate_limit_exceeded', message: 'slow down' }])
+      expect(events.find(e => e.type === 'error').error.type).toBe('rate_limit_error')
+    })
+    test('пустой поток → error empty_stream, а не пустой «завершённый» ответ', async () => {
+      const { events, failures } = await run([])
+      expect(events.find(e => e.type === 'error').error.type).toBe('api_error')
+      expect(failures[0].code).toBe('empty_stream')
+      expect(events.some(e => e.type === 'message_delta')).toBe(false)
+    })
+    test('обычный ответ не задет: end_turn, onComplete один раз, onFailure не вызван', async () => {
+      const { events, failures, completes } = await run([
+        { type: 'response.output_text.delta', item_id: 'i', delta: 'ok' },
+        { type: 'response.output_item.done', item: { id: 'i', type: 'message' } },
+        { type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 5, output_tokens: 2 } } },
+      ])
+      expect(failures).toHaveLength(0); expect(completes).toHaveLength(1)
+      expect(events.some(e => e.type === 'error')).toBe(false)
+      expect(events.find(e => e.type === 'message_delta').delta.stop_reason).toBe('end_turn')
+    })
+  })
+
   test('text deltas + completion usage arrive as Anthropic events', async () => {
     const upstream = makeResponsesSSE([
       { type: 'response.output_text.delta', item_id: 'it_1', delta: 'Па' },

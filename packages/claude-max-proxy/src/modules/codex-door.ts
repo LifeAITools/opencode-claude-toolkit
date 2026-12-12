@@ -336,7 +336,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     auth = await deps.tokens.get()
   } catch (err: any) {
     const msg = String(err?.message ?? err).slice(0, 300)
-    emit({ level: 'error', kind: EVENT.CODEX_TOKEN_FAILED, sessionId, msg, code: err?.code ?? null })
+    emit({ level: 'error', kind: EVENT.CODEX_TOKEN_FAILED, sessionId, msg, code: err?.code ?? null, httpStatus: err?.status ?? null })
     return sparkErrorResponse(503, `Codex login unavailable: ${msg}`, 'api_error')
   }
   if (!auth.accountId) {
@@ -412,7 +412,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
         if (auth.accountId) upstreamHeaders['chatgpt-account-id'] = auth.accountId     // аккаунт мог смениться вместе с планом
         upstream = await callUpstream()
       } catch (renewErr: any) {
-        emit({ level: 'error', kind: EVENT.CODEX_TOKEN_FAILED, sessionId, msg: `forced refresh after 401 failed: ${String(renewErr?.message ?? renewErr).slice(0, 200)}`, code: renewErr?.code ?? null })
+        emit({ level: 'error', kind: EVENT.CODEX_TOKEN_FAILED, sessionId, msg: `forced refresh after 401 failed: ${String(renewErr?.message ?? renewErr).slice(0, 200)}`, code: renewErr?.code ?? null, httpStatus: renewErr?.status ?? null })
       }
     }
   } catch (err: any) {

@@ -59,6 +59,7 @@ import { startIdentityWatch } from './identity-watch.js'
 import { startDoorWatch } from './door-watch.js'
 import { startLocalAlert } from './local-alert.js'
 import { startKaPurchaseNotice } from './ka-purchase-notice.js'
+import { startCodexLoginNotice } from './codex-login-notice.js'
 import { readLaunchIdentity } from './launch-identity.js'
 import { acquireStartSlot, publishDiscoveryState, clearDiscoveryState, getStateFilePath, findFreePort } from './discovery.js'
 import { ProxyClient, loadKeepaliveConfig, startRewriteDumpCleanup, readOwnerPassport } from '@life-ai-tools/claude-code-sdk'
@@ -447,6 +448,9 @@ const stopKaPurchaseNotice = startKaPurchaseNotice(
   (line) => console.error(`[claude-max-proxy] ${line}`),
 )
 
+// Письмо человеку, когда вход ChatGPT у двери Codex не удалось восстановить самой (codex-login-notice.ts; задача 9a6aa88c).
+const stopCodexLoginNotice = startCodexLoginNotice({ log: (line) => console.error(`[claude-max-proxy] ${line}`) })
+
 // ═══ Module System ═══════════════════════════════════════════════
 //
 // Each endpoint family is a self-contained module with its own routes.
@@ -764,6 +768,7 @@ async function shutdown(): Promise<void> {
   stopCatalogAvailability()
   stopLocalAlert()
   stopKaPurchaseNotice()
+  stopCodexLoginNotice()
   // ProxyClient owns reaper + engine lifecycle. Stopping it cleans everything.
   proxyClient.stop()
   if (DRAIN_MS > 0) {

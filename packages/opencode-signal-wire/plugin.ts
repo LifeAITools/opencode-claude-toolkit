@@ -44,6 +44,7 @@ import { getBoundSdk, setCurrentSignalWire } from './token-rotation-bridge'
 import { WAKE_ROOT, AGENT_IDENTITY_DIR } from './domain-constants'
 import { sessionFromArgv } from './session-argv'
 import { isOneShotRun } from './launch-kind'
+import { stepFromMessageEvent, TurnUsageTracker } from './turn-usage'
 import { createModelWindowResolver, modelFromMessageEvent, usageFromMessageEvent } from './context-usage'
 import { answeredFromPermissionReplied, askedFromPermissionUpdated, appendAgentProse, createPermissionKindMemory, createSessionStartTracker, endFromSessionDeleted, errorFromSessionError, extractSessionId, failureFromPartUpdated, messageEndFromMessageUpdated, peekAgentProse, retryFromSessionStatus, streamDeltaFromPartUpdated, takeAgentProse, textDeltaFromPartDelta, textPartFromPartUpdated } from './session-lifecycle'
 import { StreamTracer } from '@kiberos/signal-wire-core'
@@ -77,6 +78,8 @@ const streamTracer = new StreamTracer({ harness: 'opencode' })
 // последнюю прозу ассистента к событию — `chat.message` несёт прозу ПРЕДЫДУЩЕГО хода,
 // `tool.after` текущего. Ключ — сессия; чтение на `chat.message` обнуляет (граница хода).
 const assistantProseBySession = new Map<string, string>()
+// Шаги текущего хода по сессиям — для суммы хода на session.idle (turn-usage.ts).
+const turnUsage = new TurnUsageTracker()
 // Реестр ТЕКСТОВЫХ частей по сессии: `message.part.updated` сообщает тип части (текстовая
 // она или рассуждение), `message.part.delta` — только partID. Дельту принимаем, лишь если
 // partID зарегистрирован как текстовая часть, иначе проза агента засорится рассуждениями.
@@ -634,6 +637,7 @@ export default {
           // EmitResult[] so the hook caller can apply hint/block results
           // with full fidelity.
           evaluateHook: (event: any) => signalWire.evaluateHook(event),
+          declareTurnSum: (sum: { input: number; output: number; cacheRead: number; cacheWrite: number } | null) => signalWire.declareTurnSum(sum),
         }
       : null
     let wakeHandle: WakeListenerHandle | null = null
@@ -874,6 +878,11 @@ export default {
             logStep('MODEL_TRACK_FAILED', { error: e?.message ?? String(e) })
           }
         }
+        {
+          // Копилка шагов хода: ключ — id сообщения, поэтому повтор обновления не удваивает число.
+          const step = stepFromMessageEvent(event)
+          if (step && (!boundSessionId || step.sessionId === boundSessionId)) turnUsage.observe(step.sessionId, step.messageId, step.step)
+        }
         const usage = usageFromMessageEvent(event)
         if (usage && signalWire && (!boundSessionId || usage.sessionId === boundSessionId)) {
           // Только своя сессия: помощники в том же процессе шлют свои ответы, и их заполнение — не наше.
@@ -943,13 +952,20 @@ export default {
               // `chat.message`, и если обнулить здесь, следующий ход останется без прозы
               // предыдущего — а она нужна правилу на `chat.message` (agent-claims-continue).
               const idleProse = peekAgentProse(assistantProseBySession, idleSession)
+              // Сумма хода: объявляется ТОЛЬКО полной (все шаги закончены и измерены). Время события —
+              // наблюдаемый конец хода (наибольший time.completed), а не момент прихода idle в адаптер.
+              // Нет полной суммы — ничего не объявляем (ядро запись не пишет), причина идёт в журнал.
+              const turnSum = turnUsage.sum(idleSession)
+              if (turnSum.ok) signalWireEngine.declareTurnSum(turnSum)
+              else logStep('TURN_SUM_NOT_DECLARED', { sessionId: idleSession, why: turnSum.why })
               const results = await signalWireEngine.evaluateHook({
                 source: 'plugin',
                 type: 'session.idle',
                 sessionId: idleSession,
-                timestamp: Date.now(),
+                timestamp: turnSum.ok ? turnSum.endedAt : Date.now(),
                 payload: idleProse ? { channels: { agent_text: idleProse } } : {},
               })
+              if (turnSum.ok) logStep('TURN_SUM_DECLARED', { sessionId: idleSession, steps: turnSum.steps, in: turnSum.input, out: turnSum.output, cacheRead: turnSum.cacheRead, cacheWrite: turnSum.cacheWrite, endedAt: turnSum.endedAt })
               const hintResults = results.filter((r: any) =>
                 r?.success && r?.hintText && (r.type === 'hint' || r.type === 'respond' || (r.type === 'exec' && r.inject === true)),
               )
@@ -1285,6 +1301,7 @@ export default {
             textPartIdsBySession.delete(event.sessionId)
             // Граница хода: гейт продолжения снимается — новый ход вправе получить свою досылку.
             idleContinuationSessions.delete(event.sessionId)
+            turnUsage.begin(event.sessionId)
             // Присутствие в реестре: ход начался (паритет с UserPromptSubmit → busy у claude).
             writePresence('busy')
             beat('chat.message')

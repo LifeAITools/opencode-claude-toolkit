@@ -704,6 +704,18 @@ export class SignalWire {
     this.lastSpend = s
   }
 
+  /**
+   * Сумма ХОДА (turn-usage.ts) для записи хода через ядро. Живёт ровно на ОДНО следующее событие и
+   * снимается при его отправке: общее состояние утекло бы в чужие события (число ушло бы дважды).
+   * Ядро пишет запись только при `turnUsageScope:'turn'` и четырёх числах — поэтому без полной суммы
+   * это поле НЕ ставится вовсе, а не ставится нулями.
+   */
+  private pendingTurnSum: { input: number; output: number; cacheRead: number; cacheWrite: number } | null = null
+
+  declareTurnSum(sum: { input: number; output: number; cacheRead: number; cacheWrite: number } | null): void {
+    this.pendingTurnSum = sum
+  }
+
   getSpend(): SessionSpend | null {
     return this.lastSpend
   }
@@ -1104,6 +1116,15 @@ export class SignalWire {
   private attachRuntimeMeta(event: SignalWireEvent): void {
     this.refreshTokensFromStatsFile()
     event.runtimeMeta = this.getRuntimeMeta() as SignalWireEvent['runtimeMeta']
+    if (this.pendingTurnSum && event.type === 'session.idle') {
+      const t = this.pendingTurnSum
+      Object.assign(event.runtimeMeta as Record<string, unknown>, {
+        turnUsageScope: 'turn',
+        turnSumInputTokens: t.input, turnSumOutputTokens: t.output,
+        turnSumCacheReadTokens: t.cacheRead, turnSumCacheWriteTokens: t.cacheWrite,
+      })
+    }
+    this.pendingTurnSum = null
     // Заглушка загрузки 'unknown' — не номер сессии. Ядро не считает сессией только пустое и
     // `__no-session__`, поэтому без этой замены след жизни лёг бы в session-heartbeat-unknown.json.
     if (event.sessionId === 'unknown') event.sessionId = null

@@ -23,6 +23,7 @@ import { readFileSync, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ProxyModule, RouteDefinition } from '../module.js'
+import { resolveProviderForModel } from '../provider-for-model.js'
 import { chooseProvider, FastPoolPins, membersFromUnified, ratesByProviderFromSamples, type PoolConfigEntry } from '../fast-pool.js'
 import { UNIFIED_QUOTA_JSON } from '../quota-unified.js'
 import { CLAUDE_LOCAL } from '../quota-paths.js'
@@ -135,6 +136,27 @@ export function _setPoolPathsForTest(cfgPath: string, pinsPath: string): void {
   cfgCache = null
 }
 
+/**
+ * Решение роли для сессии (одна функция на ДВЕ двери: `/pool/role` и `/provider-for-model`).
+ * Возвращает то же тело, что раньше отдавал `/pool/role`; побочное — закрепление записывается в `pins`, как и прежде.
+ */
+function decideRole(role: string, session: string | null): Record<string, unknown> {
+  const cfg = loadConfig()
+  const rc = cfg.enabled ? cfg.roles[role] : undefined
+  if (!rc) return ({ enabled: false, role, reason: cfg.enabled ? 'роль не в пуле' : 'пул выключен' })
+  let doc: any = null
+  try { doc = JSON.parse(readFileSync(UNIFIED_QUOTA_JSON, 'utf8')) } catch { /* картины нет — выбор вернёт null */ }
+  const now = Date.now()
+  // Живые сессии прежней модели получают закрепление ДО выбора: так они не станут «новыми» (идемпотентно, чужое не перетирается).
+  if (rc.grandfather) pins.seed(rc.grandfather.sessions.map(id => pinKey(role, id)), { provider: rc.grandfather.provider, model: rc.grandfather.model, why: 'grandfathered' }, now)
+  const choose = () => rc.fixed
+    ? { provider: rc.fixed.provider, model: rc.fixed.model, why: 'fixed' }
+    : chooseProvider(membersFromUnified(doc ?? {}, rc.members), { nowMs: now, seed: session ?? '', ratesByProvider: poolRates(rc.members.map(m => m.provider), now) })
+  const r = pins.resolve(session ? pinKey(role, session) : null, choose, now, rc.pinTtlMs)
+  if (!r) return ({ enabled: true, role, provider: null, reason: 'ни один провайдер пула не годен (исчерпан, не измерен или у стены)' })
+  return ({ enabled: true, role, provider: r.provider, model: r.model, pinned: r.pinned, why: r.why })
+}
+
 export function createFastPoolDoorModule(): ProxyModule {
   const routes: RouteDefinition[] = [{
     method: 'GET',
@@ -143,20 +165,23 @@ export function createFastPoolDoorModule(): ProxyModule {
       const url = new URL(req.url)
       const role = url.searchParams.get('role') ?? ''
       const session = url.searchParams.get('session')
-      const cfg = loadConfig()
-      const rc = cfg.enabled ? cfg.roles[role] : undefined
-      if (!rc) return Response.json({ enabled: false, role, reason: cfg.enabled ? 'роль не в пуле' : 'пул выключен' })
-      let doc: any = null
-      try { doc = JSON.parse(readFileSync(UNIFIED_QUOTA_JSON, 'utf8')) } catch { /* картины нет — выбор вернёт null */ }
-      const now = Date.now()
-      // Живые сессии прежней модели получают закрепление ДО выбора: так они не станут «новыми» (идемпотентно, чужое не перетирается).
-      if (rc.grandfather) pins.seed(rc.grandfather.sessions.map(id => pinKey(role, id)), { provider: rc.grandfather.provider, model: rc.grandfather.model, why: 'grandfathered' }, now)
-      const choose = () => rc.fixed
-        ? { provider: rc.fixed.provider, model: rc.fixed.model, why: 'fixed' }
-        : chooseProvider(membersFromUnified(doc ?? {}, rc.members), { nowMs: now, seed: session ?? '', ratesByProvider: poolRates(rc.members.map(m => m.provider), now) })
-      const r = pins.resolve(session ? pinKey(role, session) : null, choose, now, rc.pinTtlMs)
-      if (!r) return Response.json({ enabled: true, role, provider: null, reason: 'ни один провайдер пула не годен (исчерпан, не измерен или у стены)' })
-      return Response.json({ enabled: true, role, provider: r.provider, model: r.model, pinned: r.pinned, why: r.why })
+      return Response.json(decideRole(role, session))
+    },
+  }, {
+    method: 'GET',
+    path: '/provider-for-model',
+    // 🔴 ЕДИНЫЙ ОТВЕТ «ИМЯ ВО ФЛОТЕ → ПОСТАВЩИК + СРОК КЭША» (слово фаундера 12.12.2026, TG 107213). Читает реестр присутствия
+    // (SynqTask) и любой, кто шлёт письма-прогрев. Путь вне /admin: контейнеры и соседние службы читают его без ключа
+    // управления. Решение роли — ТО ЖЕ, что у /pool/role (одна функция), срок — src/cache-lifetime.ts; своей копии нет.
+    handler: async (req) => {
+      const url = new URL(req.url)
+      const name = (url.searchParams.get('name') ?? '').trim()
+      const session = url.searchParams.get('session')
+      if (!name) return Response.json({ error: 'name is required' }, { status: 400 })
+      return Response.json(resolveProviderForModel(name, (role) => {
+        const d: any = decideRole(role, session)
+        return d && d.enabled === true ? { provider: d.provider ?? null, model: d.model, pinned: d.pinned } : null
+      }))
     },
   }]
   return { name: 'fast-pool-door', routes, init() { /* без состояния, кроме закреплений на диске */ } }

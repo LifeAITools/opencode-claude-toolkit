@@ -67,6 +67,7 @@ export interface DoorSpec {
   start: EventKind
   complete: EventKind
   error: EventKind
+  aborted: EventKind
 }
 
 export interface DoorWindow {
@@ -142,11 +143,13 @@ export function startDoorWatch(cfg: ProxyConfig): () => void {
   goConfigured = goDoorReadiness(cfg).configured
   doors.length = 0
   doors.push(
-    { spec: { name: 'anthropic', start: 'REAL_REQUEST_START', complete: 'REAL_REQUEST_COMPLETE', error: 'REAL_REQUEST_ERROR' }, starts: [], aborted: [], ok: [], bad: [], lastAlertAt: 0 },
-    { spec: { name: 'go-door', start: 'GO_REQUEST', complete: 'GO_COMPLETE', error: 'GO_ERROR' }, starts: [], aborted: [], ok: [], bad: [], lastAlertAt: 0 },
+    { spec: { name: 'anthropic', start: 'REAL_REQUEST_START', complete: 'REAL_REQUEST_COMPLETE', error: 'REAL_REQUEST_ERROR', aborted: 'REAL_REQUEST_ABORTED' }, starts: [], aborted: [], ok: [], bad: [], lastAlertAt: 0 },
+    { spec: { name: 'go-door', start: 'GO_REQUEST', complete: 'GO_COMPLETE', error: 'GO_ERROR', aborted: 'GO_ABORTED' }, starts: [], aborted: [], ok: [], bad: [], lastAlertAt: 0 },
     // 🔴 СВОЙ СЧЁТЧИК У КАЖДОЙ ДВЕРИ. Общие GO_* на две двери — это числа под чужим
     // именем: «запросы Go» перестают сходиться со своими отказами.
-    { spec: { name: 'open-design-door', start: 'OD_REQUEST', complete: 'OD_COMPLETE', error: 'OD_ERROR' }, starts: [], aborted: [], ok: [], bad: [], lastAlertAt: 0 },
+    { spec: { name: 'open-design-door', start: 'OD_REQUEST', complete: 'OD_COMPLETE', error: 'OD_ERROR', aborted: 'OD_ABORTED' }, starts: [], aborted: [], ok: [], bad: [], lastAlertAt: 0 },
+    // Дверь Codex (подписка ChatGPT) — свой счётчик по той же причине.
+    { spec: { name: 'codex-door', start: 'CODEX_REQUEST', complete: 'CODEX_COMPLETE', error: 'CODEX_ERROR', aborted: 'CODEX_ABORTED' }, starts: [], aborted: [], ok: [], bad: [], lastAlertAt: 0 },
   )
 
   const offs = doors.map(d => [
@@ -154,7 +157,7 @@ export function startDoorWatch(cfg: ProxyConfig): () => void {
     bus.onKind(d.spec.complete as never, () => { const now = Date.now(); d.ok.push(now); prune(d, now) }),
     // Оборванный клиентом поток: исход учтён, но дверь не виновата — отдельный счётчик,
     // иначе `requests` не сходится с `succeeded + failed` (замер 03.11: 619 против 502+0).
-    bus.onKind((d.spec.error === 'OD_ERROR' ? 'OD_ABORTED' : 'GO_ABORTED') as never, () => { const now = Date.now(); d.aborted.push(now); prune(d, now) }),
+    bus.onKind(d.spec.aborted as never, () => { const now = Date.now(); d.aborted.push(now); prune(d, now) }),
     bus.onKind(d.spec.error as never, (e: any) => {
       const now = Date.now()
       const status = typeof e?.status === 'number' ? e.status : null

@@ -6,6 +6,7 @@ import type { ProxyModule, ModuleContext, RouteDefinition } from '../module.js'
 import { identityWindow } from '../identity-watch.js'
 import { doorWindows } from '../door-watch.js'
 import { goDoorReadiness } from './go-door.js'
+import { codexDoorReadiness } from './codex-door.js'
 import { loadKeepaliveConfig } from '@life-ai-tools/claude-code-sdk'
 import { unifyAll } from '../quota-unified.js'
 
@@ -124,6 +125,7 @@ export function createHealthModule(moduleOpts: HealthModuleOpts): ProxyModule {
         // Полей нет вовсе, когда слежка не подписана: «не мерили» ≠ «ноль».
         const idw = identityWindow()
         const go = goDoorReadiness(ctx.config)
+        const codex = codexDoorReadiness(ctx.config)
         const wins = doorWindows()
         // Готовность дверей БЕЗ пробы к поставщику (S5/D5): «маршрут есть» и «по маршруту
         // можно ходить» — разные вещи, и второе до 17.10.2026 узнавалось только вызовом.
@@ -133,6 +135,7 @@ export function createHealthModule(moduleOpts: HealthModuleOpts): ProxyModule {
         const doors = [
           { name: 'anthropic', configured: true as boolean, missing: undefined as string[] | undefined },
           { name: 'go-door', configured: go.configured, missing: go.configured ? undefined : go.missing },
+          { name: 'codex-door', configured: codex.configured, missing: codex.configured ? undefined : codex.missing },
         ].map(d => {
           const w = wins?.find(x => x.name === d.name)
           return {

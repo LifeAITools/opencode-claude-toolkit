@@ -1,0 +1,473 @@
+/**
+ * Codex door — POST /codex/v1/messages (Anthropic in, Responses out) for the ChatGPT subscription
+ * (12.12.2026, founder's word TG 106809/106813/106824/106828).
+ *
+ * Sits behind the mediator like every other door: the mediator's route is `anthropic/<gpt-slug>` with
+ * `api_base` pointing here, so all three harnesses reach GPT exactly the way they reach Claude today.
+ * The door only translates (spark-translate, already in production for Spark), signs the request with
+ * the subscription login (codex-token.ts — the proxy is the token's single writer) and meters the answer.
+ *
+ * WHY NOT LiteLLM's OWN `chatgpt/` PROVIDER: measured 12.12.2026 — without an auth file its authenticator
+ * polls the device-code flow for up to 15 minutes inside the only worker and the whole front stops
+ * answering. Behind this door a bad token fails ONE request with a named error and nothing else moves.
+ *
+ * TWO RULES THE DOOR ENFORCES (founder, TG 106828):
+ *   • effort is chosen by the caller and travels to the backend; when nobody chose, the role default applies;
+ *   • a conversation that started on ANOTHER model may not continue here with its whole context — that
+ *     would be a cold cache write. Such a turn is refused the way the cache guard refuses ("Cache guard"),
+ *     and the session is meant to be RESTARTED, not migrated. A newborn conversation arrives with its
+ *     first message only and is let through.
+ */
+
+import { createHash } from 'crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import type { ModuleContext, ProxyModule, RouteDefinition } from '../module.js'
+import type { ProxyConfig } from '../config.js'
+import { EVENT } from '../event-bus.js'
+import { captureBody } from '../body-capture.js'
+import { CLAUDE_LOCAL } from '../quota-paths.js'
+import { readCallerSession, resolveSessionIdentity } from '../session-identity.js'
+import { hasMarkerInLastUserMessage } from './go-door.js'
+import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.js'
+import { resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
+import {
+  translateToResponsesBody,
+  translateFromResponsesObject,
+  transformResponsesSSEToAnthropic,
+  sparkErrorResponse,
+  sparkCorsPreflight,
+  type MessagesRequest,
+  type ResponsesObject,
+} from '../spark-translate.js'
+
+/** Closed list on purpose: only the newest of each line (founder, TG 106828). CODEX_MODELS overrides it. */
+export const DEFAULT_CODEX_MODELS = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] as const
+
+export function codexModels(override: string | undefined): string[] {
+  const list = (override ?? '').split(',').map(s => s.trim()).filter(Boolean)
+  return list.length > 0 ? list : [...DEFAULT_CODEX_MODELS]
+}
+
+export function codexDoorReadiness(cfg: ProxyConfig): { configured: boolean; missing: string[] | undefined } {
+  const missing: string[] = []
+  if (!existsSync(cfg.codexAuthPath)) missing.push(`CODEX_AUTH_PATH (${cfg.codexAuthPath})`)
+  return { configured: missing.length === 0, missing: missing.length === 0 ? undefined : missing }
+}
+
+/** Newborn = nobody has answered yet: no assistant turn, no tool result. */
+export function isFirstTurn(body: MessagesRequest): boolean {
+  return (body.messages ?? []).every(m =>
+    m.role !== 'assistant'
+    && !(Array.isArray(m.content) && m.content.some((b: any) => b?.type === 'tool_result')))
+}
+
+function approxTokens(body: unknown): number {
+  return Math.round(JSON.stringify(body ?? '').length / 4)
+}
+
+// ─── Birth registry ────────────────────────────────────────────────────────────────────────────────
+
+const BIRTH_TTL_MS = 30 * 24 * 3_600_000
+
+/** Sessions whose first turn the door has seen. On disk: the rule must survive a proxy restart. */
+export class CodexBirthRegistry {
+  private readonly seen = new Map<string, number>()
+  constructor(private readonly path: string, private readonly now: () => number = () => Date.now()) {
+    try {
+      if (existsSync(path)) {
+        const raw = JSON.parse(readFileSync(path, 'utf8'))
+        for (const [id, at] of Object.entries<any>(raw?.sessions ?? {})) {
+          if (id && typeof at === 'number' && now() - at < BIRTH_TTL_MS) this.seen.set(id, at)
+        }
+      }
+    } catch { /* unreadable registry starts empty: the guard then refuses old conversations, which is the safe side */ }
+  }
+  has(id: string): boolean { return this.seen.has(id) }
+  add(id: string): void {
+    if (!id || this.seen.has(id)) return
+    this.seen.set(id, this.now())
+    try {
+      mkdirSync(dirname(this.path), { recursive: true })
+      const tmp = `${this.path}.tmp-${process.pid}`
+      const sessions = Object.fromEntries([...this.seen].filter(([, at]) => this.now() - at < BIRTH_TTL_MS))
+      writeFileSync(tmp, JSON.stringify({ version: 1, sessions }))
+      renameSync(tmp, this.path)
+    } catch { /* the registry lives in memory for this run; nothing else may break on it */ }
+  }
+}
+
+// ─── Metering ─────────────────────────────────────────────────────────────────────────────────────
+
+export interface CodexRateWindow { name: string; windowMinutes: number; usedFraction: number | null; resetAt: string | null }
+export interface CodexRate {
+  planType: string | null
+  activeLimit: string | null
+  windows: CodexRateWindow[]
+  credits: { has: boolean; balance: number; unlimited: boolean }
+}
+
+const num = (v: string | null): number | null => {
+  if (v === null || v.trim() === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+const iso = (epochSec: string | null): string | null => {
+  const n = num(epochSec)
+  return n === null ? null : new Date(n * 1000).toISOString()
+}
+
+/**
+ * Usage and quota of the subscription as the backend reports them on EVERY answer
+ * (measured 12.12.2026): primary window = weekly (10080 min), secondary = the short window
+ * (absent on the "prolite" plan: 0 minutes, empty reset). Percent, not tokens: the plan is not billed per token.
+ */
+export function parseCodexRateHeaders(h: Headers): CodexRate | null {
+  const used = h.get('x-codex-primary-used-percent')
+  if (used === null) return null
+  const windows: CodexRateWindow[] = []
+  const push = (name: string, usedRaw: string | null, minutesRaw: string | null, resetRaw: string | null) => {
+    const minutes = num(minutesRaw) ?? 0
+    // A window of 0 minutes is the provider's way of saying "no such window on this plan" — not a number to show.
+    if (minutes <= 0) return
+    windows.push({ name, windowMinutes: minutes, usedFraction: num(usedRaw) === null ? null : num(usedRaw)! / 100, resetAt: iso(resetRaw) })
+  }
+  push('week', used, h.get('x-codex-primary-window-minutes'), h.get('x-codex-primary-reset-at'))
+  push('5h', h.get('x-codex-secondary-used-percent'), h.get('x-codex-secondary-window-minutes'), h.get('x-codex-secondary-reset-at'))
+  return {
+    planType: h.get('x-codex-plan-type'),
+    activeLimit: h.get('x-codex-active-limit'),
+    windows,
+    credits: {
+      has: h.get('x-codex-credits-has-credits') === 'True',
+      balance: num(h.get('x-codex-credits-balance')) ?? 0,
+      unlimited: h.get('x-codex-credits-unlimited') === 'True',
+    },
+  }
+}
+
+/** The number carries its subject and its age (rail): account, plan, measurement time and where the figure came from. */
+export function writeCodexQuota(path: string, auth: CodexAuth, rate: CodexRate, nowMs: number): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    const tmp = `${path}.tmp-${process.pid}`
+    writeFileSync(tmp, JSON.stringify({
+      version: 1,
+      provider: 'codex',
+      account: { id: auth.accountId, email: auth.email },
+      planType: rate.planType,
+      activeLimit: rate.activeLimit,
+      credits: rate.credits,
+      windows: rate.windows.map(w => ({ ...w, source: 'response-header' })),
+      measuredAt: new Date(nowMs).toISOString(),
+      source: 'response-header',
+    }))
+    renameSync(tmp, path)
+  } catch { /* metering never breaks a turn */ }
+}
+
+// ─── Responses SSE helpers ────────────────────────────────────────────────────────────────────────
+
+function completedFromSseText(text: string): ResponsesObject | null {
+  let found: ResponsesObject | null = null
+  for (const block of text.split('\n\n')) {
+    for (const line of block.split('\n')) {
+      if (!line.startsWith('data:')) continue
+      const payload = line.slice(line.indexOf(':') + 1).trim()
+      if (!payload || payload === '[DONE]') continue
+      try {
+        const ev = JSON.parse(payload)
+        if (ev?.type === 'response.completed' && ev.response) found = ev.response
+      } catch { /* not a JSON event */ }
+    }
+  }
+  return found
+}
+
+/** The backend is streamed-only: a non-stream caller gets the finished `response.completed` object. */
+export async function accumulateResponsesSSE(upstream: Response): Promise<ResponsesObject> {
+  const text = await upstream.text()
+  const fromSse = completedFromSseText(text)
+  if (fromSse) return fromSse
+  try {
+    const parsed = JSON.parse(text)
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.output)) return parsed as ResponsesObject
+  } catch { /* fall through to the named error */ }
+  throw new Error(`upstream gave no completed response: ${text.slice(0, 200)}`)
+}
+
+/** Passes bytes through untouched and hands the final `response.completed` to the meter. */
+function tapCompleted(upstream: Response, onCompleted: (res: ResponsesObject) => void): Response {
+  if (!upstream.body) return upstream
+  const decoder = new TextDecoder()
+  let buf = ''
+  const body = upstream.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      buf += decoder.decode(chunk, { stream: true })
+      let idx: number
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const res = completedFromSseText(buf.slice(0, idx))
+        buf = buf.slice(idx + 2)
+        if (res) onCompleted(res)
+      }
+      controller.enqueue(chunk)
+    },
+  }))
+  return new Response(body, { status: upstream.status, headers: upstream.headers })
+}
+
+// ─── Core ────────────────────────────────────────────────────────────────────────────────────────
+
+export interface CodexDoorConfig {
+  codexUpstreamUrl: string
+  codexOauthTokenUrl: string
+  codexOauthClientId: string
+  codexOriginator: string
+  codexUserAgent: string
+  codexDefaultEffort: CodexEffort
+  codexMaxConcurrent: number
+  goRewriteGuardMarker: string
+}
+
+export interface CodexDeps {
+  config: CodexDoorConfig
+  models: string[]
+  emit: (event: Record<string, unknown>) => void
+  tokens: Pick<CodexTokenStore, 'get'>
+  births: Pick<CodexBirthRegistry, 'has' | 'add'>
+  quotaPath: string
+  fetchImpl?: typeof fetch
+  now?: () => number
+}
+
+export interface CodexWire {
+  sessionId: string
+  signal?: AbortSignal | null
+}
+
+/** One in-flight-call counter for the whole door: the plan's concurrency limit is not published. */
+let inflightCalls = 0
+export function codexInflight(): number { return inflightCalls }
+
+export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, deps: CodexDeps): Promise<Response> {
+  const t0 = Date.now()
+  const cfg = deps.config
+  const emit = deps.emit
+  const sessionId = wire.sessionId
+
+  if (!body.model) return sparkErrorResponse(400, 'model is required', 'invalid_request_error')
+  if (!deps.models.includes(body.model)) {
+    return sparkErrorResponse(400, `model '${body.model}' is not served by the Codex door (served: ${deps.models.join(', ')})`, 'invalid_request_error')
+  }
+  if (!body.messages?.length) return sparkErrorResponse(400, 'messages is required', 'invalid_request_error')
+
+  if (!deps.births.has(sessionId)) {
+    const markerOk = hasMarkerInLastUserMessage(body, cfg.goRewriteGuardMarker)
+    if (!markerOk && !isFirstTurn(body)) {
+      const tokens = approxTokens(body)
+      emit({ level: 'error', kind: EVENT.CODEX_MIGRATION_BLOCKED, sessionId, model: body.model, approxTokens: tokens, turns: body.messages.length })
+      return sparkErrorResponse(400,
+        `Cache guard: this conversation did not start on ${body.model}, and continuing it here would rewrite ~${tokens} tokens of context cold. ` +
+        'Start a NEW session for this model: an old session is restarted, not migrated.',
+        'invalid_request_error')
+    }
+    deps.births.add(sessionId)
+  }
+
+  let auth: CodexAuth
+  try {
+    auth = await deps.tokens.get()
+  } catch (err: any) {
+    const msg = String(err?.message ?? err).slice(0, 300)
+    emit({ level: 'error', kind: EVENT.CODEX_TOKEN_FAILED, sessionId, msg, code: err?.code ?? null })
+    return sparkErrorResponse(503, `Codex login unavailable: ${msg}`, 'api_error')
+  }
+  if (!auth.accountId) {
+    emit({ level: 'error', kind: EVENT.CODEX_TOKEN_FAILED, sessionId, msg: 'auth file carries no account_id', code: 'missing' })
+    return sparkErrorResponse(503, 'Codex login carries no account id — sign the door in again', 'api_error')
+  }
+
+  if (inflightCalls >= cfg.codexMaxConcurrent) {
+    const resp = sparkErrorResponse(429, `Codex door is at its concurrency cap (${cfg.codexMaxConcurrent}) — retry shortly`, 'rate_limit_error')
+    resp.headers.set('retry-after', '2')
+    return resp
+  }
+
+  const effort = resolveCodexEffort(body, cfg.codexDefaultEffort)
+  let translation
+  try {
+    translation = translateToResponsesBody(body, {
+      reasoningEffort: effort.effort,
+      extra: {
+        // Streamed upstream regardless of the caller's wish; a non-stream caller gets the buffered object below.
+        stream: true,
+        store: false,
+        include: ['reasoning.encrypted_content'],
+        ...(sessionId ? { prompt_cache_key: sessionId } : {}),
+      },
+    })
+  } catch (err: any) {
+    return sparkErrorResponse(400, `Translation error: ${err?.message}`, 'invalid_request_error')
+  }
+
+  emit({
+    level: 'info', kind: EVENT.CODEX_REQUEST, sessionId,
+    model: body.model, stream: body.stream === true, hasTools: !!(body.tools?.length),
+    effort: effort.effort, effortSource: effort.source, turns: body.messages.length,
+  })
+
+  const upstreamHeaders: Record<string, string> = {
+    'authorization': `Bearer ${auth.accessToken}`,
+    'chatgpt-account-id': auth.accountId,
+    'content-type': 'application/json',
+    'accept': 'text/event-stream',
+    'originator': cfg.codexOriginator,
+    'user-agent': cfg.codexUserAgent,
+    'openai-beta': 'responses=experimental',
+    ...(sessionId ? { 'session_id': sessionId } : {}),
+  }
+  try {
+    const raw = Buffer.from(JSON.stringify(translation.body))
+    captureBody(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength), upstreamHeaders, { sessionId, sourcePid: null, srcPort: null })
+  } catch { /* the recorder never breaks a turn */ }
+
+  const fetchImpl = deps.fetchImpl ?? fetch
+  inflightCalls++
+  let upstream: Response
+  try {
+    upstream = await fetchImpl(`${cfg.codexUpstreamUrl.replace(/\/$/, '')}/responses`, {
+      method: 'POST',
+      headers: upstreamHeaders,
+      body: JSON.stringify(translation.body),
+      signal: wire.signal ?? undefined,
+    })
+  } catch (err: any) {
+    const aborted = err?.name === 'AbortError'
+    emit({ level: aborted ? 'info' : 'error', kind: aborted ? EVENT.CODEX_ABORTED : EVENT.CODEX_ERROR, sessionId, model: body.model, msg: (aborted ? 'client aborted' : `codex backend unreachable: ${err?.message}`).slice(0, 200) })
+    return aborted
+      ? new Response(null, { status: 499 })
+      : sparkErrorResponse(502, `Codex backend unreachable: ${err?.message}`, 'api_error')
+  } finally {
+    inflightCalls--
+  }
+
+  const rate = parseCodexRateHeaders(upstream.headers)
+  if (rate) writeCodexQuota(deps.quotaPath, auth, rate, (deps.now ?? Date.now)())
+
+  if (!upstream.ok) {
+    const errText = await upstream.text().catch(() => '')
+    let errMessage = `Codex upstream error (${upstream.status})`
+    try {
+      const parsed = JSON.parse(errText)
+      errMessage = parsed.error?.message ?? parsed.message ?? errMessage
+    } catch { /* keep the generic line */ }
+    emit({ level: 'error', kind: EVENT.CODEX_ERROR, sessionId, model: body.model, status: upstream.status, msg: errMessage.slice(0, 200) })
+    const resp = sparkErrorResponse(upstream.status, errMessage, upstream.status === 429 ? 'rate_limit_error' : 'api_error')
+    const retryAfter = upstream.headers.get('retry-after')
+    if (retryAfter) resp.headers.set('retry-after', retryAfter)
+    return resp
+  }
+
+  let final: ResponsesObject | null = null
+  const meter = (usage: { input_tokens: number; output_tokens: number; cached_tokens: number }, durationMs: number, droppedReasoning = 0) => {
+    emit({
+      level: 'info', kind: EVENT.CODEX_COMPLETE, sessionId, model: body.model,
+      stream: body.stream === true, durationMs, effort: effort.effort,
+      inTokens: usage.input_tokens, outTokens: usage.output_tokens, cachedTokens: usage.cached_tokens,
+      reasoningTokens: final?.usage?.output_tokens_details?.reasoning_tokens ?? null,
+      effortEcho: final?.reasoning?.effort ?? null,
+      droppedReasoning,
+      ...(rate ? { windows: rate.windows.map(w => `${w.name}:${Math.round((w.usedFraction ?? 0) * 1000) / 10}%`) } : {}),
+    })
+  }
+
+  if (body.stream !== true) {
+    try {
+      const tapped = tapCompleted(upstream, (res) => { final = res })
+      final = await accumulateResponsesSSE(tapped)
+      const { message, droppedReasoning, cachedTokens } = translateFromResponsesObject(final)
+      meter({ input_tokens: final.usage?.input_tokens ?? 0, output_tokens: final.usage?.output_tokens ?? 0, cached_tokens: cachedTokens }, Date.now() - t0, droppedReasoning)
+      message.id = `msg_codex_${final.id}`
+      return new Response(JSON.stringify(message), { status: 200, headers: { 'content-type': 'application/json' } })
+    } catch (err: any) {
+      emit({ level: 'error', kind: EVENT.CODEX_ERROR, sessionId, model: body.model, msg: `reverse-translate: ${err?.message}`.slice(0, 200) })
+      return sparkErrorResponse(502, `Reverse translation error: ${err?.message}`, 'api_error')
+    }
+  }
+
+  const messageId = `msg_codex_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+  return transformResponsesSSEToAnthropic(tapCompleted(upstream, (res) => { final = res }), { messageId, model: body.model, onComplete: meter })
+}
+
+// ─── Module ───────────────────────────────────────────────────────────────────────────────────────
+
+let ctx: ModuleContext
+
+export function createCodexDoorModule(): ProxyModule {
+  let deps: CodexDeps | null = null
+
+  const ensureDeps = (): CodexDeps => {
+    if (deps) return deps
+    const cfg = ctx.config
+    const store = new CodexTokenStore({
+      authPath: cfg.codexAuthPath,
+      tokenUrl: cfg.codexOauthTokenUrl,
+      clientId: cfg.codexOauthClientId,
+      onRefreshed: (a) => ctx.emit({ level: 'info', kind: EVENT.CODEX_TOKEN_REFRESHED, msg: `Codex login refreshed for ${a.email ?? a.accountId ?? '?'}; expires ${a.expiresAt ?? '?'}` }),
+    })
+    deps = {
+      config: {
+        codexUpstreamUrl: cfg.codexUpstreamUrl,
+        codexOauthTokenUrl: cfg.codexOauthTokenUrl,
+        codexOauthClientId: cfg.codexOauthClientId,
+        codexOriginator: cfg.codexOriginator,
+        codexUserAgent: cfg.codexUserAgent,
+        codexDefaultEffort: cfg.codexDefaultEffort,
+        codexMaxConcurrent: cfg.codexMaxConcurrent,
+        goRewriteGuardMarker: cfg.goRewriteGuardMarker,
+      },
+      models: codexModels(process.env['CODEX_MODELS']),
+      emit: (e) => ctx.emit(e as any),
+      tokens: store,
+      births: new CodexBirthRegistry(join(CLAUDE_LOCAL, 'codex-sessions.json')),
+      quotaPath: join(CLAUDE_LOCAL, 'codex-quota.json'),
+    }
+    return deps
+  }
+
+  const routes: RouteDefinition[] = [
+    { method: 'OPTIONS', path: '/codex/v1/messages', handler: async () => sparkCorsPreflight() },
+    {
+      method: 'GET',
+      path: '/codex/v1/models',
+      handler: async () => {
+        const list = ensureDeps().models.map(id => ({ id, object: 'model', owned_by: 'codex' }))
+        return new Response(JSON.stringify({ object: 'list', data: list }), { status: 200, headers: { 'content-type': 'application/json', 'x-proxy': ctx.version } })
+      },
+    },
+    {
+      method: 'POST',
+      path: '/codex/v1/messages',
+      handler: async (req, server) => {
+        let body: MessagesRequest
+        try { body = await req.json() as MessagesRequest }
+        catch { return sparkErrorResponse(400, 'Invalid JSON body', 'invalid_request_error') }
+        const identity = resolveSessionIdentity({
+          headerValue: readCallerSession(req.headers).sessionId,
+          derive: () => {
+            const authHeader = req.headers.get('authorization') ?? ''
+            if (authHeader.startsWith('Bearer ') && authHeader.length > 20) return 'codex-' + createHash('sha256').update(authHeader).digest('hex').slice(0, 8)
+            return 'codex-' + (server.requestIP(req)?.address ?? 'unknown')
+          },
+        })
+        return serveCodexRequest(body, { sessionId: identity.sessionId ?? '', signal: req.signal }, ensureDeps())
+      },
+    },
+  ]
+
+  return {
+    name: 'codex-door',
+    routes,
+    init(c) { ctx = c },
+  }
+}

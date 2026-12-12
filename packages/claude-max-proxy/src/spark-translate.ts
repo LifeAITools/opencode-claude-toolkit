@@ -51,6 +51,11 @@ export interface MessagesRequest {
   max_tokens?: number
   stream?: boolean
   metadata?: unknown
+  /** Effort carriers read by the Codex door (`resolveCodexEffort`); ignored by the Spark path. */
+  output_config?: { effort?: unknown; thinking?: unknown }
+  thinking?: { type?: string; budget_tokens?: number }
+  reasoning_effort?: unknown
+  effort?: unknown
 }
 
 export interface ResponsesRequest {
@@ -62,6 +67,11 @@ export interface ResponsesRequest {
   max_output_tokens: number
   stream: boolean
   reasoning?: { effort: ReasoningEffort }
+  /** Codex backend contract: stateless only (`store:false` is REQUIRED by chatgpt.com). */
+  store?: boolean
+  include?: string[]
+  /** Routes the provider's prefix cache by conversation (Codex sends the session id here). */
+  prompt_cache_key?: string
 }
 
 /** Floor for max_output_tokens — measured: 50 + high effort → incomplete. */
@@ -133,11 +143,17 @@ export interface ToResponsesResult {
   bumpedMaxTokens: boolean
 }
 
-export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high'
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export interface ToResponsesOptions {
+  reasoningEffort?: ReasoningEffort
+  /** Fields the caller's upstream contract adds on top (store, include, prompt_cache_key …); applied last. */
+  extra?: Partial<ResponsesRequest>
+}
 
 export function translateToResponsesBody(
   req: MessagesRequest,
-  opts?: { reasoningEffort?: ReasoningEffort },
+  opts?: ToResponsesOptions,
 ): ToResponsesResult {
   const systemBlocks = req.system === undefined ? [] : blocksOf(req.system)
   const instructions = textOf(systemBlocks) || undefined
@@ -250,6 +266,7 @@ export function translateToResponsesBody(
   if (instructions) body.instructions = instructions
   if (tools.length) body.tools = tools
   if (tool_choice !== undefined) body.tool_choice = tool_choice
+  if (opts?.extra) Object.assign(body, opts.extra)
   return { body, bumpedMaxTokens }
 }
 
@@ -271,7 +288,14 @@ export interface ResponsesObject {
   status: string
   incomplete_details?: { reason?: string }
   output: ResponsesOutputItem[]
-  usage?: { input_tokens: number; output_tokens: number; input_tokens_details?: { cached_tokens?: number } }
+  /** Echo of the reasoning setting the backend actually applied (Codex returns it; the door logs it). */
+  reasoning?: { effort?: string }
+  usage?: {
+    input_tokens: number
+    output_tokens: number
+    input_tokens_details?: { cached_tokens?: number }
+    output_tokens_details?: { reasoning_tokens?: number }
+  }
 }
 
 export interface MessagesResponse {

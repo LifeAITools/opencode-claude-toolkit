@@ -106,6 +106,19 @@ export type EventKind =
   | 'SPARK_COMPLETE'
   | 'SPARK_ERROR'
 
+  // Codex door (/codex/*) — подписка ChatGPT: Anthropic на входе, Responses в программный вход Codex.
+  // СВОИ имена, как у дверей Go и OpenDesign: счётчики одной двери не считают чужой трафик.
+  | 'CODEX_REQUEST'
+  | 'CODEX_COMPLETE'
+  | 'CODEX_ERROR'
+  | 'CODEX_ABORTED'
+  /** Ключ входа обновлён: refresh-токен ротирован, файл переписан тем же писателем — прокси. */
+  | 'CODEX_TOKEN_REFRESHED'
+  /** Обновить ключ не удалось: дверь отвечает отказом, в device-code не уходит (фронт не вешать). */
+  | 'CODEX_TOKEN_FAILED'
+  /** Разговор, начатый на другой модели, пришёл на Codex с историей и без записи о рождении здесь: ход остановлен (Cache guard). */
+  | 'CODEX_MIGRATION_BLOCKED'
+
   // OpenDesign door (/od/*) — СВОИ имена, а не GO_*: иначе счётчики двери Go считали бы
   // и трафик OpenDesign, и «запросы Go» перестали бы сходиться со своими отказами.
   | 'OD_REQUEST'
@@ -222,6 +235,13 @@ export const EVENT = {
   SPARK_REQUEST: 'SPARK_REQUEST',
   SPARK_COMPLETE: 'SPARK_COMPLETE',
   SPARK_ERROR: 'SPARK_ERROR',
+  CODEX_REQUEST: 'CODEX_REQUEST',
+  CODEX_COMPLETE: 'CODEX_COMPLETE',
+  CODEX_ERROR: 'CODEX_ERROR',
+  CODEX_ABORTED: 'CODEX_ABORTED',
+  CODEX_TOKEN_REFRESHED: 'CODEX_TOKEN_REFRESHED',
+  CODEX_TOKEN_FAILED: 'CODEX_TOKEN_FAILED',
+  CODEX_MIGRATION_BLOCKED: 'CODEX_MIGRATION_BLOCKED',
   OD_REQUEST: 'OD_REQUEST',
   OD_COMPLETE: 'OD_COMPLETE',
   OD_ERROR: 'OD_ERROR',

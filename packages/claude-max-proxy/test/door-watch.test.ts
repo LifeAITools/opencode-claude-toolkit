@@ -138,8 +138,8 @@ describe('окно наблюдения для строки здоровья', (
 
   test('состояние для диагностики знает все двери', () => {
     arm(CONFIGURED)
-    // С 05.11.2026 дверей три: у OpenDesign свой счётчик, а не общие GO_* события.
-    expect(_doorState().map(d => d.name).sort()).toEqual(['anthropic', 'go-door', 'open-design-door'])
+    // С 05.11.2026 у OpenDesign свой счётчик, а не общие GO_* события; с 12.12.2026 четвёртая дверь — Codex.
+    expect(_doorState().map(d => d.name).sort()).toEqual(['anthropic', 'codex-door', 'go-door', 'open-design-door'])
   })
 })
 

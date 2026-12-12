@@ -7,6 +7,7 @@ import { readFileSync, existsSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
 import { ANTHROPIC_API_BASE } from '@life-ai-tools/claude-code-sdk'
+import { CODEX_EFFORTS, type CodexEffort } from './codex-effort.js'
 
 export interface ProxyConfig {
   // Logging
@@ -80,6 +81,20 @@ export interface ProxyConfig {
   // /inference/go and REQUIRES header x-opencode-org-id (403 without it, measured
   // 2026-10-08). Empty = header not sent, so the legacy zen/go config is untouched.
   sparkOrgId: string | null
+
+  // Codex door (/codex/*) — подписка ChatGPT (слово фаундера 12.12.2026, TG 106809/106813).
+  // Файл ключей — формат входа по коду устройства (access_token, refresh_token, id_token, expires_at,
+  // account_id); писатель ОДИН — прокси (refresh-токен одноразовый). Нет файла — дверь отвечает 503.
+  codexAuthPath: string
+  codexUpstreamUrl: string
+  codexOauthTokenUrl: string
+  codexOauthClientId: string
+  codexOriginator: string
+  codexUserAgent: string
+  /** Усилие мышления, когда зовущий своего не назвал (слово фаундера 12.12: «везде медиум пока что»). */
+  codexDefaultEffort: CodexEffort
+  /** Сколько вызовов двери могут идти одновременно; свыше — 429 с retry-after (запас неизвестен — бережём). */
+  codexMaxConcurrent: number
 
   // Go door (/go/*): registry of OpenCode Go orgs + the pass store. Both unset = door answers 503 loudly.
   goRegistryPath: string | null
@@ -322,6 +337,16 @@ export function loadConfig(envPath: string = DEFAULT_ENV_PATH): ProxyConfig {
     sparkReasoningEffort: (['minimal', 'low', 'medium', 'high'].includes(read('SPARK_REASONING_EFFORT', 'minimal', fileEnv))
       ? read('SPARK_REASONING_EFFORT', 'minimal', fileEnv)
       : 'minimal') as 'minimal' | 'low' | 'medium' | 'high',
+    codexAuthPath: expandHome(read('CODEX_AUTH_PATH', '~/.secrets/litellm-chatgpt/auth.json', fileEnv)),
+    codexUpstreamUrl: read('CODEX_UPSTREAM_URL', 'https://chatgpt.com/backend-api/codex', fileEnv),
+    codexOauthTokenUrl: read('CODEX_OAUTH_TOKEN_URL', 'https://auth.openai.com/oauth/token', fileEnv),
+    codexOauthClientId: read('CODEX_OAUTH_CLIENT_ID', 'app_EMoamEEZ73f0CkXaXp7hrann', fileEnv),
+    codexOriginator: read('CODEX_ORIGINATOR', 'codex_cli_rs', fileEnv),
+    codexUserAgent: read('CODEX_USER_AGENT', 'codex_cli_rs/0.177.3 (Linux; x86_64) unknown', fileEnv),
+    codexDefaultEffort: (CODEX_EFFORTS as readonly string[]).includes(read('CODEX_DEFAULT_EFFORT', 'medium', fileEnv))
+      ? read('CODEX_DEFAULT_EFFORT', 'medium', fileEnv) as CodexEffort
+      : 'medium',
+    codexMaxConcurrent: readInt('CODEX_MAX_CONCURRENT', 32, fileEnv),
 
     // Floor only — the installed Claude Code wins when newer (cc-version.ts). Sidecars have
     // no Claude Code, so this default IS their version: 2.1.280 is the minimum for opus-5-5.

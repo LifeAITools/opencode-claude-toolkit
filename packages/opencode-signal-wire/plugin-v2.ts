@@ -183,6 +183,11 @@ export function translateV2Event(ev: any, state: V2TranslateState): V1Event[] {
         type: 'message.updated',
         properties: {
           info: {
+            // 🔴 id сообщения ассистента — ключ копилки суммы хода (turn-usage.ts): без него v1-разбор шага молча
+            // отбрасывал каждый шаг v2, и сумма хода НИКОГДА не объявлялась (стык найден владельцем ядра 12.12.2026,
+            // задача 2d1b3688). Берём ровно то, что объявляет тип события: `assistantMessageID`. Нет — поля нет, и шаг
+            // не принимается; ключ не выдумываем.
+            ...(str(d.assistantMessageID) ? { id: str(d.assistantMessageID) } : {}),
             role: 'assistant',
             sessionID,
             modelID: model?.modelID ?? '',

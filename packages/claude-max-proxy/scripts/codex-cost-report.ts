@@ -1,39 +1,64 @@
 #!/usr/bin/env bun
 /**
- * Codex cost report — what each model spends of the weekly subscription meter, from real traffic only.
- * Read-only: it sends nothing to the provider. Usage: bun scripts/codex-cost-report.ts [path-to-week-ledger]
- * Default: the newest ledger under ~/.claude-local/codex-usage/.
+ * Cost report — what each model spends of a subscription meter, from REAL traffic only, any provider.
+ * Read-only: sends nothing to a provider.
+ *
+ *   bun scripts/codex-cost-report.ts                       # codex week meter + anthropic 5h and week meters
+ *   bun scripts/codex-cost-report.ts --provider codex
+ *   bun scripts/codex-cost-report.ts --provider anthropic --window 5h --hours 48
+ *
+ * (File keeps its first name; the logic lives in src/usage-normalize.ts and covers every provider.)
+ * Output is in the common unit: percent of the window per million BILLABLE input tokens
+ * (fresh + cache write). Cache reads are shown beside, never mixed into the price.
  */
-import { readdirSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { attributeWeekSteps, priceModels, readCodexUsage } from '../src/codex-usage-ledger'
+import { readCodexUsage } from '../src/codex-usage-ledger'
+import { cutSpans, fromAnthropicStats, fromCodexLedger, markBirths, priceSpans, type UnifiedTurn } from '../src/usage-normalize'
 
-const dir = join(homedir(), '.claude-local', 'codex-usage')
-const arg = process.argv[2]
-const path = arg ?? (() => {
-  const files = readdirSync(dir).filter(f => /^codex-usage-.*\.jsonl$/.test(f)).sort()
-  if (!files.length) { console.error(`no ledger in ${dir} yet`); process.exit(1) }
-  return join(dir, files[files.length - 1]!)
-})()
+const arg = (n: string, d: string) => { const i = process.argv.indexOf(`--${n}`); return i > 0 && process.argv[i + 1] ? process.argv[i + 1]! : d }
+const LOCAL = join(homedir(), '.claude-local')
+const hours = Number(arg('hours', '72'))
+const only = arg('provider', 'all')
+const cutoff = new Date(Date.now() - hours * 3_600_000).toISOString()
 
-const rows = readCodexUsage(path)
-const spans = attributeWeekSteps(rows)
-const prices = priceModels(spans)
-const perModel: Record<string, { calls: number; fresh: number; cached: number; out: number }> = {}
-for (const r of rows) {
-  const m = (perModel[r.model] ??= { calls: 0, fresh: 0, cached: 0, out: 0 })
-  m.calls++; m.fresh += r.freshIn; m.cached += r.cachedIn; m.out += r.out
+const turns: UnifiedTurn[] = []
+
+if (only === 'all' || only === 'codex') {
+  const dir = join(LOCAL, 'codex-usage')
+  let account = 'codex'
+  try { account = JSON.parse(readFileSync(join(LOCAL, 'codex-quota.json'), 'utf8')).account?.email ?? 'codex' } catch { /* unknown account stays "codex" */ }
+  if (existsSync(dir)) for (const f of readdirSync(dir).filter(f => /^codex-usage-.*\.jsonl$/.test(f)).sort())
+    for (const r of readCodexUsage(join(dir, f))) { const t = fromCodexLedger(r, account); if (t && t.at >= cutoff) turns.push(t) }
 }
-console.log(`ledger ${path}\nturns ${rows.length}, meter spans ${spans.length}`)
-const pure = spans.filter(s => s.dominantShare >= 0.85).length
-console.log(`clean spans (one model ≥85% of fresh input): ${pure} of ${spans.length}\n`)
-console.log('model            turns   fresh-in M   cached M   out M   %week per M fresh   clean spans')
-for (const [model, m] of Object.entries(perModel)) {
-  const p = prices.find(x => x.model === model)
-  const f = (n: number | null | undefined) => (n == null ? '   n/a' : n.toFixed(3).padStart(6))
-  console.log(`${model.padEnd(16)} ${String(m.calls).padStart(5)}   ${(m.fresh / 1e6).toFixed(2).padStart(9)}   ${(m.cached / 1e6).toFixed(1).padStart(8)}   ${(m.out / 1e6).toFixed(3).padStart(5)}   ${f(p?.pctPerMillionFresh).padStart(17)}   ${String(p?.spans ?? 0).padStart(11)}`)
+if (only === 'all' || only === 'anthropic') {
+  for (const f of ['claude-max-stats.jsonl.1', 'claude-max-stats.jsonl']) {
+    const p = join(LOCAL, f)
+    if (!existsSync(p)) continue
+    for (const line of readFileSync(p, 'utf8').split('\n')) {
+      if (!line) continue
+      try { const t = fromAnthropicStats(JSON.parse(line)); if (t && t.at >= cutoff) turns.push(t) } catch { /* torn line */ }
+    }
+  }
 }
-if (prices.length < 2) console.log('\nOnly one model has clean spans so far — no honest Sol-vs-Astra comparison yet.')
+turns.sort((a, b) => a.at.localeCompare(b.at))
+markBirths(turns)
 
-console.log('\nNote: output tokens are NOT priced on their own — they move together with fresh input and cache reads, so the meter cannot separate them. Price = fresh input only, as a working yardstick.')
+const windows = arg('window', 'all') === 'all' ? ['week', '5h'] : [arg('window', 'week')]
+console.log(`turns ${turns.length} in the last ${hours} h   (unit: % of window per 1M billable input = fresh + cache write)\n`)
+const fmt = (n: number | null) => (n === null ? '    n/a' : n.toFixed(3).padStart(7))
+for (const w of windows) {
+  const spans = cutSpans(turns, w)
+  if (!spans.length) continue
+  const rows = priceSpans(spans).sort((a, b) => a.group.localeCompare(b.group) || a.model.localeCompare(b.model))
+  console.log(`── window ${w}: ${spans.length} meter steps`)
+  console.log('provider|account|window'.padEnd(52) + 'model'.padEnd(22) + '%/1M bill'.padStart(10) + '  read/bill  clean mixed birth-heavy')
+  for (const r of rows) {
+    console.log(r.group.padEnd(52) + r.model.padEnd(22) + fmt(r.pctPerMillionBillable).padStart(10) +
+      (r.cacheReadPerBillable === null ? '        n/a' : r.cacheReadPerBillable.toFixed(0).padStart(10)) +
+      String(r.cleanSpans).padStart(7) + String(r.mixedSpans).padStart(6) + String(r.birthHeavySpans).padStart(12))
+  }
+  console.log()
+}
+console.log('n/a = no clean meter step yet for that model (it never worked alone, or only in birth-heavy spans). Not zero.')

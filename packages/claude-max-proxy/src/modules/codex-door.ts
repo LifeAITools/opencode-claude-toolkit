@@ -30,6 +30,7 @@ import { CLAUDE_LOCAL } from '../quota-paths.js'
 import { readCallerSession, resolveSessionIdentity } from '../session-identity.js'
 import { hasMarkerInLastUserMessage } from './go-door.js'
 import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.js'
+import { appendCodexUsage } from '../codex-usage-ledger.js'
 import { resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
   translateToResponsesBody,
@@ -236,6 +237,8 @@ export interface CodexDeps {
   tokens: Pick<CodexTokenStore, 'get'>
   births: Pick<CodexBirthRegistry, 'has' | 'add'>
   quotaPath: string
+  /** Directory of the per-week usage ledgers (one file per weekly window). */
+  usageLedgerDir: string
   fetchImpl?: typeof fetch
   now?: () => number
 }
@@ -380,6 +383,15 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       droppedReasoning,
       ...(rate ? { windows: rate.windows.map(w => `${w.name}:${Math.round((w.usedFraction ?? 0) * 1000) / 10}%`) } : {}),
     })
+    // The same turn next to the weekly meter reading, so a model can be priced by the span between two meter steps.
+    const week = rate?.windows.find(w => w.name === 'week')
+    appendCodexUsage(deps.usageLedgerDir, {
+      at: new Date((deps.now ?? Date.now)()).toISOString(), model: body.model, sessionId: sessionId ?? null,
+      freshIn: usage.input_tokens, cachedIn: usage.cached_tokens, out: usage.output_tokens,
+      reasoning: final?.usage?.output_tokens_details?.reasoning_tokens ?? null,
+      weekPct: week && week.usedFraction !== null ? Math.round(week.usedFraction * 100) : null,
+      weekResetAt: week?.resetAt ?? null,
+    })
   }
 
   if (body.stream !== true) {
@@ -432,6 +444,7 @@ export function createCodexDoorModule(): ProxyModule {
       tokens: store,
       births: new CodexBirthRegistry(join(CLAUDE_LOCAL, 'codex-sessions.json')),
       quotaPath: join(CLAUDE_LOCAL, 'codex-quota.json'),
+      usageLedgerDir: join(CLAUDE_LOCAL, 'codex-usage'),
     }
     return deps
   }

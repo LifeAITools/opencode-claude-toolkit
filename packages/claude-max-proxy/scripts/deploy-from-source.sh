@@ -456,6 +456,10 @@ Environment=CATALOG_AVAILABILITY_HARNESS=opencode
 Environment=CATALOG_AVAILABILITY_MODEL_PREFIX=deepseek-v4.1-flash-go,muse-spark,deepseek-v4.1-flash-od,deepseek-v4.1-flash-eco-od,glm-5.4,glm-5.3,gpt-6.3-astra,gpt-6.2-sol,gpt-6.1-terra,gpt-6-luna,lat-fast,lat-standard,lat-ultra,lat-guru,lat-fast-luna,lat-fast-haiku,lat-standard-sonnet
 Environment=CATALOG_AVAILABILITY_MODEL_NAMESPACE=kiberos-go/
 Environment=CATALOG_AVAILABILITY_FLEET_READ=true
+Environment=LITELLM_MASTER_KEY_FILE=%h/projects/vibe/kiberos-app/litellm/.env
+# Ключ чтения сначала догоняет список посредника (только добавляет), потом уходит отчёт. Сбой догонялки
+# отчёт не блокирует: приставка «-» — его провал не отменяет донесение.
+ExecStartPre=-$HOME/.bun/bin/bun $INSTALLED/src/catalog-read-key-sync.ts
 ExecStart=$HOME/.bun/bin/bun $INSTALLED/src/catalog-availability-cli.ts
 StandardOutput=append:$HOME/.claude/catalog-availability.log
 StandardError=append:$HOME/.claude/catalog-availability.log

@@ -178,3 +178,45 @@ export function priceSpans(spans: Span[], opts: { minShare?: number; maxBirthSha
     cacheReadPerBillable: bill > 0 ? read / bill : null,
   }))
 }
+
+export interface FitRow { model: string; pctPerMillionBillable: number }
+export interface FitResult { rows: FitRow[]; spans: number; ratioToFirst: number | null; ratioP10: number | null; ratioP90: number | null }
+
+/**
+ * Prices TWO models at once from spans where they were mixed: percent moved = Σ price_m × billable_m (least squares,
+ * through the origin). The honest answer when no model ever worked alone — the clean-span price (`priceSpans`) is
+ * `n/a` there. Only the two most used models of the group are fitted; a bootstrap over spans (fixed seed, so the
+ * report is reproducible) gives the 10–90 percent band of the price ratio, because whole-percent meters make one
+ * fit point-estimate look surer than it is. Returns nulls when the spans cannot tell the two models apart.
+ */
+export function fitTwoModels(spans: Span[], boot = 2000): FitResult {
+  const totals: Record<string, number> = {}
+  for (const s of spans) for (const [m, v] of Object.entries(s.perModel)) totals[m] = (totals[m] ?? 0) + v.billableIn
+  const top = Object.entries(totals).sort((a, b) => b[1] - a[1]).slice(0, 2).map(e => e[0])
+  const empty: FitResult = { rows: [], spans: spans.length, ratioToFirst: null, ratioP10: null, ratioP90: null }
+  if (top.length < 2) return empty
+  const [m1, m2] = top as [string, string]
+  const pts = spans.map(s => ({ a: (s.perModel[m1]?.billableIn ?? 0) / 1e6, b: (s.perModel[m2]?.billableIn ?? 0) / 1e6, p: s.movedPct }))
+  const fit = (d: typeof pts): [number, number] | null => {
+    let aa = 0, ab = 0, bb = 0, ap = 0, bp = 0
+    for (const x of d) { aa += x.a * x.a; ab += x.a * x.b; bb += x.b * x.b; ap += x.a * x.p; bp += x.b * x.p }
+    const det = aa * bb - ab * ab
+    if (Math.abs(det) < 1e-9) return null
+    return [(ap * bb - bp * ab) / det, (bp * aa - ap * ab) / det]
+  }
+  const f = fit(pts)
+  if (!f || f[0] <= 0 || f[1] <= 0) return { ...empty }
+  let seed = 7
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296 }
+  const ratios: number[] = []
+  for (let i = 0; i < boot; i++) {
+    const g = fit(Array.from({ length: pts.length }, () => pts[Math.floor(rnd() * pts.length)]!))
+    if (g && g[0] > 0 && g[1] > 0) ratios.push(g[1] / g[0])
+  }
+  ratios.sort((x, y) => x - y)
+  const q = (p: number) => (ratios.length ? ratios[Math.min(ratios.length - 1, Math.floor(ratios.length * p))]! : null)
+  return {
+    rows: [{ model: m1, pctPerMillionBillable: f[0] }, { model: m2, pctPerMillionBillable: f[1] }],
+    spans: spans.length, ratioToFirst: f[1] / f[0], ratioP10: q(0.1), ratioP90: q(0.9),
+  }
+}

@@ -82,3 +82,20 @@ describe('pricing', () => {
     expect(rows[0]!.pctPerMillionBillable).toBeNull()
   })
 })
+
+describe('fitTwoModels', () => {
+  test('recovers two prices from mixed spans, and says so when the spans cannot separate them', async () => {
+    const { fitTwoModels } = await import('./usage-normalize')
+    // true prices: sol 1 %/1M, astra 2.5 %/1M; every span mixed differently
+    const mk = (sol: number, astra: number): any => ({ group: 'g', fromPct: 0, toPct: 0, movedPct: sol * 1 + astra * 2.5,
+      perModel: { sol: { calls: 1, billableIn: sol * 1e6, cacheRead: 0, out: 0 }, astra: { calls: 1, billableIn: astra * 1e6, cacheRead: 0, out: 0 } },
+      dominantModel: 'sol', dominantShare: 0.5, birthShare: 0 })
+    const r = fitTwoModels([mk(4, 1), mk(1, 3), mk(3, 3), mk(5, 0.5), mk(0.5, 2)])
+    expect(r.rows.find(x => x.model === 'sol')!.pctPerMillionBillable).toBeCloseTo(1, 3)
+    expect(r.rows.find(x => x.model === 'astra')!.pctPerMillionBillable).toBeCloseTo(2.5, 3)
+    expect(r.ratioToFirst).toBeCloseTo(2.5, 2)
+    // same mix in every span → models cannot be told apart → no number, not a made-up one
+    const same = fitTwoModels([mk(2, 1), mk(4, 2), mk(6, 3)])
+    expect(same.ratioToFirst).toBeNull()
+  })
+})

@@ -15,7 +15,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { readCodexUsage } from '../src/codex-usage-ledger'
-import { cutSpans, fromAnthropicStats, fromCodexLedger, markBirths, priceSpans, type UnifiedTurn } from '../src/usage-normalize'
+import { cutSpans, fitTwoModels, fromAnthropicStats, fromCodexLedger, markBirths, priceSpans, type UnifiedTurn } from '../src/usage-normalize'
 
 const arg = (n: string, d: string) => { const i = process.argv.indexOf(`--${n}`); return i > 0 && process.argv[i + 1] ? process.argv[i + 1]! : d }
 const LOCAL = join(homedir(), '.claude-local')
@@ -58,6 +58,13 @@ for (const w of windows) {
     console.log(r.group.padEnd(52) + r.model.padEnd(22) + fmt(r.pctPerMillionBillable).padStart(10) +
       (r.cacheReadPerBillable === null ? '        n/a' : r.cacheReadPerBillable.toFixed(0).padStart(10)) +
       String(r.cleanSpans).padStart(7) + String(r.mixedSpans).padStart(6) + String(r.birthHeavySpans).padStart(12))
+  }
+  // Mixed spans: price the two busiest models together when neither worked alone often enough.
+  for (const g of new Set(spans.map(x => x.group))) {
+    const fr = fitTwoModels(spans.filter(x => x.group === g))
+    if (fr.rows.length === 2 && fr.ratioToFirst !== null) {
+      console.log(`   mixed-span fit [${g}]: ${fr.rows.map(r => `${r.model} ${r.pctPerMillionBillable.toFixed(3)}%/1M`).join('  vs  ')}  → ${fr.rows[1]!.model} costs ${fr.ratioToFirst.toFixed(2)}× ${fr.rows[0]!.model} (10–90% band ${fr.ratioP10?.toFixed(2)}–${fr.ratioP90?.toFixed(2)}, ${fr.spans} steps)`)
+    }
   }
   console.log()
 }

@@ -195,3 +195,55 @@ describe('chooseProvider: ограничитель разгона нового �
     expect(chooseProvider(members, { nowMs: t0, seed: 'x' })?.provider).toBe('zai')
   })
 })
+
+// ── 12.12.2026, слово фаундера TG 106732: имя lat-fast ОДНО, а модель за ним запоминается при рождении сессии ──
+describe('FastPoolPins.seed + срок закрепления: живые остаются на старой модели, новые рождаются на новой', () => {
+  test('seed записывает закрепление только тем, у кого его нет, и не перетирает чужое', () => {
+    const pins = new FastPoolPins()
+    pins.resolve('has', () => ({ provider: 'zai', model: 'glm', why: 'x' }), NOW)
+    const added = pins.seed(['has', 'a', 'b', 'a'], { provider: 'anthropic', model: 'claude-haiku-5-5', why: 'grandfathered' }, NOW)
+    expect(added).toBe(2)
+    expect(pins.resolve('has', () => null, NOW + 1)?.provider).toBe('zai')
+    expect(pins.resolve('a', () => ({ provider: 'anthropic', model: 'claude-sonnet-5-5', why: 'new' }), NOW + 1)?.model).toBe('claude-haiku-5-5')
+  })
+  test('сессия не из списка рождается на новой модели', () => {
+    const pins = new FastPoolPins()
+    pins.seed(['old'], { provider: 'anthropic', model: 'claude-haiku-5-5', why: 'grandfathered' }, NOW)
+    const r = pins.resolve('fresh', () => ({ provider: 'anthropic', model: 'claude-sonnet-5-5', why: 'fixed' }), NOW)
+    expect(r?.model).toBe('claude-sonnet-5-5')
+    expect(pins.resolve('fresh', () => null, NOW + H)?.model).toBe('claude-sonnet-5-5')
+  })
+  test('срок закрепления задаётся: при 7 сутках сессия через 13 ч всё ещё на старой модели', () => {
+    const pins = new FastPoolPins()
+    pins.seed(['old'], { provider: 'anthropic', model: 'claude-haiku-5-5', why: 'g' }, NOW)
+    const week = 7 * 24 * H
+    expect(pins.resolve('old', () => ({ provider: 'anthropic', model: 'claude-sonnet-5-5', why: 'n' }), NOW + 13 * H, week)?.model).toBe('claude-haiku-5-5')
+    expect(pins.resolve('old', () => ({ provider: 'anthropic', model: 'claude-sonnet-5-5', why: 'n' }), NOW + week + H, week)?.model).toBe('claude-sonnet-5-5')
+  })
+  test('seed переживает перезапуск (файл)', () => {
+    const { mkdtempSync } = require('fs'); const { tmpdir } = require('os'); const { join } = require('path')
+    const path = join(mkdtempSync(join(tmpdir(), '__fp_')), 'pins.json')
+    new FastPoolPins(path).seed(['old'], { provider: 'anthropic', model: 'claude-haiku-5-5', why: 'g' }, NOW)
+    expect(new FastPoolPins(path).resolve('old', () => null, NOW + 1000, 7 * 24 * H)?.model).toBe('claude-haiku-5-5')
+  })
+})
+
+describe('parsePoolConfig: fixed и grandfather', () => {
+  test('fixed включает пул без списка участников и без проверки квоты', () => {
+    const c = parsePoolConfig({ enabled: true, fixed: { provider: 'anthropic', model: 'claude-sonnet-5-5' } })
+    expect(c.enabled).toBe(true)
+    expect(c.fixed).toEqual({ provider: 'anthropic', model: 'claude-sonnet-5-5' })
+  })
+  test('fixed без модели — мусор: пул выключен', () => {
+    expect(parsePoolConfig({ enabled: true, fixed: { provider: 'anthropic' } }).enabled).toBe(false)
+  })
+  test('grandfather: список сессий и модель, мусор в списке отбрасывается; срок в сутках → мс', () => {
+    const c = parsePoolConfig({ enabled: true, pinTtlDays: 7, fixed: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
+      grandfather: { provider: 'anthropic', model: 'claude-haiku-5-5', sessions: ['a', '', 5, 'b'] } })
+    expect(c.grandfather).toEqual({ provider: 'anthropic', model: 'claude-haiku-5-5', sessions: ['a', 'b'] })
+    expect(c.pinTtlMs).toBe(7 * 24 * 3_600_000)
+  })
+  test('срок по умолчанию не задан (остаётся 12 ч)', () => {
+    expect(parsePoolConfig({ enabled: true, members: [{ provider: 'zai', model: 'm' }] }).pinTtlMs).toBeUndefined()
+  })
+})

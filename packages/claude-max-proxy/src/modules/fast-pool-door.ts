@@ -22,7 +22,18 @@ import { CLAUDE_LOCAL } from '../quota-paths.js'
 const CONFIG_PATH = process.env.FAST_POOL_CONFIG ?? join(homedir(), '.claude', 'fast-pool.json')
 const PINS_PATH = process.env.FAST_POOL_PINS ?? join(CLAUDE_LOCAL, 'fast-pool-pins.json')
 
-interface PoolConfig { enabled: boolean; members: PoolConfigEntry[] }
+interface FixedModel { provider: string; model: string }
+interface Grandfather extends FixedModel { sessions: string[] }
+export interface PoolConfig {
+  enabled: boolean
+  members: PoolConfigEntry[]
+  /** Одна заданная модель для НОВЫХ сессий без проверки квоты (имя роли одно, модель за ним меняется здесь). */
+  fixed?: FixedModel
+  /** Живые сессии, которые остаются на прежней модели: им при чтении записывается закрепление (без холодной записи). */
+  grandfather?: Grandfather
+  /** Срок закрепления, мс (из pinTtlDays). Не задан — 12 часов. */
+  pinTtlMs?: number
+}
 let cfgCache: { mtimeMs: number; cfg: PoolConfig } | null = null
 
 export function parsePoolConfig(raw: any): PoolConfig {
@@ -30,7 +41,18 @@ export function parsePoolConfig(raw: any): PoolConfig {
     ? raw.members.filter((m: any) => m && typeof m.provider === 'string' && m.provider && typeof m.model === 'string' && m.model)
         .map((m: any) => ({ provider: m.provider, model: m.model, ...(typeof m.maxShare === 'number' && m.maxShare > 0 && m.maxShare <= 1 ? { maxShare: m.maxShare } : {}) }))
     : []
-  return { enabled: raw?.enabled === true && members.length > 0, members }
+  const model = (o: any): FixedModel | undefined =>
+    o && typeof o.provider === 'string' && o.provider && typeof o.model === 'string' && o.model ? { provider: o.provider, model: o.model } : undefined
+  const fixed = model(raw?.fixed)
+  const gf = model(raw?.grandfather)
+  const grandfather = gf && Array.isArray(raw.grandfather.sessions)
+    ? { ...gf, sessions: raw.grandfather.sessions.filter((x: any) => typeof x === 'string' && x) } : undefined
+  const pinTtlMs = typeof raw?.pinTtlDays === 'number' && raw.pinTtlDays > 0 && raw.pinTtlDays <= 30 ? raw.pinTtlDays * 24 * 3_600_000 : undefined
+  return {
+    enabled: raw?.enabled === true && (members.length > 0 || !!fixed),
+    members,
+    ...(fixed ? { fixed } : {}), ...(grandfather ? { grandfather } : {}), ...(pinTtlMs ? { pinTtlMs } : {}),
+  }
 }
 
 function loadConfig(): PoolConfig {
@@ -70,7 +92,12 @@ export function createFastPoolDoorModule(): ProxyModule {
       let doc: any = null
       try { doc = JSON.parse(readFileSync(UNIFIED_QUOTA_JSON, 'utf8')) } catch { /* картины нет — выбор вернёт null */ }
       const now = Date.now()
-      const r = pins.resolve(session, () => chooseProvider(membersFromUnified(doc ?? {}, cfg.members), { nowMs: now, seed: session ?? '', ratesByProvider: poolRates(cfg.members.map(m => m.provider), now) }), now)
+      // Живые сессии прежней модели получают закрепление ДО выбора: так они не станут «новыми» (идемпотентно, чужое не перетирается).
+      if (cfg.grandfather) pins.seed(cfg.grandfather.sessions, { provider: cfg.grandfather.provider, model: cfg.grandfather.model, why: 'grandfathered' }, now)
+      const choose = () => cfg.fixed
+        ? { provider: cfg.fixed.provider, model: cfg.fixed.model, why: 'fixed' }
+        : chooseProvider(membersFromUnified(doc ?? {}, cfg.members), { nowMs: now, seed: session ?? '', ratesByProvider: poolRates(cfg.members.map(m => m.provider), now) })
+      const r = pins.resolve(session, choose, now, cfg.pinTtlMs)
       if (!r) return Response.json({ enabled: true, provider: null, reason: 'ни один провайдер пула не годен (исчерпан, не измерен или у стены)' })
       return Response.json({ enabled: true, provider: r.provider, model: r.model, pinned: r.pinned, why: r.why })
     },

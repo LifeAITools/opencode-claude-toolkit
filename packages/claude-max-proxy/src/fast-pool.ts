@@ -104,10 +104,26 @@ export class FastPoolPins {
     } catch { /* битый файл — начинаем пустыми, служба не падает */ }
   }
 
-  resolve(sessionId: string | null, choose: () => PoolPick | null, nowMs: number): ResolvedPick | null {
+  /**
+   * Записать закрепление ЖИВЫМ сессиям, у которых его нет (слово фаундера 12.12, TG 106732: имя роли одно, а при смене
+   * модели живые остаются на прежней и не платят холодную запись; новые рождаются уже на новой). Чужое не перетирает.
+   * Возвращает, сколько закреплений добавлено.
+   */
+  seed(sessionIds: string[], pick: PoolPick, nowMs: number): number {
+    let added = 0
+    for (const id of new Set(sessionIds)) {
+      if (!id || this.pins.has(id)) continue
+      this.pins.set(id, { provider: pick.provider, model: pick.model, why: pick.why, at: nowMs })
+      added++
+    }
+    if (added > 0) this.persist()
+    return added
+  }
+
+  resolve(sessionId: string | null, choose: () => PoolPick | null, nowMs: number, ttlMs: number = POOL_PIN_TTL_MS): ResolvedPick | null {
     if (sessionId) {
       const p = this.pins.get(sessionId)
-      if (p && nowMs - p.at < POOL_PIN_TTL_MS) return { provider: p.provider, model: p.model, why: 'pin', pinned: true }
+      if (p && nowMs - p.at < ttlMs) return { provider: p.provider, model: p.model, why: 'pin', pinned: true }
       if (p) this.pins.delete(sessionId)
     }
     const picked = choose()

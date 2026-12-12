@@ -332,7 +332,8 @@ describe('transformResponsesSSEToAnthropic', () => {
     )
     const tail = events[events.map(e => e.type).lastIndexOf('message_delta')]
     expect(tail.usage.cache_read_input_tokens).toBe(2531)
-    expect(tail.usage.input_tokens).toBe(2616)
+    // Anthropic semantics: input_tokens is the FRESH part; cache reads are reported apart (OpenAI counts them inside input).
+    expect(tail.usage.input_tokens).toBe(85)
     expect(tail.usage.output_tokens).toBe(100)
   })
 
@@ -367,7 +368,7 @@ describe('transformResponsesSSEToAnthropic', () => {
     )
     const start = events.find(e => e.type === 'message_start')
     expect(start.message.usage.cache_read_input_tokens).toBe(2531)
-    expect(start.message.usage.input_tokens).toBe(2616)
+    expect(start.message.usage.input_tokens).toBe(85)
   })
 })
 
@@ -452,7 +453,7 @@ describe('кэш-чтение из деталей usage', () => {
       onComplete: (u) => { seen = u },
     })
     await out.text()
-    expect(seen).toMatchObject({ input_tokens: 2616, output_tokens: 100, cached_tokens: 2531 })
+    expect(seen).toMatchObject({ input_tokens: 85, output_tokens: 100, cached_tokens: 2531 })
   })
 })
 

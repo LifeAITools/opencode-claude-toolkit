@@ -373,7 +373,8 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     emit({
       level: 'info', kind: EVENT.CODEX_COMPLETE, sessionId, model: body.model,
       stream: body.stream === true, durationMs, effort: effort.effort,
-      inTokens: usage.input_tokens, outTokens: usage.output_tokens, cachedTokens: usage.cached_tokens,
+      // The client usage is Anthropic-shaped (fresh input + cache reads apart); the journal keeps the TOTAL input.
+      inTokens: usage.input_tokens + usage.cached_tokens, outTokens: usage.output_tokens, cachedTokens: usage.cached_tokens,
       reasoningTokens: final?.usage?.output_tokens_details?.reasoning_tokens ?? null,
       effortEcho: final?.reasoning?.effort ?? null,
       droppedReasoning,

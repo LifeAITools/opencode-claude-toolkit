@@ -311,6 +311,34 @@ export interface MessagesResponse {
   usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number }
 }
 
+/**
+ * OpenAI usage counts `input_tokens` as the WHOLE input (cached tokens are a SUBSET of it), while Anthropic
+ * counts `input_tokens` as the FRESH part and reports cache reads separately. Passing OpenAI's number straight
+ * into Anthropic's field double-counts the cache: a consumer that adds input + cache_read sees roughly twice the
+ * real input, and a "hit %" of cache_read/(input + cache_read) lands near 50% when the cache is warm (measured
+ * 12.12.2026: an agent with 147 841 total / 144 640 cached showed 50% instead of 98%; its context budget was
+ * computed against a doubled figure too). One conversion, both paths.
+ */
+export function toAnthropicUsage(u: {
+  input_tokens?: number
+  output_tokens?: number
+  input_tokens_details?: { cached_tokens?: number }
+} | undefined): { input_tokens: number; output_tokens: number; cached_tokens: number; fresh_input_tokens: number } {
+  const total = typeof u?.input_tokens === 'number' && Number.isFinite(u.input_tokens) ? u.input_tokens : 0
+  const rawCached = u?.input_tokens_details?.cached_tokens
+  const cached = typeof rawCached === 'number' && Number.isFinite(rawCached) && rawCached > 0 ? Math.floor(rawCached) : 0
+  const fresh = Math.max(0, total - cached)
+  return { input_tokens: fresh, output_tokens: typeof u?.output_tokens === 'number' ? u.output_tokens : 0, cached_tokens: cached, fresh_input_tokens: fresh }
+}
+
+export function anthropicStopReason(res: { status?: string; incomplete_details?: { reason?: string }; output?: ResponsesOutputItem[] }): 'end_turn' | 'tool_use' | 'max_tokens' {
+  const hasTool = (res.output ?? []).some(i => i.type === 'function_call')
+  if (hasTool) return 'tool_use'
+  if (res.status === 'incomplete' && res.incomplete_details?.reason === 'max_output_tokens') return 'max_tokens'
+  if (res.status === 'incomplete') return 'max_tokens'
+  return 'end_turn'
+}
+
 export interface FromResponsesResult {
   message: MessagesResponse
   /** Encrypted reasoning items seen and dropped (billable output, invisible answer). */
@@ -344,16 +372,12 @@ export function translateFromResponsesObject(res: ResponsesObject): FromResponse
     }
   }
 
-  let stop_reason: MessagesResponse['stop_reason'] = 'end_turn'
-  if (sawFunctionCall) stop_reason = 'tool_use'
-  else if (res.status === 'incomplete' && res.incomplete_details?.reason === 'max_output_tokens') {
-    stop_reason = 'max_tokens'
-  }
+  const stop_reason: MessagesResponse['stop_reason'] = anthropicStopReason(res)
 
   // Кэш-чтение — в нативное поле Anthropic, а не только в событие: потребитель
   // считает честно без знания диалекта шлюза. Нет деталей — ноль, а не null.
-  const rawCached = res.usage?.input_tokens_details?.cached_tokens
-  const cachedTokens = typeof rawCached === 'number' && Number.isFinite(rawCached) && rawCached > 0 ? Math.floor(rawCached) : 0
+  const u = toAnthropicUsage(res.usage)
+  const cachedTokens = u.cached_tokens
 
   return {
     message: {
@@ -364,8 +388,8 @@ export function translateFromResponsesObject(res: ResponsesObject): FromResponse
       content,
       stop_reason,
       usage: {
-        input_tokens: res.usage?.input_tokens ?? 0,
-        output_tokens: res.usage?.output_tokens ?? 0,
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
         // 🔴 ВСЕГДА, ВКЛЮЧАЯ НОЛЬ (замер 23.10 по просьбе владельца tixi-cold). Прежнее правило
         // «нет кэша — нет поля» заставляло потребителя читать ОТСУТСТВИЕ как «провайдер кэш не
         // измеряет», и его прибор честно писал `[CACHE_UNMEASURED]`, пока кэш читался на 94%.
@@ -423,6 +447,7 @@ export async function transformResponsesSSEToAnthropic(
   let started = false
   let sawToolBlock = false
   let usage = { input_tokens: 0, output_tokens: 0, cached_tokens: 0 }
+  let finalStop: 'end_turn' | 'tool_use' | 'max_tokens' | null = null
   const t0 = Date.now()
 
   const out = new ReadableStream<Uint8Array>({
@@ -438,14 +463,17 @@ export async function transformResponsesSSEToAnthropic(
       // it only at the END (measured 2026-10-14), so `message_delta` carries it — but reading every
       // event costs nothing and can never miss a late one.
       const captureUsage = (ev: any) => {
+        const raw = ev?.response ?? ev
         const u = ev?.response?.usage ?? ev?.usage
-        if (!u) return
-        const c = u.input_tokens_details?.cached_tokens
-        usage = {
-          input_tokens: u.input_tokens ?? 0,
-          output_tokens: u.output_tokens ?? 0,
-          cached_tokens: typeof c === 'number' && Number.isFinite(c) && c > 0 ? Math.floor(c) : 0,
+        // A terminal event says HOW the turn ended; content-only events say nothing about it (leave finalStop null
+        // and let the accumulated tool-block evidence decide).
+        if (typeof raw?.status === 'string') {
+          const hasFc = Array.isArray(raw?.output) && raw.output.some((i: any) => i?.type === 'function_call')
+          finalStop = raw.status === 'incomplete' ? 'max_tokens' : (hasFc ? 'tool_use' : 'end_turn')
         }
+        if (!u) return
+        const converted = toAnthropicUsage(u)
+        usage = { input_tokens: converted.input_tokens, output_tokens: converted.output_tokens, cached_tokens: converted.cached_tokens }
       }
       const ensureStart = () => {
         if (started) return
@@ -529,7 +557,7 @@ export async function transformResponsesSSEToAnthropic(
         items.clear()
         send({
           type: 'message_delta',
-          delta: { stop_reason: sawToolBlock ? 'tool_use' : 'end_turn', stop_sequence: null },
+          delta: { stop_reason: finalStop ?? (sawToolBlock ? 'tool_use' : 'end_turn'), stop_sequence: null },
           // 🔴 THE FINAL COUNT CARRIES input + CACHE, not only output. Our gateway reveals usage only at
           // `response.completed` — AFTER `message_start` must already have gone out — so `message_start`
           // cannot carry the cache count, and THIS event is the only place it can reach a consumer that

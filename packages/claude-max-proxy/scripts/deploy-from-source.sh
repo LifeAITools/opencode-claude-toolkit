@@ -453,7 +453,7 @@ Environment=CATALOG_AVAILABILITY_MACHINE=pop-os
 Environment=CATALOG_AVAILABILITY_MODELS_URL=http://127.0.0.1:4000/v1/models
 Environment=CATALOG_AVAILABILITY_MODELS_KEY_FILE=%h/.local/share/claude-max-proxy/secrets/catalog-sync-read.local.key
 Environment=CATALOG_AVAILABILITY_HARNESS=opencode
-Environment=CATALOG_AVAILABILITY_MODEL_PREFIX=deepseek-v4.1-flash-go,muse-spark,deepseek-v4.1-flash-od,deepseek-v4.1-flash-eco-od,glm-5.4,glm-5.3,gpt-6.3-astra,gpt-6.2-sol,gpt-6.1-terra,gpt-6-luna,lat-fast,lat-standard,lat-ultra,lat-guru,lat-fast-luna,lat-fast-haiku
+Environment=CATALOG_AVAILABILITY_MODEL_PREFIX=deepseek-v4.1-flash-go,muse-spark,deepseek-v4.1-flash-od,deepseek-v4.1-flash-eco-od,glm-5.4,glm-5.3,gpt-6.3-astra,gpt-6.2-sol,gpt-6.1-terra,gpt-6-luna,lat-fast,lat-standard,lat-ultra,lat-guru,lat-fast-luna,lat-fast-haiku,lat-standard-sonnet
 Environment=CATALOG_AVAILABILITY_MODEL_NAMESPACE=kiberos-go/
 Environment=CATALOG_AVAILABILITY_FLEET_READ=true
 ExecStart=$HOME/.bun/bin/bun $INSTALLED/src/catalog-availability-cli.ts

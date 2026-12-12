@@ -277,7 +277,8 @@ describe('codex door: request path', () => {
     const message = await res.json()
     expect(message.content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'get_weather', input: { city: 'Paris' } }])
     expect(message.stop_reason).toBe('tool_use')
-    expect(message.usage).toEqual({ input_tokens: 120, output_tokens: 40, cache_read_input_tokens: 100 })
+    // Anthropic semantics: 120 total input minus 100 cache reads = 20 fresh.
+    expect(message.usage).toEqual({ input_tokens: 20, output_tokens: 40, cache_read_input_tokens: 100 })
     expect(events.find(e => e.kind === 'CODEX_COMPLETE')).toMatchObject({ stream: false, effortEcho: 'low' })
   })
 

@@ -314,10 +314,17 @@ export function chooseNonWalledFallback(input: {
   const braked = (orgId: string): boolean => input.brakedNow?.(orgId) === true
   const wallOnly = (orgId: string): boolean =>
     windowIsWalled(readings.get(orgId), nowMs) || input.holdsNewTurns?.(orgId) === true || input.isWalled?.(orgId) === true
-  const activeWalled = wallOnly(activeOrg)
+  // An organization whose subscription sign-in the provider disabled (`needsRelogin`) cannot serve a newborn
+  // turn at all: measured 12.12.2026 — new sessions were held on oeliseva (35140078), every first call answered
+  // 403 `oauth_not_allowed_for_organization`, and Sonnet became unreachable through the whole proxy. That is the
+  // provider's own refusal, i.e. a wall by the same definition the status fact carries; the live organizations
+  // behind it must take the newborn session instead.
+  const activeNeedsRelogin = candidates.find(c => c.orgId === activeOrg)?.needsRelogin === true
+  const activeWalled = wallOnly(activeOrg) || activeNeedsRelogin
   if (!activeWalled && !braked(activeOrg)) {
     return { orgId: null, reason: `активная ${activeOrg.slice(0, 8)} не в стене — прежнее поведение` }
   }
+
   const sev = (orgId: string): number | null => {
     const v = input.brakeSeverity?.(orgId)
     return typeof v === 'number' && Number.isFinite(v) ? v : null

@@ -596,6 +596,14 @@ describe('запасной выбор: сравнивать не с чем — �
     ['org-free', { orgId: 'org-free', measuredAt: at, windows: [{ name: '5h', util: 0.2, resetAt: at + H }, { name: 'week', util: freeWeek, resetAt: at + 6 * 24 * H }] }],
   ])
 
+  // 12.12.2026: активная организация отключила вход по подписке (needsRelogin) — это отказ поставщика,
+  // то есть стена: первая же сессия получала 403, и Sonnet становился недоступен всему прокси.
+  test('активная не принимает вход по подписке — новая сессия уходит на живую', () => {
+    const candRelogin = [ { orgId: 'org-active', needsRelogin: true, tokenAlive: true }, alive('org-free') ]
+    const r = chooseNonWalledFallback({ candidates: candRelogin, readings: mk(0.1, 0.1), activeOrg: 'org-active', nowMs: NOW, seed: 's1' })
+    expect(r.orgId).toBe('org-free')
+  })
+
   test('активная в стене (неделя 100%) — уходим на живую, хотя замер старый', () => {
     const r = chooseNonWalledFallback({ candidates: cand, readings: mk(1.0, 0.1), activeOrg: 'org-active', nowMs: NOW, seed: 's1' })
     expect(r.orgId).toBe('org-free')

@@ -127,17 +127,17 @@ describe('membersFromUnified: участники пула из общей кар
   })
 })
 
-import { parsePoolConfig } from './modules/fast-pool-door.js'
+import { parsePoolConfig, parseRoleConfig } from './modules/fast-pool-door.js'
 describe('parsePoolConfig: файл ~/.claude/fast-pool.json', () => {
   test('выключено по умолчанию: пустое, без enabled:true или без участников', () => {
     expect(parsePoolConfig({}).enabled).toBe(false)
-    expect(parsePoolConfig({ enabled: true, members: [] }).enabled).toBe(false)
-    expect(parsePoolConfig({ enabled: false, members: [{ provider: 'zai', model: 'm' }] }).enabled).toBe(false)
+    expect(parsePoolConfig({ enabled: true, roles: {} }).enabled).toBe(false)
+    expect(parsePoolConfig({ enabled: false, roles: { 'lat-fast': { members: [{ provider: 'zai', model: 'm' }] } } }).enabled).toBe(false)
   })
   test('включено только при enabled:true и хотя бы одном валидном участнике; мусор отбрасывается', () => {
-    const c = parsePoolConfig({ enabled: true, members: [{ provider: 'zai', model: 'glm-5.3-flash' }, { provider: '', model: 'x' }, null, { provider: 'a' }] })
+    const c = parsePoolConfig({ enabled: true, roles: { 'lat-fast': { members: [{ provider: 'zai', model: 'glm-5.3-flash' }, { provider: '', model: 'x' }, null, { provider: 'a' }] } } })
     expect(c.enabled).toBe(true)
-    expect(c.members).toEqual([{ provider: 'zai', model: 'glm-5.3-flash' }])
+    expect(c.roles['lat-fast'].members).toEqual([{ provider: 'zai', model: 'glm-5.3-flash' }])
   })
 })
 
@@ -228,22 +228,23 @@ describe('FastPoolPins.seed + срок закрепления: живые ост
   })
 })
 
-describe('parsePoolConfig: fixed и grandfather', () => {
-  test('fixed включает пул без списка участников и без проверки квоты', () => {
-    const c = parsePoolConfig({ enabled: true, fixed: { provider: 'anthropic', model: 'claude-sonnet-5-5' } })
+describe('parsePoolConfig: роли, fixed и grandfather', () => {
+  test('fixed включает роль без списка участников и без проверки квоты', () => {
+    const c = parsePoolConfig({ enabled: true, roles: { 'lat-standard': { fixed: { provider: 'codex', model: 'gpt-6.2-sol' } } } })
     expect(c.enabled).toBe(true)
-    expect(c.fixed).toEqual({ provider: 'anthropic', model: 'claude-sonnet-5-5' })
+    expect(c.roles['lat-standard'].fixed).toEqual({ provider: 'codex', model: 'gpt-6.2-sol' })
   })
-  test('fixed без модели — мусор: пул выключен', () => {
-    expect(parsePoolConfig({ enabled: true, fixed: { provider: 'anthropic' } }).enabled).toBe(false)
+  test('fixed без модели — мусор: роль не годится, пул выключен', () => {
+    const c = parsePoolConfig({ enabled: true, roles: { 'lat-ultra': { fixed: { provider: 'codex' } } } })
+    expect(c.enabled).toBe(false)
   })
   test('grandfather: список сессий и модель, мусор в списке отбрасывается; срок в сутках → мс', () => {
-    const c = parsePoolConfig({ enabled: true, pinTtlDays: 7, fixed: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
-      grandfather: { provider: 'anthropic', model: 'claude-haiku-5-5', sessions: ['a', '', 5, 'b'] } })
-    expect(c.grandfather).toEqual({ provider: 'anthropic', model: 'claude-haiku-5-5', sessions: ['a', 'b'] })
-    expect(c.pinTtlMs).toBe(7 * 24 * 3_600_000)
+    const rc = parseRoleConfig({ pinTtlDays: 7, fixed: { provider: 'codex', model: 'gpt-6.3-astra' },
+      grandfather: { provider: 'anthropic', model: 'claude-opus-5-5', sessions: ['a', '', 5, 'b'] } })
+    expect(rc.grandfather).toEqual({ provider: 'anthropic', model: 'claude-opus-5-5', sessions: ['a', 'b'] })
+    expect(rc.pinTtlMs).toBe(7 * 24 * 3_600_000)
   })
   test('срок по умолчанию не задан (остаётся 12 ч)', () => {
-    expect(parsePoolConfig({ enabled: true, members: [{ provider: 'zai', model: 'm' }] }).pinTtlMs).toBeUndefined()
+    expect(parseRoleConfig({ members: [{ provider: 'zai', model: 'm' }] }).pinTtlMs).toBeUndefined()
   })
 })

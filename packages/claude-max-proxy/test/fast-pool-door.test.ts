@@ -1,0 +1,96 @@
+/**
+ * Tests: role pool door (/pool/role) — assignment of ANY model to a lat role, per machine (12.12.2026).
+ *
+ * Covers: the roles file shape, pins keyed by role+session (one session can hold two role models),
+ * grandfather seeding of live sessions of the OLD model (founder TG 106828: no cold rewrite on a switch),
+ * and the refuse-to-guess cases (unknown role / pool off).
+ */
+
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'fs'
+import { join } from 'path'
+import { tmpdir } from 'os'
+import { createFastPoolDoorModule, importLegacyPins, parsePoolConfig, parseRoleConfig, pinKey, _setPoolPathsForTest } from '../src/modules/fast-pool-door.js'
+import { FastPoolPins } from '../src/fast-pool.js'
+
+let dir: string
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'pool-door-')) })
+afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+const cfgFile = (obj: unknown) => { const p = join(dir, 'pool.json'); writeFileSync(p, JSON.stringify(obj)); return p }
+const get = async (pins: string, query: string) => {
+  const mod = createFastPoolDoorModule()
+  const route = mod.routes.find(r => r.path === '/pool/role')!
+  const res = await route.handler(new Request('http://x/pool/role?' + query), { requestIP: () => null } as any)
+  return res.json() as Promise<any>
+}
+
+describe('roles config', () => {
+  test('enabled requires the flag AND at least one usable role', () => {
+    expect(parsePoolConfig({ roles: { 'lat-fast': { fixed: { provider: 'a', model: 'm' } } } }).enabled).toBe(false)
+    expect(parsePoolConfig({ enabled: true, roles: {} }).enabled).toBe(false)
+    expect(parsePoolConfig({ enabled: true, roles: { 'lat-fast': {} } }).enabled).toBe(false)
+    const ok = parsePoolConfig({ enabled: true, roles: { 'lat-standard': { fixed: { provider: 'codex', model: 'gpt-6.2-sol' } } } })
+    expect(ok.enabled).toBe(true)
+    expect(ok.roles['lat-standard'].fixed).toEqual({ provider: 'codex', model: 'gpt-6.2-sol' })
+  })
+  test('members/grandfather/ttl parse as before (one role at a time)', () => {
+    const rc = parseRoleConfig({ members: [{ provider: 'open-design', model: 'deepseek-v4.1-flash-eco-od', maxShare: 0.5 }, { provider: 'zai' }], grandfather: { provider: 'anthropic', model: 'claude-haiku-5-5', sessions: ['s1', '', 3] }, pinTtlDays: 7 })
+    expect(rc.members).toEqual([{ provider: 'open-design', model: 'deepseek-v4.1-flash-eco-od', maxShare: 0.5 }])
+    expect(rc.grandfather).toEqual({ provider: 'anthropic', model: 'claude-haiku-5-5', sessions: ['s1'] })
+    expect(rc.pinTtlMs).toBe(7 * 24 * 3_600_000)
+    expect(parseRoleConfig({ pinTtlDays: 40 }).pinTtlMs).toBeUndefined()
+  })
+})
+
+describe('pins keyed by role + session', () => {
+  test('pinKey separates roles of one session', () => { expect(pinKey('lat-fast', 's')).toBe('lat-fast:s') })
+  test('legacy single-role store migrates once, keeping its timestamps', () => {
+    const legacy = join(dir, 'fast-pool-pins.json')
+    writeFileSync(legacy, JSON.stringify({ version: 1, pins: { s1: { provider: 'anthropic', model: 'claude-haiku-5-5', why: 'grandfathered', at: 1000 } } }))
+    const pins = new FastPoolPins(join(dir, 'role-pool-pins.json'))
+    expect(importLegacyPins(pins, join(dir, 'role-pool-pins.json'), legacy)).toBe(1)
+    const doc = JSON.parse(readFileSync(join(dir, 'role-pool-pins.json'), 'utf8'))
+    expect(doc.pins['lat-fast:s1']).toMatchObject({ model: 'claude-haiku-5-5', at: 1000 })
+    expect(importLegacyPins(pins, join(dir, 'role-pool-pins.json'), legacy)).toBe(0)
+  })
+})
+
+describe('door answer', () => {
+  test('new session of a role gets the assigned model once and then stays pinned to it', async () => {
+    const cfg = cfgFile({ enabled: true, roles: { 'lat-standard': { fixed: { provider: 'codex', model: 'gpt-6.2-sol' } } } })
+    _setPoolPathsForTest(cfg, join(dir, 'pins.json'))
+    expect(await get(join(dir, 'pins.json'), 'role=lat-standard&session=new1')).toMatchObject({ enabled: true, role: 'lat-standard', model: 'gpt-6.2-sol', pinned: false })
+    _setPoolPathsForTest(cfg, join(dir, 'pins.json'))
+    expect(await get(join(dir, 'pins.json'), 'role=lat-standard&session=new1')).toMatchObject({ model: 'gpt-6.2-sol', pinned: true, why: 'pin' })
+  })
+
+  test('a live session of the OLD model is grandfathered: it keeps its model, a newborn gets the new one', async () => {
+    const cfg = cfgFile({ enabled: true, roles: { 'lat-standard': {
+      fixed: { provider: 'codex', model: 'gpt-6.2-sol' },
+      grandfather: { provider: 'anthropic', model: 'claude-sonnet-5-5', sessions: ['old1'] },
+    } } })
+    _setPoolPathsForTest(cfg, join(dir, 'pins2.json'))
+    expect(await get(join(dir, 'pins2.json'), 'role=lat-standard&session=old1')).toMatchObject({ model: 'claude-sonnet-5-5', pinned: true, why: 'pin' })
+    expect(await get(join(dir, 'pins2.json'), 'role=lat-standard&session=new2')).toMatchObject({ model: 'gpt-6.2-sol' })
+  })
+
+  test('one session under two roles keeps two different models', async () => {
+    const cfg = cfgFile({ enabled: true, roles: {
+      'lat-standard': { fixed: { provider: 'codex', model: 'gpt-6.2-sol' } },
+      'lat-ultra': { fixed: { provider: 'codex', model: 'gpt-6.3-astra' } },
+    } })
+    _setPoolPathsForTest(cfg, join(dir, 'pins3.json'))
+    expect((await get(join(dir, 'pins3.json'), 'role=lat-standard&session=same')).model).toBe('gpt-6.2-sol')
+    expect((await get(join(dir, 'pins3.json'), 'role=lat-ultra&session=same')).model).toBe('gpt-6.3-astra')
+    expect((await get(join(dir, 'pins3.json'), 'role=lat-ultra&session=same')).model).toBe('gpt-6.3-astra')
+  })
+
+  test('unknown role and a disabled pool say so instead of guessing', async () => {
+    const cfg = cfgFile({ enabled: true, roles: { 'lat-fast': { fixed: { provider: 'anthropic', model: 'claude-sonnet-5-5' } } } })
+    _setPoolPathsForTest(cfg, join(dir, 'pins4.json'))
+    expect(await get(join(dir, 'pins4.json'), 'role=lat-guru&session=s')).toMatchObject({ enabled: false, role: 'lat-guru' })
+    _setPoolPathsForTest(cfgFile({ enabled: false, roles: {} }), join(dir, 'pins5.json'))
+    expect(await get(join(dir, 'pins5.json'), 'role=lat-fast&session=s')).toMatchObject({ enabled: false })
+  })
+})

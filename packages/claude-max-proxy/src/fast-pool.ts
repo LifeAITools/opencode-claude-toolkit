@@ -120,6 +120,18 @@ export class FastPoolPins {
     return added
   }
 
+  /** Принять готовые закрепления с их исходным временем (перенос из прежнего хранилища); чужое не перетирает. */
+  adopt(entries: Record<string, { provider: string; model: string; why?: string; at: number }>): number {
+    let added = 0
+    for (const [k, v] of Object.entries(entries)) {
+      if (!k || !v || typeof v.provider !== 'string' || typeof v.model !== 'string' || typeof v.at !== 'number' || this.pins.has(k)) continue
+      this.pins.set(k, { provider: v.provider, model: v.model, why: v.why ?? 'pin', at: v.at })
+      added++
+    }
+    if (added > 0) this.persist()
+    return added
+  }
+
   resolve(sessionId: string | null, choose: () => PoolPick | null, nowMs: number, ttlMs: number = POOL_PIN_TTL_MS): ResolvedPick | null {
     if (sessionId) {
       const p = this.pins.get(sessionId)

@@ -1,15 +1,23 @@
 /**
- * Дверь пула быстрой роли: GET /pool/fast?session=<id> (путь вне /admin: контрольная плоскость закрыта для контейнера; здесь только чтение выбора) (12.12.2026, слово фаундера TG 106357/106361).
+ * Дверь ролей: GET /pool/role?role=<имя>&session=<id> (путь вне /admin: контрольная плоскость закрыта для контейнера; здесь только чтение выбора) (12.12.2026, слово фаундера TG 106357/106361, обобщено на все роли TG 106824/106828).
  *
- * Хук посредника (LiteLLM, до вызова) видит роль lat-fast и спрашивает здесь: «на какого провайдера сажать эту сессию».
- * Решение принимает ПРОКСИ — у него общая картина квоты и скорость расхода; хук только подставляет имя модели.
- * Выбор один раз на сессию и закрепляется (живую сессию не переселяем: смена модели рвёт кэш).
+ * Хук посредника (LiteLLM, до вызова) видит имя роли (lat-fast, lat-standard, lat-ultra) и спрашивает здесь: «на какую
+ * модель посадить эту сессию». Решение принимает ПРОКСИ — у него общая картина квоты, скорость расхода и записи ролей;
+ * хук только подставляет имя модели. Выбор один раз на сессию и закрепляется (живую сессию не переселяем: смена модели
+ * рвёт кэш). Записи ролей ЛОКАЛЬНЫ ДЛЯ МАШИНЫ (файл ниже), поэтому один общий config.yaml посредника развозит нейтральные
+ * имена ролей на все машины, а за какой моделью стоит роль — решает прокси каждой машины свой.
  *
- * ВЫКЛЮЧЕНО ПО УМОЛЧАНИЮ: без файла ~/.claude/fast-pool.json с "enabled": true дверь отвечает `{enabled:false}`, и хук
- * оставляет роль на прежней модели. Включает человек, словом. Файл перечитывается при изменении, без перезапуска.
- *   { "enabled": true, "members": [
- *       { "provider": "open-design", "model": "deepseek-v4.1-flash-eco-od" },
- *       { "provider": "zai",         "model": "glm-5.3-flash" } ] }
+ * ВЫКЛЮЧЕНО ПО УМОЛЧАНИЯ: без файла ~/.claude/fast-pool.json с "enabled": true дверь отвечает `{enabled:false}`, и хук
+ * оставляет роль на той модели, что стоит у неё в config.yaml. Файл перечитывается при изменении, без перезапуска.
+ *   { "enabled": true, "roles": {
+ *       "lat-fast": { "fixed": { "provider": "anthropic", "model": "claude-sonnet-5-5" },
+ *                     "grandfather": { "provider": "anthropic", "model": "claude-haiku-5-5", "sessions": ["…"] } },
+ *       "lat-standard": { "members": [ { "provider": "open-design", "model": "deepseek-v4.1-flash-eco-od" } ] } } }
+ *
+ * 🔴 ПРИ СМЕНЕ МОДЕЛИ РОЛИ: `grandfather` перечисляет живые сессии прежней модели — им закрепление записывается при
+ * чтении, и они остаются на прежней (слово фаундера 12.12, TG 106732/106828). Сессии, которых нет ни в закреплениях, ни
+ * в списке, считаются новыми; от холодной перезаписи при переходе на Codex их держит отдельный стоп той двери
+ * (codex-door.ts: разговор с историей, родившийся в другом месте, отклоняется «Cache guard»).
  */
 import { readFileSync, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -19,13 +27,15 @@ import { chooseProvider, FastPoolPins, membersFromUnified, ratesByProviderFromSa
 import { UNIFIED_QUOTA_JSON } from '../quota-unified.js'
 import { CLAUDE_LOCAL } from '../quota-paths.js'
 
-const CONFIG_PATH = process.env.FAST_POOL_CONFIG ?? join(homedir(), '.claude', 'fast-pool.json')
-const PINS_PATH = process.env.FAST_POOL_PINS ?? join(CLAUDE_LOCAL, 'fast-pool-pins.json')
+let CONFIG_PATH = process.env.FAST_POOL_CONFIG ?? join(homedir(), '.claude', 'fast-pool.json')
+/** Ключ закрепления — «роль:сессия»: одна сессия в разных ролях держит разные модели. */
+let PINS_PATH = process.env.ROLE_POOL_PINS ?? join(CLAUDE_LOCAL, 'role-pool-pins.json')
+/** Прежнее хранилище (ключ = сессия, единственная роль lat-fast) — читается один раз для переноса. */
+const LEGACY_PINS_PATH = process.env.FAST_POOL_PINS ?? join(CLAUDE_LOCAL, 'fast-pool-pins.json')
 
 interface FixedModel { provider: string; model: string }
 interface Grandfather extends FixedModel { sessions: string[] }
-export interface PoolConfig {
-  enabled: boolean
+export interface RolePoolConfig {
   members: PoolConfigEntry[]
   /** Одна заданная модель для НОВЫХ сессий без проверки квоты (имя роли одно, модель за ним меняется здесь). */
   fixed?: FixedModel
@@ -34,9 +44,12 @@ export interface PoolConfig {
   /** Срок закрепления, мс (из pinTtlDays). Не задан — 12 часов. */
   pinTtlMs?: number
 }
-let cfgCache: { mtimeMs: number; cfg: PoolConfig } | null = null
+export interface PoolConfig {
+  enabled: boolean
+  roles: Record<string, RolePoolConfig>
+}
 
-export function parsePoolConfig(raw: any): PoolConfig {
+export function parseRoleConfig(raw: any): RolePoolConfig {
   const members = Array.isArray(raw?.members)
     ? raw.members.filter((m: any) => m && typeof m.provider === 'string' && m.provider && typeof m.model === 'string' && m.model)
         .map((m: any) => ({ provider: m.provider, model: m.model, ...(typeof m.maxShare === 'number' && m.maxShare > 0 && m.maxShare <= 1 ? { maxShare: m.maxShare } : {}) }))
@@ -49,27 +62,40 @@ export function parsePoolConfig(raw: any): PoolConfig {
     ? { ...gf, sessions: raw.grandfather.sessions.filter((x: any) => typeof x === 'string' && x) } : undefined
   const pinTtlMs = typeof raw?.pinTtlDays === 'number' && raw.pinTtlDays > 0 && raw.pinTtlDays <= 30 ? raw.pinTtlDays * 24 * 3_600_000 : undefined
   return {
-    enabled: raw?.enabled === true && (members.length > 0 || !!fixed),
     members,
     ...(fixed ? { fixed } : {}), ...(grandfather ? { grandfather } : {}), ...(pinTtlMs ? { pinTtlMs } : {}),
   }
 }
 
+export function parsePoolConfig(raw: any): PoolConfig {
+  const roles: Record<string, RolePoolConfig> = {}
+  const src = raw?.roles
+  if (src && typeof src === 'object') {
+    for (const [name, cfg] of Object.entries<any>(src)) {
+      if (!name || !cfg || typeof cfg !== 'object') continue
+      const parsed = parseRoleConfig(cfg)
+      if (parsed.members.length > 0 || parsed.fixed) roles[name] = parsed
+    }
+  }
+  return { enabled: raw?.enabled === true && Object.keys(roles).length > 0, roles }
+}
+
 function loadConfig(): PoolConfig {
   try {
-    if (!existsSync(CONFIG_PATH)) return { enabled: false, members: [] }
+    if (!existsSync(CONFIG_PATH)) return { enabled: false, roles: {} }
     const m = statSync(CONFIG_PATH).mtimeMs
     if (cfgCache && cfgCache.mtimeMs === m) return cfgCache.cfg
     const cfg = parsePoolConfig(JSON.parse(readFileSync(CONFIG_PATH, 'utf8')))
     cfgCache = { mtimeMs: m, cfg }
     return cfg
-  } catch { return { enabled: false, members: [] } }
+  } catch { return { enabled: false, roles: {} } }
 }
 
 const SAMPLES_PATH = process.env.QUOTA_SAMPLES_PATH ?? join(homedir(), '.claude-local', 'quota-samples.jsonl')
 /** Ряд читается не чаще раза в минуту: производная за минуту не меняется, а читать файл на каждый запрос незачем. */
 const RATES_TTL_MS = 60_000
 let ratesMemo: { at: number; key: string; rates: Map<string, Record<string, number>> } | null = null
+let cfgCache: { mtimeMs: number; cfg: PoolConfig } | null = null
 function poolRates(providers: string[], now: number): Map<string, Record<string, number>> {
   const key = providers.join(',')
   if (ratesMemo && ratesMemo.key === key && now - ratesMemo.at < RATES_TTL_MS) return ratesMemo.rates
@@ -79,27 +105,58 @@ function poolRates(providers: string[], now: number): Map<string, Record<string,
   return rates
 }
 
-const pins = new FastPoolPins(PINS_PATH)
+/** Закрепления: «роль:сессия» → модель. */
+export const pinKey = (role: string, sessionId: string): string => `${role}:${sessionId}`
+
+/**
+ * Разовый перенос закреплений прежнего хранения (ключ = сессия, единственная роль lat-fast) в «роль:сессия»,
+ * с исходным временем. Выполняется, только когда нового файла ещё нет: повторный запуск — пустая операция.
+ */
+export function importLegacyPins(pins: FastPoolPins, newPath: string, legacyPath: string, role = 'lat-fast'): number {
+  if (existsSync(newPath) || !existsSync(legacyPath)) return 0
+  try {
+    const raw = JSON.parse(readFileSync(legacyPath, 'utf8'))
+    const entries: Record<string, { provider: string; model: string; why: string; at: number }> = {}
+    for (const [id, v] of Object.entries<any>(raw?.pins ?? {})) {
+      if (id && typeof v?.provider === 'string' && typeof v?.model === 'string' && typeof v?.at === 'number') entries[pinKey(role, id)] = { provider: v.provider, model: v.model, why: v.why ?? 'pin', at: v.at }
+    }
+    return pins.adopt(entries)
+  } catch { return 0 }
+}
+
+let pins = new FastPoolPins(PINS_PATH)
+importLegacyPins(pins, PINS_PATH, LEGACY_PINS_PATH)
+
+/** Test seam: point the door at a temp config/pins file and forget the read cache (no other writer exists). */
+export function _setPoolPathsForTest(cfgPath: string, pinsPath: string): void {
+  CONFIG_PATH = cfgPath
+  PINS_PATH = pinsPath
+  pins = new FastPoolPins(pinsPath)
+  cfgCache = null
+}
 
 export function createFastPoolDoorModule(): ProxyModule {
   const routes: RouteDefinition[] = [{
     method: 'GET',
-    path: '/pool/fast',
+    path: '/pool/role',
     handler: async (req) => {
+      const url = new URL(req.url)
+      const role = url.searchParams.get('role') ?? ''
+      const session = url.searchParams.get('session')
       const cfg = loadConfig()
-      if (!cfg.enabled) return Response.json({ enabled: false })
-      const session = new URL(req.url).searchParams.get('session')
+      const rc = cfg.enabled ? cfg.roles[role] : undefined
+      if (!rc) return Response.json({ enabled: false, role, reason: cfg.enabled ? 'роль не в пуле' : 'пул выключен' })
       let doc: any = null
       try { doc = JSON.parse(readFileSync(UNIFIED_QUOTA_JSON, 'utf8')) } catch { /* картины нет — выбор вернёт null */ }
       const now = Date.now()
       // Живые сессии прежней модели получают закрепление ДО выбора: так они не станут «новыми» (идемпотентно, чужое не перетирается).
-      if (cfg.grandfather) pins.seed(cfg.grandfather.sessions, { provider: cfg.grandfather.provider, model: cfg.grandfather.model, why: 'grandfathered' }, now)
-      const choose = () => cfg.fixed
-        ? { provider: cfg.fixed.provider, model: cfg.fixed.model, why: 'fixed' }
-        : chooseProvider(membersFromUnified(doc ?? {}, cfg.members), { nowMs: now, seed: session ?? '', ratesByProvider: poolRates(cfg.members.map(m => m.provider), now) })
-      const r = pins.resolve(session, choose, now, cfg.pinTtlMs)
-      if (!r) return Response.json({ enabled: true, provider: null, reason: 'ни один провайдер пула не годен (исчерпан, не измерен или у стены)' })
-      return Response.json({ enabled: true, provider: r.provider, model: r.model, pinned: r.pinned, why: r.why })
+      if (rc.grandfather) pins.seed(rc.grandfather.sessions.map(id => pinKey(role, id)), { provider: rc.grandfather.provider, model: rc.grandfather.model, why: 'grandfathered' }, now)
+      const choose = () => rc.fixed
+        ? { provider: rc.fixed.provider, model: rc.fixed.model, why: 'fixed' }
+        : chooseProvider(membersFromUnified(doc ?? {}, rc.members), { nowMs: now, seed: session ?? '', ratesByProvider: poolRates(rc.members.map(m => m.provider), now) })
+      const r = pins.resolve(session ? pinKey(role, session) : null, choose, now, rc.pinTtlMs)
+      if (!r) return Response.json({ enabled: true, role, provider: null, reason: 'ни один провайдер пула не годен (исчерпан, не измерен или у стены)' })
+      return Response.json({ enabled: true, role, provider: r.provider, model: r.model, pinned: r.pinned, why: r.why })
     },
   }]
   return { name: 'fast-pool-door', routes, init() { /* без состояния, кроме закреплений на диске */ } }

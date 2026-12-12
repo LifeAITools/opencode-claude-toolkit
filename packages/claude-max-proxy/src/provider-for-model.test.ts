@@ -44,3 +44,28 @@ describe('порядок ответа', () => {
     expect(resolveProviderForModel('gpt-6.2-sol', () => ({ provider: null })).via).toBe('name')
   })
 })
+
+describe('имя с префиксом маршрута, как оно лежит в присутствии (launch.model)', () => {
+  const pool = (role: string) => (role === 'lat-standard' ? { provider: 'codex', model: 'gpt-6.2-sol', pinned: true } : role === 'lat-fast' ? { provider: 'open-design', model: 'deepseek-v4.1-flash-eco-od', pinned: false } : null)
+  test('префикс снимается, роль решается пулом, в ответе остаётся ИСХОДНОЕ имя', () => {
+    const r = resolveProviderForModel('kiberos-claude/lat-standard', pool)
+    expect(r).toMatchObject({ name: 'kiberos-claude/lat-standard', provider: 'codex', via: 'pool' })
+    expect(resolveProviderForModel('kiberos-go/lat-fast', pool)).toMatchObject({ provider: 'open-design', via: 'pool' })
+  })
+  test('префикс не называет поставщика: kiberos-claude/gpt-6-luna → codex, kiberos-go/glm-5.3 → zai', () => {
+    expect(resolveProviderForModel('kiberos-claude/gpt-6-luna', () => null)).toMatchObject({ provider: 'codex', via: 'name' })
+    expect(resolveProviderForModel('kiberos-go/glm-5.3', () => null)).toMatchObject({ provider: 'zai', via: 'name' })
+    expect(resolveProviderForModel('kiberos-claude/claude-opus-5-5', () => null)).toMatchObject({ provider: 'anthropic' })
+  })
+  test('два слоя и регистр: opencode:kiberos-go/deepseek-v4.1-flash-eco-od → open-design', () => {
+    expect(resolveProviderForModel('opencode:kiberos-go/deepseek-v4.1-flash-eco-od', () => null).provider).toBe('open-design')
+    expect(resolveProviderForModel('Kiberos-Go/DeepSeek-v4.1-flash-go', () => null).provider).toBe('opencode-go')
+  })
+  test('незнакомый префикс НЕ срезается и не даёт догадки', () => {
+    expect(resolveProviderForModel('чужой-маршрут/lat-standard', pool)).toMatchObject({ provider: null, via: 'unknown' })
+    expect(resolveProviderForModel('kiberos-claude/что-то-новое', () => null)).toMatchObject({ provider: null, via: 'unknown' })
+  })
+  test('префикс без имени и пустая строка — unknown', () => {
+    expect(resolveProviderForModel('kiberos-go/', () => null).provider).toBeNull()
+  })
+})

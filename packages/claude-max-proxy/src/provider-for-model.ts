@@ -29,9 +29,28 @@ export interface ProviderForModel {
 
 export interface PoolAnswer { provider: string | null; model?: string; pinned?: boolean }
 
+/**
+ * Префиксы МАРШРУТА в имени так, как оно лежит у агентов в присутствии (`launch.model`): `kiberos-claude/lat-standard`,
+ * `kiberos-go/glm-5.3`, `opencode:kiberos-go/…`. Это не поставщик, а путь, по которому харнесс ходит к посреднику: за
+ * `kiberos-claude/` бывают и Claude, и GPT, за `kiberos-go/` — и DeepSeek, и роли. Префикс СНИМАЕТСЯ, и решает то, что
+ * осталось. Список закрытый и называется здесь, в одном месте: незнакомый префикс не срезается (имя остаётся как есть и
+ * получает `unknown`, а не догадку). Правило разбора принадлежит этой двери, а не тому, кто её читает.
+ */
+const ROUTE_PREFIXES = ['opencode:', 'dsh:', 'kiberos-claude/', 'kiberos-go/', 'bailian-cli/', 'opencode-go/', 'opencode/'] as const
+
+export function stripRoutePrefix(name: string): string {
+  let n = name.trim()
+  for (let i = 0; i < 3; i++) {                       // opencode:kiberos-go/x — два слоя; больше трёх не бывает
+    const hit = ROUTE_PREFIXES.find(p => n.toLowerCase().startsWith(p))
+    if (!hit) break
+    n = n.slice(hit.length)
+  }
+  return n
+}
+
 /** Имя само называет поставщика только в этих формах. Всё остальное — `null`, не догадка. */
 export function providerFromName(name: string): { provider: string; model: string } | null {
-  const n = name.trim()
+  const n = stripRoutePrefix(name)
   if (/^gpt-6/i.test(n)) return { provider: 'codex', model: n }               // дверь Codex (подписка ChatGPT)
   if (/-eco-od$|-od$/i.test(n)) return { provider: 'open-design', model: n }  // Open Design
   if (/-go$/i.test(n)) return { provider: 'opencode-go', model: n }            // OpenCode Go
@@ -45,7 +64,8 @@ export function providerFromName(name: string): { provider: string; model: strin
  * `ask` — вопрос к пулу про роль (null/undefined = пул выключен или роли в нём нет). Чистая функция: сеть и диск снаружи.
  */
 export function resolveProviderForModel(name: string, ask: (role: string) => PoolAnswer | null | undefined): ProviderForModel {
-  const pooled = ask(name)
+  const bare = stripRoutePrefix(name)
+  const pooled = ask(bare)
   if (pooled && typeof pooled.provider === 'string' && pooled.provider) {
     return { name, provider: pooled.provider, model: pooled.model ?? null, via: 'pool', pinned: pooled.pinned ?? null, cacheLifetime: cacheLifetimeFor(pooled.provider) }
   }

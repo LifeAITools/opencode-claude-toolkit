@@ -392,6 +392,13 @@ export interface SparkSSEOpts {
   messageId: string
   model: string
   /**
+   * Emit `event: <type>` lines before each `data:` line (the real Anthropic API does). Clients that ignore
+   * event names (Claude Code, opencode) are unaffected; strict Anthropic-format adapters (pi-ai, used by dsh)
+   * key on them — measured 12.12.2026: a dsh agent on a Codex-backed role saw "empty answer, 0 tokens" only
+   * because the Codex door streamed bare `data:` lines.
+   */
+  eventNames?: boolean
+  /**
    * Fired EXACTLY ONCE when the stream ends (usage arrives inside
    * response.completed; without it — zeros). The module turns this into
    * SPARK_COMPLETE: without the callback the ceiling metering is blind on
@@ -421,8 +428,9 @@ export async function transformResponsesSSEToAnthropic(
   const out = new ReadableStream<Uint8Array>({
     async start(controller) {
       // Anthropic SSE framing: bare `data:` lines, no `event:` prefix, no [DONE].
-      const send = (obj: unknown) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`))
+      const send = (obj: any) => {
+        const framing = opts.eventNames && obj?.type ? `event: ${obj.type}\n` : ''
+        controller.enqueue(encoder.encode(`${framing}data: ${JSON.stringify(obj)}\n\n`))
       }
       // 🔴 USAGE CAN ARRIVE WITH ANY EVENT, NOT ONLY `response.completed` — read it from EVERY one.
       // A gateway that emits it early (`response.created` / `in_progress`) lets `message_start` carry

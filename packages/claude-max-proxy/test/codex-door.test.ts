@@ -378,3 +378,12 @@ test('readiness names what is missing instead of answering green', () => {
   writeFileSync(join(dir, 'yes.json'), '{}')
   expect(codexDoorReadiness({ codexAuthPath: join(dir, 'yes.json') } as ProxyConfig).configured).toBe(true)
 })
+
+test('codex door streams Anthropic SSE with event: names (strict pi-ai adapters key on them — measured 12.12.2026)', async () => {
+  const { d } = deps()
+  const res = await serveCodexRequest({ model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'hi' }], stream: true }, { sessionId: 'ses_ev' }, d)
+  const text = await res.text()
+  expect(text).toContain('event: message_start\ndata: {"type":"message_start"')
+  expect(text).toContain('event: message_delta\ndata: {"type":"message_delta"')
+  expect(text).toContain('event: message_stop\ndata: {"type":"message_stop"}')
+})

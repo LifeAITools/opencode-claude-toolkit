@@ -396,7 +396,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   }
 
   const messageId = `msg_codex_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
-  return transformResponsesSSEToAnthropic(tapCompleted(upstream, (res) => { final = res }), { messageId, model: body.model, onComplete: meter })
+  return transformResponsesSSEToAnthropic(tapCompleted(upstream, (res) => { final = res }), { messageId, model: body.model, onComplete: meter, eventNames: true })
 }
 
 // ─── Module ───────────────────────────────────────────────────────────────────────────────────────

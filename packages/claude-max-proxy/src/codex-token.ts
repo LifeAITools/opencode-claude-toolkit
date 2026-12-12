@@ -94,6 +94,12 @@ export function isCodexAuthFresh(auth: CodexAuth, nowMs: number, skewMs = CODEX_
   return typeof expSec === 'number' && Number.isFinite(expSec) && nowMs < expSec * 1000 - skewMs
 }
 
+/**
+ * Пауза после НЕУДАЧНОГО принудительного обновления. Ключ обновления у поставщика одноразовый и единственный на весь
+ * флот: повторять попытку каждую секунду значило бы долбить его впустую и тем самым гарантировать вход заново.
+ */
+export const CODEX_FORCE_REFRESH_COOLDOWN_MS = 5 * 60_000
+
 export interface CodexTokenDeps {
   authPath: string
   tokenUrl: string
@@ -106,6 +112,8 @@ export interface CodexTokenDeps {
 
 export class CodexTokenStore {
   private inflight: Promise<CodexAuth> | null = null
+  private forceInflight: Promise<CodexAuth> | null = null
+  private lastForceFailureAt = 0
   private readonly skewMs: number
   private readonly now: () => number
   private readonly fetchImpl: typeof fetch
@@ -138,9 +146,42 @@ export class CodexTokenStore {
     return this.inflight
   }
 
-  private async refresh(): Promise<CodexAuth> {
+  /**
+   * ПОСТАВЩИК ОТОЗВАЛ КЛЮЧ, ПОКА ПО КАЛЕНДАРЮ ОН ЕЩЁ ЖИВОЙ (12.12.2026, смена плана ChatGPT: 103 отказа за полчаса,
+   * 401 «token_expired» при сроке до 22.12). `get()` верит только календарю, поэтому такой ключ дверь слала бы до
+   * конца срока. Образец — `handleOrg401` у Anthropic (force-on-401): сначала перечитать диск — если там уже ДРУГОЙ
+   * ключ (обновил сосед), взять его и не тратить одноразовый ключ обновления; иначе обновить ОДИН раз.
+   *
+   * Параллельные отказы делят одно обновление. После неудачи — пауза (CODEX_FORCE_REFRESH_COOLDOWN_MS): повтор
+   * сразу ничего не даёт, а ключ одноразовый. Вход человеком (device code) этим не заменяется: если ключ
+   * обновления тоже отозван, будет `CodexAuthError('refresh_failed')`.
+   */
+  async forceRefresh(failedAccessToken: string): Promise<CodexAuth> {
+    const current = this.read()
+    if (current.accessToken !== failedAccessToken) return current        // сосед уже обновил: берём его, ничего не тратим
+    if (this.forceInflight) return this.forceInflight
+    if (this.lastForceFailureAt && this.now() - this.lastForceFailureAt < CODEX_FORCE_REFRESH_COOLDOWN_MS) {
+      throw new CodexAuthError(
+        'Codex token was rejected by the provider and a forced refresh failed moments ago — cooldown, sign the door in again if it persists',
+        'refresh_failed',
+      )
+    }
+    this.forceInflight = this.refreshForced().finally(() => { this.forceInflight = null })
+    return this.forceInflight
+  }
+
+  private async refreshForced(): Promise<CodexAuth> {
+    try {
+      return await this.refresh(true)
+    } catch (err) {
+      this.lastForceFailureAt = this.now()
+      throw err
+    }
+  }
+
+  private async refresh(force = false): Promise<CodexAuth> {
     const auth = this.read()
-    if (isCodexAuthFresh(auth, this.now(), this.skewMs)) return auth
+    if (!force && isCodexAuthFresh(auth, this.now(), this.skewMs)) return auth
     if (!auth.refreshToken) {
       throw new CodexAuthError('Codex access token expired and the auth file carries no refresh_token — sign the door in again', 'refresh_failed')
     }

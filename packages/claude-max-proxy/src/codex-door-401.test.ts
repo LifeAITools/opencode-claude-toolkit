@@ -1,0 +1,84 @@
+/**
+ * Дверь Codex, когда поставщик отзывает ключ раньше календарного срока (12.12.2026, смена плана ChatGPT: 103 отказа
+ * за полчаса). Проверяется САМА ДВЕРЬ с поддельным поставщиком, без сети: сколько раз она обновила ключ и сколько
+ * раз повторила запрос. Главное — не тратить одноразовый ключ обновления зря.
+ */
+import { describe, expect, test } from 'bun:test'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { CodexAuthError } from './codex-token'
+import { serveCodexRequest, type CodexDeps } from './modules/codex-door'
+
+const auth = (token: string) => ({ accessToken: token, refreshToken: 'r', idToken: 'i', expiresAt: 9e9, accountId: 'acc-1', email: 'a@x' }) as any
+const SSE_OK = [
+  'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n',
+  'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"type":"message","id":"m1","role":"assistant","content":[]},"output_index":0}\n\n',
+  'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok","output_index":0,"content_index":0,"item_id":"m1"}\n\n',
+  'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}}\n\n',
+].join('')
+const expired = () => new Response(JSON.stringify({ error: { message: 'Your authentication token has expired. Please try refreshing it.', code: 'token_expired' }, status: 401 }), { status: 401 })
+const ok = () => new Response(SSE_OK, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+
+function setup(responses: Array<() => Response>, forceRefresh: (failed: string) => Promise<any>) {
+  const events: any[] = []; const seenAuth: string[] = []; const seenAccount: string[] = []
+  let call = 0
+  const deps: CodexDeps = {
+    config: { codexUpstreamUrl: 'https://up.test', codexOauthTokenUrl: 'x', codexOauthClientId: 'c', codexOriginator: 'o', codexUserAgent: 'u', codexDefaultEffort: 'medium' as any, codexMaxConcurrent: 8, goRewriteGuardMarker: '[%x%]' },
+    models: ['gpt-6.2-sol'],
+    emit: (e) => events.push(e),
+    tokens: { get: async () => auth('old-token'), forceRefresh } as any,
+    births: { has: () => true, add: () => {} },
+    quotaPath: join(mkdtempSync(join(tmpdir(), 'cq-')), 'q.json'),
+    usageLedgerDir: mkdtempSync(join(tmpdir(), 'cu-')),
+    fetchImpl: (async (_u: any, init: any) => { seenAuth.push(init.headers.authorization); seenAccount.push(init.headers['chatgpt-account-id']); return responses[Math.min(call++, responses.length - 1)]!() }) as any,
+  }
+  return { deps, events, seenAuth, seenAccount }
+}
+const body = { model: 'gpt-6.2-sol', max_tokens: 50, stream: true, messages: [{ role: 'user', content: 'hi' }] } as any
+
+describe('дверь Codex: 401 token_expired', () => {
+  test('обновляет ключ ОДИН раз и повторяет запрос с НОВЫМ ключом и новым аккаунтом', async () => {
+    let refreshed = 0
+    const s = setup([expired, ok], async (failed) => { refreshed++; expect(failed).toBe('old-token'); return { ...auth('new-token'), accountId: 'acc-NEW' } })
+    const r = await serveCodexRequest(body, { sessionId: 's1' }, s.deps)
+    expect(r.status).toBe(200)
+    expect(refreshed).toBe(1)
+    expect(s.seenAuth).toEqual(['Bearer old-token', 'Bearer new-token'])
+    expect(s.seenAccount).toEqual(['acc-1', 'acc-NEW'])
+    expect(s.events.some(e => e.kind === 'CODEX_TOKEN_REFRESHED')).toBe(true)
+  })
+
+  test('обычный 401 с другим текстом ключ НЕ обновляет (иначе чужая ошибка сожжёт одноразовый ключ)', async () => {
+    let refreshed = 0
+    const s = setup([() => new Response(JSON.stringify({ error: { message: 'Unauthorized: bad account header' } }), { status: 401 })], async () => { refreshed++; return auth('x') })
+    const r = await serveCodexRequest(body, { sessionId: 's1' }, s.deps)
+    expect(r.status).toBe(401)
+    expect(refreshed).toBe(0)
+    expect(s.seenAuth).toHaveLength(1)
+  })
+
+  test('обновить не вышло: вызывающий получает ОТКАЗ поставщика как есть, один запрос, понятное событие', async () => {
+    const s = setup([expired], async () => { throw new CodexAuthError('refresh failed', 'refresh_failed', 400) })
+    const r = await serveCodexRequest(body, { sessionId: 's1' }, s.deps)
+    expect(r.status).toBe(401)
+    expect(s.seenAuth).toHaveLength(1)                         // повторять запрос с тем же ключом нет смысла
+    expect(s.events.some(e => e.kind === 'CODEX_TOKEN_FAILED')).toBe(true)
+  })
+
+  test('после обновления поставщик всё равно отказал: повтор ОДИН, не цикл', async () => {
+    let refreshed = 0
+    const s = setup([expired, expired, expired], async () => { refreshed++; return auth('new-token') })
+    const r = await serveCodexRequest(body, { sessionId: 's1' }, s.deps)
+    expect(r.status).toBe(401)
+    expect(refreshed).toBe(1)
+    expect(s.seenAuth).toHaveLength(2)
+  })
+
+  test('исправный поставщик: ключ не трогается', async () => {
+    let refreshed = 0
+    const s = setup([ok], async () => { refreshed++; return auth('x') })
+    expect((await serveCodexRequest(body, { sessionId: 's1' }, s.deps)).status).toBe(200)
+    expect(refreshed).toBe(0)
+  })
+})

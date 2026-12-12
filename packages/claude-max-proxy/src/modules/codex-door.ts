@@ -267,7 +267,7 @@ export interface CodexDeps {
   config: CodexDoorConfig
   models: string[]
   emit: (event: Record<string, unknown>) => void
-  tokens: Pick<CodexTokenStore, 'get'>
+  tokens: Pick<CodexTokenStore, 'get' | 'forceRefresh'>
   births: Pick<CodexBirthRegistry, 'has' | 'add'>
   quotaPath: string
   /** Directory of the per-week usage ledgers (one file per weekly window). */
@@ -297,6 +297,14 @@ function sessionRole(sessionId: string | undefined, body: MessagesRequest): stri
 
 let inflightCalls = 0
 export function codexInflight(): number { return inflightCalls }
+
+/** Это 401 «ключ недействителен» (поставщик назвал `token_expired`)? Читает КОПИЮ тела: исходный ответ остаётся читаемым. */
+async function isTokenExpiredBody(res: Response): Promise<boolean> {
+  try {
+    const text = await res.clone().text()
+    return /token_expired|authentication token (has )?expired|token is expired/i.test(text)
+  } catch { return false }
+}
 
 export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, deps: CodexDeps): Promise<Response> {
   const t0 = Date.now()
@@ -381,15 +389,32 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   } catch { /* the recorder never breaks a turn */ }
 
   const fetchImpl = deps.fetchImpl ?? fetch
+  const callUpstream = () => fetchImpl(`${cfg.codexUpstreamUrl.replace(/\/$/, '')}/responses`, {
+    method: 'POST',
+    headers: upstreamHeaders,
+    body: JSON.stringify(translation.body),
+    signal: wire.signal ?? undefined,
+  })
   inflightCalls++
   let upstream: Response
   try {
-    upstream = await fetchImpl(`${cfg.codexUpstreamUrl.replace(/\/$/, '')}/responses`, {
-      method: 'POST',
-      headers: upstreamHeaders,
-      body: JSON.stringify(translation.body),
-      signal: wire.signal ?? undefined,
-    })
+    upstream = await callUpstream()
+    // 🔴 ПОСТАВЩИК ОТОЗВАЛ КЛЮЧ, ПОКА ПО КАЛЕНДАРЮ ОН ЖИВОЙ (12.12.2026, смена плана ChatGPT: prolite → pro, 103 отказа
+    // за полчаса, 401 `token_expired` при сроке до 22.12). Только этот код, не любой 401: чужая ошибка не должна
+    // тратить одноразовый ключ обновления. Принудительное обновление ОДНО, параллельные отказы делят его, после
+    // неудачи пауза (codex-token.ts). Повтор запроса — один, с новым ключом; не вышло — отказ идёт вызывающему как есть.
+    if (upstream.status === 401 && await isTokenExpiredBody(upstream)) {
+      try {
+        const renewed = await deps.tokens.forceRefresh(auth.accessToken)
+        emit({ level: 'warn', kind: EVENT.CODEX_TOKEN_REFRESHED, sessionId, model: body.model, msg: 'provider rejected the token as expired before its calendar date; refreshed once and retrying' })
+        auth = renewed
+        upstreamHeaders['authorization'] = `Bearer ${auth.accessToken}`
+        if (auth.accountId) upstreamHeaders['chatgpt-account-id'] = auth.accountId     // аккаунт мог смениться вместе с планом
+        upstream = await callUpstream()
+      } catch (renewErr: any) {
+        emit({ level: 'error', kind: EVENT.CODEX_TOKEN_FAILED, sessionId, msg: `forced refresh after 401 failed: ${String(renewErr?.message ?? renewErr).slice(0, 200)}`, code: renewErr?.code ?? null })
+      }
+    }
   } catch (err: any) {
     const aborted = err?.name === 'AbortError'
     emit({ level: aborted ? 'info' : 'error', kind: aborted ? EVENT.CODEX_ABORTED : EVENT.CODEX_ERROR, sessionId, model: body.model, msg: (aborted ? 'client aborted' : `codex backend unreachable: ${err?.message}`).slice(0, 200) })

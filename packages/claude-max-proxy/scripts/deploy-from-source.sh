@@ -255,6 +255,9 @@ Environment=CLAUDE_MAX_PROXY_CAPTURE_TTL_HOURS=24
 Environment=CLAUDE_BODY_DUMP_RETENTION_MS=86400000
 # OpenDesign model keys (derived from ~/.secrets by step 4a; optional file).
 EnvironmentFile=-$HOME/.claude-local/open-design-keys.env
+# Очередь за место на аккаунте Open Design ждёт 90 с, а не 30 (слово фаундера 12.12.2026, TG 107344/107352: «могут ждать дольше без отказа»).
+# Потолок сверху — stream_timeout 120 с посредника LiteLLM на маршруте deepseek-v4.1-flash-eco-od: выше 120 ждать бессмысленно, отказ даст он.
+Environment=OD_QUEUE_MAX_WAIT_MS=90000
 # 🔴 Registry path is EXPLICIT: the compiled binary resolves import.meta.dir to bin/, so a
 # relative ../../config lands outside the install (measured 06.11: door answered 503
 # "provider registry is not readable" while the file was present and parsed).

@@ -164,7 +164,40 @@ export function writeCodexQuota(path: string, auth: CodexAuth, rate: CodexRate, 
       source: 'response-header',
     }))
     renameSync(tmp, path)
+    // The same reading in the shape the common quota collector reads (`quota-status-<provider>.json`), so the
+    // subscription sits beside Anthropic / GLM / OpenDesign in the unified picture and the agent footer.
+    const unifiedPath = join(dirname(path), 'quota-status-codex.json')
+    const utmp = `${unifiedPath}.tmp-${process.pid}`
+    writeFileSync(utmp, JSON.stringify(toUnifiedCodexDoc(auth, rate, nowMs)))
+    renameSync(utmp, unifiedPath)
   } catch { /* metering never breaks a turn */ }
+}
+
+/**
+ * The collector's per-account shape. Percent-only meter: the plan is not billed per token, so there is no wallet.
+ * A window of 0 minutes (no short window on this plan) was already dropped when parsing the headers.
+ */
+export function toUnifiedCodexDoc(auth: CodexAuth, rate: CodexRate, nowMs: number): Record<string, unknown> {
+  const at = new Date(nowMs).toISOString()
+  const windows = rate.windows.map(w => ({
+    window: w.name === 'week' ? 'week' : w.name,
+    util: w.usedFraction,
+    resetIso: w.resetAt,
+    resetAt: w.resetAt ? Date.parse(w.resetAt) : null,
+  }))
+  const util = (n: string) => rate.windows.find(w => w.name === n)?.usedFraction ?? null
+  const reset = (n: string) => rate.windows.find(w => w.name === n)?.resetAt ?? null
+  const account = auth.email ?? auth.accountId ?? 'codex-account'
+  return {
+    version: 1, provider: 'codex', updatedAt: at, measured_at: at, org: null, plan: rate.planType,
+    accounts: {
+      [account]: {
+        accountHint: account, org: account, uid: auth.accountId, plan: rate.planType, billingMode: 'subscription',
+        activeLimit: rate.activeLimit, windows,
+        util5h: util('5h'), reset5hAt: reset('5h'), util7d: util('week'), reset7dAt: reset('week'),
+      },
+    },
+  }
 }
 
 // ─── Responses SSE helpers ────────────────────────────────────────────────────────────────────────

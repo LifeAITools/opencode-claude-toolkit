@@ -42,7 +42,7 @@ function makeClient(reapReason: 'owner_said_dead' | 'pid_gone') {
     eventEmitter: { emit: () => {} },
     sessionStore: fakeStore,
   } as never)
-  const priv = c as unknown as { prefixHistory: Map<string, any>; sessionPins: Map<string, any> }
+  const priv = c as unknown as { prefixHistory: Map<string, any>; sessionPins: Map<string, any>; lastRealTurnAt: Map<string, number> }
   priv.prefixHistory.set(`${sid}:lineageA`, { hashes: {}, lastReqAt: Date.now(), orgId: 'org-x' })
   priv.sessionPins.set(sid, { orgId: 'org-x' })
   return { c, priv, sid }
@@ -59,6 +59,25 @@ describe('снятие сессии: что стирается', () => {
 
   test('pid_gone: память и закрепление стираются, как прежде', () => {
     const { c, priv, sid } = makeClient('pid_gone')
+    expect(c.reapSessions()).toEqual([sid])
+    expect(priv.prefixHistory.has(`${sid}:lineageA`)).toBe(false)
+    expect(priv.sessionPins.has(sid)).toBe(false)
+    c.stop()
+  })
+
+  // 12.12.2026, e21eaf20: номер процесса — обёртка, ходы идут через посредника; обёртка ушла, а сессия ходила секунды назад.
+  test('pid_gone, но настоящий ход был минуту назад: память и закрепление ОСТАЮТСЯ', () => {
+    const { c, priv, sid } = makeClient('pid_gone')
+    priv.lastRealTurnAt.set(sid, Date.now() - 60_000)
+    expect(c.reapSessions()).toEqual([sid])
+    expect(priv.prefixHistory.has(`${sid}:lineageA`)).toBe(true)
+    expect(priv.sessionPins.has(sid)).toBe(true)
+    c.stop()
+  })
+
+  test('pid_gone и последний ход старше срока кэша: стирается, как прежде', () => {
+    const { c, priv, sid } = makeClient('pid_gone')
+    priv.lastRealTurnAt.set(sid, Date.now() - 2 * 3_600_000)
     expect(c.reapSessions()).toEqual([sid])
     expect(priv.prefixHistory.has(`${sid}:lineageA`)).toBe(false)
     expect(priv.sessionPins.has(sid)).toBe(false)

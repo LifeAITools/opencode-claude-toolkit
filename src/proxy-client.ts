@@ -988,6 +988,23 @@ export class ProxyClient {
         this.kaSnapshotDirty = true
         continue
       }
+      // 🔴 «ПРОЦЕССА НЕТ» ТОЖЕ НЕ ДОКАЗАТЕЛЬСТВО, ЧТО СЕССИЯ УМЕРЛА, КОГДА ОНА ТОЛЬКО ЧТО ХОДИЛА (12.12.2026,
+      // живой случай e21eaf20, агент deepseek-harness). Номер процесса записан при рождении сессии и был
+      // обёрткой (bun), а ходы потом шли через посредника LiteLLM: настоящего владельца прокси не видит.
+      // Обёртка ушла, уборка в 20:32:17 назвала сессию мёртвой через секунду после её последнего хода,
+      // стёрла историю префикса, и следующий ход сторож принял за первую запись на 442k токенов.
+      // Правило: настоящий ход моложе срока жизни кэша — значит вернуться она может; прогрев остановлен
+      // (греть некому), а память о линии и закрепление остаются до возрастной уборки.
+      const lastTurn = this.lastRealTurnAt.get(sid)
+      if (lastTurn !== undefined && Date.now() - lastTurn <= PREFIX_HISTORY_MAX_AGE_MS) {
+        this.events.emit({
+          level: 'info', kind: 'SESSION_REAP_KEPT_MEMORY', sessionId: sid,
+          msg: `process gone, but a real turn ${Math.round((Date.now() - lastTurn) / 1000)}s ago — lineage memory and pin kept (the cache may still be warm)`,
+        })
+        this.lastCcVersionBySession.delete(sid)
+        this.kaSnapshotDirty = true
+        continue
+      }
       // Drop this session's prefix-history (keys are `${sid}:${lineageKey}`).
       for (const k of this.prefixHistory.keys()) {
         if (k.startsWith(sid + ':')) this.prefixHistory.delete(k)

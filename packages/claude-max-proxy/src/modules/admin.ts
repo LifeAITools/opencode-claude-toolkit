@@ -76,9 +76,9 @@ export function sessionRowOf(s: {
   lastWarmAt: number | null; cacheWarmUntil: number | null
   cacheTtlSec: number | null; kaState: 'armed' | 'disarmed' | 'none'
 } {
-  const engine = s.engine as { _warmth?: { lastWarmedAt?: unknown; ttlMs?: unknown; armed?: unknown } } | undefined
+  const engine = s.engine as { _warmth?: { model?: string | null; lastWarmedAt?: unknown; ttlMs?: unknown; armed?: unknown } } | undefined
   const w = engine && typeof engine._warmth === 'object' && engine._warmth !== null ? engine._warmth : null
-  const lastWarmAt = w && typeof w.lastWarmedAt === 'number' ? w.lastWarmedAt : null
+  const lastWarmAt = w && (w.model === undefined || w.model === s.model) && typeof w.lastWarmedAt === 'number' ? w.lastWarmedAt : null
   const ttlMs = w && typeof w.ttlMs === 'number' && Number.isFinite(w.ttlMs) ? w.ttlMs : null
   return {
     sessionId: s.sessionId, pid: s.pid, model: s.model,

@@ -233,6 +233,8 @@ interface RegistryEntry {
    * прочитали.
    */
   cacheWrittenAt: number
+  /** Provider-reported cache usage, separate from request scheduling. */
+  confirmedWarmAt?: number | null
   /**
    * СРОК ЖИЗНИ КЭША ИМЕННО ЭТОЙ ВЕТКИ — из её собственных меток cache_control, а не общий на сессию.
    *
@@ -1210,6 +1212,7 @@ export class KeepaliveEngine {
           // Этот ход и записал кэш ветки — её собственные часы стартуют здесь,
           // независимо от того, что происходит у соседних веток.
           cacheWrittenAt: now,
+          confirmedWarmAt: (usage.cacheReadInputTokens ?? 0) + (usage.cacheCreationInputTokens ?? 0) > 0 ? now : null,
           // И её собственный срок — из её меток, а не общий на сессию.
           cacheTtlMs: ownTtlMs,
         }
@@ -2017,6 +2020,7 @@ export class KeepaliveEngine {
           // префикс и считать его после этого свежим — ровно тот круг, из-за
           // которого одна ветка платила по 300k и уходила в тишину.
           best.cacheWrittenAt = Date.now()
+          best.confirmedWarmAt = best.cacheWrittenAt
         }
       }
 
@@ -3201,12 +3205,9 @@ export class KeepaliveEngine {
    *
    * `null` — не ноль: ветки без единого подтверждения не имеют «тёплого до».
    */
-  get _warmth(): { lastWarmedAt: number | null; cacheWrittenAt: number | null; ttlMs: number; armed: boolean } {
-    let lastWarmedAt: number | null = null
-    for (const st of this.lineageStats.values()) {
-      const at = st.lastWarmedAt
-      if (typeof at === 'number' && at > 0 && (lastWarmedAt === null || at > lastWarmedAt)) lastWarmedAt = at
-    }
+  get _warmth(): { model: string | null; lastWarmedAt: number | null; cacheWrittenAt: number | null; ttlMs: number; armed: boolean } {
+    // lineageStats advances on request start, even for an eventual 429.
+    // The model, successful usage timestamp and TTL must belong to one branch.
     let newest: RegistryEntry | null = null
     for (const e of this.lastSnapshots.values()) {
       const at = typeof e.cacheWrittenAt === 'number' ? e.cacheWrittenAt : 0
@@ -3215,7 +3216,8 @@ export class KeepaliveEngine {
     }
     const branchTtl = newest && typeof newest.cacheTtlMs === 'number' && newest.cacheTtlMs > 0 ? newest.cacheTtlMs : null
     return {
-      lastWarmedAt,
+      model: newest?.model ?? null,
+      lastWarmedAt: newest?.confirmedWarmAt ?? null,
       cacheWrittenAt: newest && typeof newest.cacheWrittenAt === 'number' ? newest.cacheWrittenAt : null,
       ttlMs: branchTtl ?? this.cacheTtlMs,
       armed: this.registry.size > 0,

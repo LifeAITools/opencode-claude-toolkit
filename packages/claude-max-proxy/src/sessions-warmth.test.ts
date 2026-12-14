@@ -53,3 +53,8 @@ describe('sessionRowOf — тепло кэша в строке сессии', ()
     expect(r).toMatchObject({ sessionId: 'ses_x', pid: null, model: 'claude-sonnet-5-5', firstSeenAt: 1000, lastRequestAt: 2000 })
   })
 })
+
+test('a different serving model cannot warm the current session route', () => {
+  const r = sessionRowOf({ ...base, engine: { _warmth: { model:'haiku', lastWarmedAt:123, ttlMs:H, armed:true } } })
+  expect(r.cacheWarmUntil).toBeNull()
+})

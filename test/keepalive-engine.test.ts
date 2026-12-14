@@ -2072,3 +2072,17 @@ describe('KeepaliveEngine: снятие мёртвой ветки по всем�
     e.stop()
   })
 })
+
+test('warmth requires a cache receipt and never advances on an unanswered request', () => {
+  const e = mkEngine({ enabled: true, minTokens: 1 })
+  try {
+    const body = { system: [{ type:'text', text:'scope', cache_control:{ type:'ephemeral', ttl:'1h' } }], messages:[] }
+    const key = e.notifyRealRequestStart('opus', body, {})
+    expect(e._warmth.lastWarmedAt).toBeNull()
+    e.notifyRealRequestComplete({inputTokens:10,outputTokens:1,cacheCreationInputTokens:500},key)
+    const at = e._warmth.lastWarmedAt
+    expect(at).toBeGreaterThan(0)
+    e.notifyRealRequestStart('haiku',body,{})
+    expect(e._warmth).toMatchObject({model:'opus',lastWarmedAt:at})
+  } finally { e.stop() }
+})

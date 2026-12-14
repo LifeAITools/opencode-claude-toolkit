@@ -694,10 +694,26 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   }
 
   const messageId = `msg_codex_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
-  return transformResponsesSSEToAnthropic(tapCompleted(upstream, (res) => { final = res }), { messageId, model: body.model, onComplete: meter, eventNames: true,
-    // Отказ поставщика внутри потока раньше превращался в пустой «завершённый» ответ 0/0/0 (EMPTY_RESPONSE у клиента), причина терялась.
-    onFailure: (f, durationMs) => emit({ level: 'error', kind: EVENT.CODEX_ERROR, sessionId, model: body.model, durationMs, code: f.code, errorType: f.type, msg: `provider stream failure: ${f.message}`.slice(0, 300) }),
+  // Some OpenAI-compatible intermediaries swallow an SSE error before the
+  // first message. Preserve immediate context refusals as HTTP 400, while
+  // releasing headers on the first output or after a bounded grace period.
+  const early = Promise.withResolvers<Response | null>()
+  const started = () => early.resolve(null)
+  const stream = transformResponsesSSEToAnthropic(tapCompleted(upstream, (res) => { final = res }), {
+    messageId, model: body.model, eventNames: true, onStart: started,
+    onComplete: (...args) => { started(); meter(...args) },
+    onFailure: (f, durationMs) => {
+      emit({ level: 'error', kind: EVENT.CODEX_ERROR, sessionId, model: body.model, durationMs, code: f.code, errorType: f.type, msg: `provider stream failure: ${f.message}`.slice(0, 300) })
+      const overflow = f.code === 'context_length_exceeded' || /input exceeds the context window/i.test(f.message)
+      early.resolve(overflow ? sparkErrorResponse(400, 'context_length_exceeded: ' + f.message, 'invalid_request_error') : null)
+    },
   })
+  const timer = setTimeout(started, 1500)
+  try {
+    const refusal = await early.promise
+    if (refusal) await stream.body?.cancel().catch(() => {})
+    return refusal ?? stream
+  } finally { clearTimeout(timer) }
 }
 
 // ─── Module ───────────────────────────────────────────────────────────────────────────────────────

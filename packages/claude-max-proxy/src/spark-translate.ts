@@ -422,6 +422,8 @@ export interface SparkSSEOpts {
    * because the Codex door streamed bare `data:` lines.
    */
   eventNames?: boolean
+  /** First actual message. Once delivered, HTTP status cannot change. */
+  onStart?: () => void
   /**
    * Fired EXACTLY ONCE when the stream ends (usage arrives inside
    * response.completed; without it — zeros). The module turns this into
@@ -496,6 +498,7 @@ export async function transformResponsesSSEToAnthropic(
       const ensureStart = () => {
         if (started) return
         started = true
+        opts.onStart?.()
         send({
           type: 'message_start',
           message: {

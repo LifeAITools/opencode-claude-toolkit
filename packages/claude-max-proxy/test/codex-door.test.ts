@@ -480,3 +480,15 @@ test('codex door streams Anthropic SSE with event: names (strict pi-ai adapters 
   expect(text).toContain('event: message_delta\ndata: {"type":"message_delta"')
   expect(text).toContain('event: message_stop\ndata: {"type":"message_stop"}')
 })
+
+test('early context failure reaches intermediaries as HTTP 400 without completion or retry', async () => {
+  const err = { code: 'context_length_exceeded', message: 'Your input exceeds the context window of this model.' }
+  const data = [{ type: 'response.created' }, { type: 'response.failed', response: { error: err } }]
+    .map(x => 'data: ' + JSON.stringify(x) + '\n\n').join('')
+  const { d, seen, events } = deps({ upstream: new Response(data) })
+  const res = await serveCodexRequest({ model: 'gpt-6-luna', stream: true, messages: [{ role: 'user', content: 'x' }] }, { sessionId: 's' }, d)
+  expect(res.status).toBe(400)
+  expect(await res.text()).toContain('context_length_exceeded')
+  expect(events.some(e => e.kind === 'CODEX_COMPLETE')).toBe(false)
+  expect(seen).toHaveLength(1)
+})

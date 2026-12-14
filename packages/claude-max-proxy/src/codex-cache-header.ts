@@ -17,7 +17,7 @@
  *     не меняется — смена заголовка посреди разговора стоила бы холодной записи всего контекста.
  *   - ВЁДРА (слово фаундера 14.12 «добавляй», договорено с владельцем dsh): общее имя = `shared:<модель>:<хэш ВСЕГО тела tools>:<ведро>`.
  *     Предел поставщика ~15 запросов в минуту на одно имя (документация обычного API; для подписки не проверен), поэтому поток модели
- *     делится на `buckets` постоянных частей по хэшу номера сессии. Ведро решается один раз при рождении вместе с группой и не меняется.
+ *     распределяется по префиксу и нагрузке (без селектора — по хэшу сессии). Ведро решается один раз при рождении вместе с группой и не меняется.
  *     Хэш инструментов (а не длина и не список известных наборов) — чтобы третий набор сам получил своё ведро и не делил имя с чужой головой.
  *     buckets = 1 (по умолчанию) — одно ведро на набор инструментов, поведение как раньше, но с хэшем инструментов в имени.
  *   - percent = 0 (по умолчанию) — выключено, поведение прежнее. Откат — одна настройка CODEX_SHARED_SESSION_PERCENT.
@@ -48,6 +48,101 @@ export function cacheBucketOf(sessionId: string, buckets: number): number {
   return ((h[2]! << 8) | h[3]!) % n
 }
 
+// Conservative local horizon for completed requests. A match is a prediction, not a provider hit.
+const RECENT_MS = 5 * 60_000
+const digest = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 32)
+
+// Cumulative UTF-8 fingerprints stop matching at the first differing block.
+// Keep the exact digest too, including a short final block. Never retain prompt text.
+function fingerprint(text: string) {
+  const bytes = Buffer.from(text)
+  const hash = createHash('sha256')
+  const blocks: string[] = []
+  for (let i = 0; i + 256 <= Math.min(bytes.length, 65536); i += 256) {
+    hash.update(bytes.subarray(i, i + 256))
+    blocks.push(hash.copy().digest('hex').slice(0, 32))
+  }
+  return { blocks, exact: digest(text), length: bytes.length }
+}
+
+type Recent = { at: number; name: string; head: ReturnType<typeof fingerprint> }
+
+export class SharedNameLoad {
+  private readonly hits = new Map<string, number[]>()
+  private readonly recent = new Map<string, Recent>()
+  constructor(private readonly now: () => number = () => Date.now()) {}
+
+  record(name: string): void {
+    const t = this.now()
+    const a = this.hits.get(name) ?? []
+    a.push(t)
+    this.hits.set(name, this.trim(a, t))
+    if (this.hits.size > 2000) {
+      for (const [k, v] of this.hits) if (!this.trim(v, t).length) this.hits.delete(k)
+    }
+  }
+
+  perMinute(name: string): number {
+    return this.trim(this.hits.get(name) ?? [], this.now()).length
+  }
+
+  complete(session: string, name: string, instructions: string): void {
+    const id = digest(session)
+    this.recent.delete(id)
+    this.recent.set(id, { at: this.now(), name, head: fingerprint(instructions) })
+    if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
+  }
+
+  // DSH joins its own print by hashed session id. No instructions or tool bodies cross processes.
+  snapshot(percent: number, buckets: number, cap: number) {
+    const at = this.now()
+    const rows = []
+    for (const [id, r] of this.recent) {
+      if (at - r.at >= RECENT_MS) { this.recent.delete(id); continue }
+      const bucket = Number(r.name.split(':').pop())
+      if (bucket < Math.min(64, Math.max(1, buckets))) {
+        rows.push({ id, name: r.name, at: r.at, rpm: this.perMinute(r.name) })
+      }
+    }
+    return { version: 1, at, percent, cap, rows }
+  }
+
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = ''): number {
+    const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
+    const loads = Array.from({ length: n }, (_, i) => this.perMinute(namePrefix + ':' + i))
+    const min = Math.min(...loads)
+    const head = fingerprint(instructions)
+    const now = this.now()
+    let best = loads.findIndex(load => load < cap || (min >= cap && load === min))
+    let longest = -1, latest = -1
+    for (const r of this.recent.values()) {
+      if (now - r.at >= RECENT_MS) continue
+      const i = Number(r.name.split(':').pop())
+      if (r.name !== namePrefix + ':' + i || loads[i] === undefined) continue
+      if (loads[i]! >= cap && loads[i] !== min) continue
+      let length = 0
+      if (head.exact === r.head.exact) length = head.length + 1
+      else {
+        for (const [j, hash] of head.blocks.entries()) {
+          if (hash !== r.head.blocks[j]) break
+          length += 256
+        }
+      }
+      if (length > longest || (length === longest && r.at > latest)) {
+        best = i
+        longest = length
+        latest = r.at
+      }
+    }
+    return Math.max(0, best)
+  }
+  private trim(a: number[], t: number): number[] {
+    let i = 0
+    while (i < a.length && a[i]! <= t - 60_000) i++
+    return i ? a.slice(i) : a
+  }
+}
+
 /** Выше этого размера запроса сессию в общую группу не берём: ради опыта нельзя рисковать большим кэшем (слово фаундера 14.12, TG 108080). */
 export const SHARED_MAX_INPUT_TOKENS = 30_000
 
@@ -65,6 +160,8 @@ export function chooseCacheSessionHeader(opts: {
   toolsHash?: string | null
   /** Число вёдер на модель и набор инструментов; 1 — одно ведро. */
   buckets?: number
+  /** Выбор ведра по нагрузке (заполнять по очереди); нет — ведро по хэшу номера сессии. Вызывается только для общей группы. */
+  pickBucket?: (namePrefix: string) => number
 }): CacheHeaderChoice {
   const { sessionId, model } = opts
   const percent = Number.isFinite(opts.percent) ? Math.max(0, Math.min(100, Math.floor(opts.percent))) : 0
@@ -74,8 +171,9 @@ export function chooseCacheSessionHeader(opts: {
   if (opts.approxTokens === null || opts.approxTokens > SHARED_MAX_INPUT_TOKENS) return { value: sessionId, arm: 'off' }
   if (bucketOf(sessionId) < percent) {
     const th = opts.toolsHash ? `:${opts.toolsHash}` : ''
-    const b = opts.toolsHash ? `:${cacheBucketOf(sessionId, opts.buckets ?? 1)}` : ''
-    return { value: `shared:${model}${th}${b}`, arm: 'shared' }
+    const prefix = `shared:${model}${th}`
+    const idx = opts.toolsHash ? (opts.pickBucket ? opts.pickBucket(prefix) : cacheBucketOf(sessionId, opts.buckets ?? 1)) : null
+    return { value: idx === null ? prefix : `${prefix}:${idx}`, arm: 'shared' }
   }
   return { value: sessionId, arm: 'control' }
 }

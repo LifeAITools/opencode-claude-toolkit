@@ -31,7 +31,7 @@ import { readCallerSession, resolveSessionIdentity } from '../session-identity.j
 import { hasMarkerInLastUserMessage } from './go-door.js'
 import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.js'
 import { appendCodexUsage, roleFromInstructions } from '../codex-usage-ledger.js'
-import { chooseCacheSessionHeader, type CacheArm } from '../codex-cache-header.js'
+import { chooseCacheSessionHeader, SharedNameLoad, type CacheArm } from '../codex-cache-header.js'
 import { resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
   translateToResponsesBody,
@@ -294,6 +294,8 @@ export interface CodexDoorConfig {
   codexSharedSessionPercent?: number
   /** Число вёдер общего имени на модель и набор инструментов (1 — одно ведро); предел поставщика ~15 запросов в минуту на имя. */
   codexSharedBuckets?: number
+  /** Сколько запросов в минуту на ведро считается «полным» (предел поставщика ~15 на имя; запас на рост уже выданных сессий). */
+  codexSharedBucketRpmCap?: number
   goRewriteGuardMarker: string
 }
 
@@ -306,6 +308,9 @@ export interface CodexDeps {
   quotaPath: string
   /** Directory of the per-week usage ledgers (one file per weekly window). */
   usageLedgerDir: string
+  /** Нагрузка на общие имена (в памяти); нет — создаётся на дверь. */
+  sharedLoad?: SharedNameLoad
+  affinityPath?: string
   fetchImpl?: typeof fetch
   now?: () => number
 }
@@ -405,9 +410,13 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   // Что уходит поставщику заголовком session_id (кэш ChatGPT привязан к нему): по умолчанию номер сессии, у части новых — общий «роль+модель».
   // Хэши того, что уйдёт поставщику (слово фаундера 14.12 и владельца dsh): по ним в журнале видно, какие пары «одинаковые инструменты,
   // разные инструкции» бывают и что из них читает кэш. 8 знаков sha256, считается один раз на запрос.
+  const instructions = String((translation.body as any).instructions ?? '')
+  const load = deps.sharedLoad ??= new SharedNameLoad(deps.now)
+  const buckets = cfg.codexSharedBuckets ?? 1
+  const cap = cfg.codexSharedBucketRpmCap ?? 10
   const headHashes = {
     toolsHash: shortHash(JSON.stringify((translation.body as any).tools ?? [])),
-    instrHash: shortHash(String((translation.body as any).instructions ?? '')),
+    instrHash: shortHash(instructions),
   }
   const cacheHeader = (() => {
     const fixed = deps.births.armOf(sessionId)
@@ -419,10 +428,16 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       sessionId, model: body.model, role: sessionRole(sessionId, body), percent: cfg.codexSharedSessionPercent ?? 0,
       bornAfterEnable: !knownBefore, approxTokens: approxTokens(body),
       toolsHash: headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
+      pickBucket: (prefix) => load.pickBucket(prefix, buckets, cap, instructions),
     })
     if (!knownBefore) deps.births.setArm(sessionId, choice.arm, choice.arm === 'shared' ? choice.value : undefined)
     return choice
   })()
+  const publish = () => publishAffinity(deps.affinityPath, load, cfg)
+  if (cacheHeader.arm === 'shared') {
+    load.record(cacheHeader.value)
+    publish()
+  }
   emit({
     level: 'info', kind: EVENT.CODEX_REQUEST, sessionId,
     model: body.model, stream: body.stream === true, hasTools: !!(body.tools?.length),
@@ -511,6 +526,11 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       droppedReasoning,
       ...(rate ? { windows: rate.windows.map(w => `${w.name}:${Math.round((w.usedFraction ?? 0) * 1000) / 10}%`) } : {}),
     })
+    if (cacheHeader.arm === 'shared' && final && usage.input_tokens + usage.cached_tokens > 0
+        && cacheHeader.value.startsWith('shared:' + body.model + ':' + headHashes.toolsHash + ':')) {
+      load.complete(sessionId, cacheHeader.value, instructions)
+      publish()
+    }
     // The same turn next to the weekly meter reading, so a model can be priced by the span between two meter steps.
     const week = rate?.windows.find(w => w.name === 'week')
     appendCodexUsage(deps.usageLedgerDir, {
@@ -548,6 +568,17 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
 
 // ─── Module ───────────────────────────────────────────────────────────────────────────────────────
 
+function publishAffinity(path: string | undefined, load: SharedNameLoad, cfg: CodexDoorConfig) {
+  if (!path) return
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    const tmp = path + '.' + process.pid + '.tmp'
+    const snapshot = load.snapshot(cfg.codexSharedSessionPercent ?? 0, cfg.codexSharedBuckets ?? 1, cfg.codexSharedBucketRpmCap ?? 10)
+    writeFileSync(tmp, JSON.stringify(snapshot), { mode: 0o600 })
+    renameSync(tmp, path)
+  } catch { /* Optional local hint. Never fail a request over telemetry. */ }
+}
+
 let ctx: ModuleContext
 
 export function createCodexDoorModule(): ProxyModule {
@@ -573,12 +604,14 @@ export function createCodexDoorModule(): ProxyModule {
         codexMaxConcurrent: cfg.codexMaxConcurrent,
         codexSharedSessionPercent: cfg.codexSharedSessionPercent,
         codexSharedBuckets: cfg.codexSharedBuckets,
+        codexSharedBucketRpmCap: cfg.codexSharedBucketRpmCap,
         goRewriteGuardMarker: cfg.goRewriteGuardMarker,
       },
       models: codexModels(process.env['CODEX_MODELS']),
       emit: (e) => ctx.emit(e as any),
       tokens: store,
       births: new CodexBirthRegistry(join(CLAUDE_LOCAL, 'codex-sessions.json')),
+      affinityPath: join(CLAUDE_LOCAL, 'codex-affinity-v1.json'),
       quotaPath: join(CLAUDE_LOCAL, 'codex-quota.json'),
       usageLedgerDir: join(CLAUDE_LOCAL, 'codex-usage'),
     }
@@ -618,6 +651,10 @@ export function createCodexDoorModule(): ProxyModule {
   return {
     name: 'codex-door',
     routes,
-    init(c) { ctx = c },
+    init(c) {
+      ctx = c
+      // Publish an empty cohort before DSH assembles even the first request.
+      publishAffinity(join(CLAUDE_LOCAL, 'codex-affinity-v1.json'), new SharedNameLoad(), c.config)
+    },
   }
 }

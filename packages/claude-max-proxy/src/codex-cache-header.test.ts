@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test'
-import { bucketOf, cacheBucketOf, chooseCacheSessionHeader } from './codex-cache-header'
+import { SharedNameLoad, bucketOf, cacheBucketOf, chooseCacheSessionHeader } from './codex-cache-header'
 
 const base = { sessionId: 'ses_1', model: 'gpt-6.2-sol', role: 'coding agent', bornAfterEnable: true, approxTokens: 5000 as number | null }
 
@@ -81,5 +81,51 @@ describe('cacheBucketOf', () => {
     expect(cacheBucketOf('ses_1', NaN)).toBe(0)
     expect(cacheBucketOf('ses_1', 0)).toBe(0)
     expect(cacheBucketOf('ses_1', 100000)).toBeLessThan(64)
+  })
+})
+
+describe('SharedNameLoad', () => {
+  const prefix = 'shared:sol:abcd'
+  test('cold fill, exact cap, saturation, rolling expiry', () => {
+    let now = 0
+    const l = new SharedNameLoad(() => now)
+    const pick = () => l.pickBucket(prefix, 2, 2)
+    expect(pick()).toBe(0)
+    l.record(prefix + ':0')
+    expect(pick()).toBe(0)
+    l.record(prefix + ':0')
+    expect(pick()).toBe(1)
+    for (let i = 0; i < 3; i++) l.record(prefix + ':1')
+    l.complete('busy', prefix + ':1', 'near')
+    expect(l.pickBucket(prefix, 2, 2, 'near')).toBe(0)
+    now = 60_000
+    expect(l.perMinute(prefix + ':1')).toBe(0)
+    expect(l.pickBucket(prefix, 2, 2, 'near')).toBe(1)
+  })
+  test('longer continuous prefix wins over recency, tails and unrelated tools', () => {
+    let now = 1
+    const l = new SharedNameLoad(() => now)
+    const common = 'я'.repeat(256)
+    const pick = () => l.pickBucket(prefix, 3, 1, common + 'end')
+    l.complete('first', prefix + ':2', common + 'other')
+    now++
+    l.complete('second', prefix + ':1', 'x' + common.slice(1) + 'end')
+    l.complete('third', 'shared:sol:other:0', common + 'end')
+    expect(pick()).toBe(2)
+    l.record(prefix + ':2')
+    expect(pick()).toBe(1)
+    now += 300_000
+    expect(pick()).toBe(0)
+    expect(l.snapshot(10, 3, 1).rows).toHaveLength(0)
+  })
+  test('only successful turns are advertised, no text or raw identifiers', () => {
+    const l = new SharedNameLoad(() => 123)
+    l.record(prefix + ':1')
+    expect(l.snapshot(10, 2, 10).rows).toHaveLength(0)
+    l.complete('private-session', prefix + ':1', 'secret instructions')
+    const snapshot = l.snapshot(10, 2, 10)
+    expect(snapshot.rows[0]?.rpm).toBe(1)
+    expect(JSON.stringify(snapshot)).not.toMatch(/private-session|secret instructions/)
+    expect(l.snapshot(10, 1, 10).rows).toHaveLength(0)
   })
 })

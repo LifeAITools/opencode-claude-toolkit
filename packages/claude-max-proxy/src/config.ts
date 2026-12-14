@@ -99,6 +99,8 @@ export interface ProxyConfig {
   codexSharedSessionPercent: number
   /** Число вёдер общего имени на модель и набор инструментов; 1 — одно ведро (слово фаундера 14.12). */
   codexSharedBuckets: number
+  /** Сколько запросов в минуту на ведро считается полным при выборе «заполняй по очереди» (CODEX_SHARED_BUCKET_RPM_CAP). */
+  codexSharedBucketRpmCap: number
 
   // Go door (/go/*): registry of OpenCode Go orgs + the pass store. Both unset = door answers 503 loudly.
   goRegistryPath: string | null
@@ -353,6 +355,7 @@ export function loadConfig(envPath: string = DEFAULT_ENV_PATH): ProxyConfig {
     codexMaxConcurrent: readInt('CODEX_MAX_CONCURRENT', 32, fileEnv),
     codexSharedSessionPercent: readInt('CODEX_SHARED_SESSION_PERCENT', 0, fileEnv),
     codexSharedBuckets: readInt('CODEX_SHARED_BUCKETS', 1, fileEnv),
+    codexSharedBucketRpmCap: readInt('CODEX_SHARED_BUCKET_RPM_CAP', 10, fileEnv),
 
     // Floor only — the installed Claude Code wins when newer (cc-version.ts). Sidecars have
     // no Claude Code, so this default IS their version: 2.1.280 is the minimum for opus-5-5.

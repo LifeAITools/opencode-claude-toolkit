@@ -31,6 +31,7 @@ import { readCallerSession, resolveSessionIdentity } from '../session-identity.j
 import { hasMarkerInLastUserMessage } from './go-door.js'
 import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.js'
 import { appendCodexUsage, roleFromInstructions } from '../codex-usage-ledger.js'
+import { chooseCacheSessionHeader } from '../codex-cache-header.js'
 import { resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
   translateToResponsesBody,
@@ -260,6 +261,8 @@ export interface CodexDoorConfig {
   codexUserAgent: string
   codexDefaultEffort: CodexEffort
   codexMaxConcurrent: number
+  /** Доля НОВЫХ сессий (0..100), которым поставщику отдаётся общий session_id «роль+модель»; 0 — выключено (codex-cache-header.ts). */
+  codexSharedSessionPercent?: number
   goRewriteGuardMarker: string
 }
 
@@ -367,10 +370,15 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     return sparkErrorResponse(400, `Translation error: ${err?.message}`, 'invalid_request_error')
   }
 
+  // Что уходит поставщику заголовком session_id (кэш ChatGPT привязан к нему): по умолчанию номер сессии, у части новых — общий «роль+модель».
+  const cacheHeader = chooseCacheSessionHeader({
+    sessionId, model: body.model, role: sessionRole(sessionId, body), percent: cfg.codexSharedSessionPercent ?? 0,
+  })
   emit({
     level: 'info', kind: EVENT.CODEX_REQUEST, sessionId,
     model: body.model, stream: body.stream === true, hasTools: !!(body.tools?.length),
     effort: effort.effort, effortSource: effort.source, turns: body.messages.length,
+    cacheArm: cacheHeader.arm,
   })
 
   const upstreamHeaders: Record<string, string> = {
@@ -381,7 +389,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     'originator': cfg.codexOriginator,
     'user-agent': cfg.codexUserAgent,
     'openai-beta': 'responses=experimental',
-    ...(sessionId ? { 'session_id': sessionId } : {}),
+    ...(cacheHeader.value ? { 'session_id': cacheHeader.value } : {}),
   }
   try {
     const raw = Buffer.from(JSON.stringify(translation.body))
@@ -463,6 +471,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       weekPct: week && week.usedFraction !== null ? Math.round(week.usedFraction * 100) : null,
       weekResetAt: week?.resetAt ?? null,
       role: sessionRole(sessionId, body),
+      cacheArm: cacheHeader.arm,
     })
   }
 
@@ -512,6 +521,7 @@ export function createCodexDoorModule(): ProxyModule {
         codexUserAgent: cfg.codexUserAgent,
         codexDefaultEffort: cfg.codexDefaultEffort,
         codexMaxConcurrent: cfg.codexMaxConcurrent,
+        codexSharedSessionPercent: cfg.codexSharedSessionPercent,
         goRewriteGuardMarker: cfg.goRewriteGuardMarker,
       },
       models: codexModels(process.env['CODEX_MODELS']),

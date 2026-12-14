@@ -24,6 +24,8 @@ export interface CodexUsageRow {
   weekResetAt: string | null
   /** Профессия агента из первых абзацев инструкций («coder», «architect»…). null — не распознана; поле необязательно у старых строк. */
   role?: string | null
+  /** Группа сравнения общего session_id (codex-cache-header.ts): shared | control | off; у старых строк поля нет. */
+  cacheArm?: string | null
 }
 
 /** One file per weekly window: `codex-usage-2026-12-19.jsonl`. No reset known → `codex-usage-unknown.jsonl`. */

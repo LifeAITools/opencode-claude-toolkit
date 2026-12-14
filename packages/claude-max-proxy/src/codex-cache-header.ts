@@ -1,0 +1,44 @@
+/**
+ * Какой `session_id` дверь Codex отдаёт поставщику (слово фаундера 14.12.2026, TG 108035/108040).
+ *
+ * Чужие замеры (openclaw#192318, openai/codex#44716) и наш опыт говорят: кэш ChatGPT привязан к ЗАГОЛОВКУ session_id,
+ * а не к prompt_cache_key. Пока заголовок равен номеру сессии, новая сессия читает общую голову (~13k токенов) соседа
+ * только случайно: 472 из 797 новых сессий (59%) на первом ходе не прочитали из кэша ничего.
+ * Опыт 14.12 (research/codex-session-id-two-heads-probe.py): под ОДНИМ номером две разные головы друг друга не затирают.
+ *
+ * Сравнение на настоящем трафике: доля `percent` НОВЫХ сессий получает общий заголовок «роль+модель», остальные как раньше.
+ *   - Доля решается ХЭШЕМ номера сессии: без состояния, одна сессия всегда в одной группе, перезапуск прокси ничего не меняет.
+ *   - Роль неизвестна (не распознана из инструкций) → общего заголовка НЕТ: смешать разные головы под одним именем нельзя.
+ *   - Внутренний номер сессии (сторож рождений, журнал, учёт) НЕ меняется: подменяется только строка, уходящая поставщику.
+ *   - percent = 0 (по умолчанию) — выключено, поведение прежнее. Откат — одна настройка CODEX_SHARED_SESSION_PERCENT.
+ * Чистый модуль: ни сети, ни файлов.
+ */
+import { createHash } from 'node:crypto'
+
+export type CacheArm = 'shared' | 'control' | 'off'
+
+export interface CacheHeaderChoice {
+  /** Что уходит поставщику заголовком `session_id`. */
+  value: string
+  /** Группа сравнения: shared — общий заголовок; control — как раньше, но в сравнении; off — сравнение выключено или не применимо. */
+  arm: CacheArm
+}
+
+/** 0..99 из хэша номера сессии: одинаково при каждом вызове и после перезапуска. */
+export function bucketOf(sessionId: string): number {
+  const h = createHash('sha256').update(sessionId).digest()
+  return ((h[0]! << 8) | h[1]!) % 100
+}
+
+export function chooseCacheSessionHeader(opts: {
+  sessionId: string
+  model: string
+  role: string | null
+  percent: number
+}): CacheHeaderChoice {
+  const { sessionId, model, role } = opts
+  const percent = Number.isFinite(opts.percent) ? Math.max(0, Math.min(100, Math.floor(opts.percent))) : 0
+  if (!sessionId || percent <= 0 || !role) return { value: sessionId, arm: 'off' }
+  if (bucketOf(sessionId) < percent) return { value: `shared:${role}:${model}`, arm: 'shared' }
+  return { value: sessionId, arm: 'control' }
+}

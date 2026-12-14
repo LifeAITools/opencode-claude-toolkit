@@ -35,6 +35,16 @@ class WatchTest(unittest.TestCase):
         row = dict(prev, at='2026-12-14T09:59:41+02:00', instrHash='c')
         self.assertEqual(attribution.explain(row, prev, None)['possibleCauses'], ['instructions_changed', 'idle'])
 
+    def test_retries_do_not_inflate_blocked_session_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            row = dict(sessionId='s', decision='blocked', at=watch.local(watch.DEPLOY), reason='idle')
+            path = root / 'codex-cold-decisions.jsonl'
+            path.write_text((json.dumps(row) + '\n') * 2 + json.dumps(dict(row, decision='approved')))
+            result = watch.decisions(root, watch.DEPLOY, watch.DEPLOY + 1)
+            self.assertEqual(result, dict(blockedRequests=2, blockedSessions=1, approvedRequests=1,
+                                          blockReasons={'idle': 2}))
+
     def test_limit_and_partial_read(self):
         self.assertIsNone(watch.classify(49999, 0))
         self.assertEqual(watch.classify(50000, 0), 'cold')

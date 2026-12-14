@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +39,29 @@ def journal(start, end):
         fields = dict(re.findall(r'(\w+)=(\S+)', line))
         cached = int(fields['cachedTokens'])
         yield float(line.split()[0]), fields.get('sessionId'), fields['model'], int(fields['inTokens']) - cached, cached
+
+
+def decisions(root, start, end):
+    path = root / 'codex-cold-decisions.jsonl'
+    reasons = Counter()
+    sessions = set()
+    approved = 0
+    if path.exists():
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    if not start <= datetime.fromisoformat(row['at']).timestamp() < end:
+                        continue
+                    if row['decision'] == 'blocked':
+                        reasons[row['reason']] += 1
+                        sessions.add(row['sessionId'])
+                    elif row['decision'] == 'approved':
+                        approved += 1
+                except (ValueError, KeyError, TypeError):
+                    continue
+    return dict(blockedRequests=sum(reasons.values()), blockedSessions=len(sessions),
+                approvedRequests=approved, blockReasons=dict(reasons))
 
 
 def monitor(root, end, read_journal=journal):
@@ -120,6 +143,8 @@ def monitor(root, end, read_journal=journal):
     if malformed or missing or unmatched or errors:
         print(f'CODEX_METER_GAP malformed={malformed} journalOnly={missing} ledgerOnly={unmatched} errors={errors}')
     summary = dict(checkedAt=local(time.time()), since=local(start), untilEpoch=end if not errors else start,
+                   guard=decisions(root, start, end),
+                   agentKinds=dict(Counter(owners.get(r['sessionId'], {}).get('kind', 'unknown') for _, r, _ in events)),
                    threshold=LIMIT, responses=len(events), newCases=added, totalCases=len(seen),
                    malformed=malformed, journalOnly=missing, ledgerOnly=unmatched, errors=errors,
                    maxFresh=max((r['freshIn'] for _, r, _ in events), default=None))

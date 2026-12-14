@@ -59,7 +59,7 @@ export function mediatorRoutes(): Routes {
 export function factsForRoute(r: Route): ModelFacts {
   const known = modelFactsFor(r.provider, r.model)
   return known ? withInputLimit(known, r.contextWindow)
-    : { ...r, cacheLifetime: null, lifetimeScope: null, rewriteMinTokens: null, coldRewriteAfterSec: null }
+    : withInputLimit({ ...r, cacheLifetime: null, lifetimeScope: null, rewriteMinTokens: null, coldRewriteAfterSec: null }, r.contextWindow)
 }
 
 export function combinedCatalog(routes: Routes): ModelFacts[] {

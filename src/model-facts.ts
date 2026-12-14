@@ -15,10 +15,11 @@ export interface ModelFacts {
     source: string
     measuredMaxInput: number
     measuredAt: string
-    handoverReserve: number
   }
   routeMaxInput?: number | null
+  checkpointAt?: number
   handoverAt?: number
+  handoverReserve?: number
   cacheLifetime: CacheLifetime | null
   lifetimeScope: 'model' | 'provider' | null
   rewriteMinTokens: number | null
@@ -58,19 +59,28 @@ for (const model of DEFAULT_CODEX_MODELS) {
   const context = measuredMaxInput ? {
     totalTokens: 1_050_000, maxInputTokens: 922_000, maxOutputTokens: 128_000,
     source: 'https://developers.openai.com/api/docs/models/' + model,
-    measuredMaxInput, measuredAt: '2026-12-14', handoverReserve: 20_000,
+    measuredMaxInput, measuredAt: '2026-12-14',
   } : undefined
   register('codex', model, { cacheLifetime: cacheLifetimeFor('codex'), lifetimeScope: 'provider',
     ...(context ? { context, contextWindow: context.maxInputTokens } : {}) })
 }
 
+// One input budget for all routed models. Leave at least 5% or the
+// checkpoint + handover allowance, whichever is larger. Zero signals
+// that even an empty session cannot offer the requested allowance.
+export const HANDOVER_POLICY = { percent: 95, minimumReserve: 20_000, reminderPercent: 1, maxReminderLead: 10_000 } as const
+
 export function withInputLimit(facts: ModelFacts, routeMaxInput: number | null): ModelFacts {
   const limits = [facts.contextWindow, facts.context?.maxInputTokens, routeMaxInput]
     .filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0)
   const contextWindow = limits.length ? Math.min(...limits) : null
-  const reserve = facts.context?.handoverReserve
-  const handoverAt = contextWindow && reserve && contextWindow > reserve ? contextWindow - reserve : undefined
-  return { ...facts, contextWindow, routeMaxInput, handoverAt }
+  const handoverAt = contextWindow === null ? undefined : Math.max(0, Math.min(
+    Math.floor(contextWindow * HANDOVER_POLICY.percent / 100),
+    contextWindow - HANDOVER_POLICY.minimumReserve))
+  const handoverReserve = contextWindow !== null && handoverAt !== undefined ? contextWindow - handoverAt : undefined
+  const checkpointAt = contextWindow && handoverAt !== undefined ? Math.max(0, handoverAt -
+    Math.min(HANDOVER_POLICY.maxReminderLead, Math.ceil(contextWindow * HANDOVER_POLICY.reminderPercent / 100))) : undefined
+  return { ...facts, contextWindow, routeMaxInput, checkpointAt, handoverAt, handoverReserve }
 }
 
 // Input windows from the DSH route catalog. Keep the eco variant distinct.

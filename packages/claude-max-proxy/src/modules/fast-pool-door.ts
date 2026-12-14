@@ -24,6 +24,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ProxyModule, RouteDefinition } from '../module.js'
 import { firstInputGuard } from '../codex-cold-guard.js'
+import { listModelFacts } from '../../../../src/model-facts.js'
 import { resolveProviderForModel } from '../provider-for-model.js'
 import { chooseProvider, FastPoolPins, membersFromUnified, ratesByProviderFromSamples, type PoolConfigEntry } from '../fast-pool.js'
 import { UNIFIED_QUOTA_JSON } from '../quota-unified.js'
@@ -163,6 +164,30 @@ function decideRole(role: string, session: string | null): Record<string, unknow
 
 export function createFastPoolDoorModule(): ProxyModule {
   const routes: RouteDefinition[] = [{
+    method: 'GET',
+    path: '/model-facts',
+    // Read-only even on first use. Never run decideRole or seed grandfather pins here.
+    handler: async (req) => {
+      const url = new URL(req.url)
+      const name = url.searchParams.get('name')?.trim()
+      if (!name) return Response.json({ version: 1, models: listModelFacts() })
+      const session = url.searchParams.get('session')
+      const cfg = loadConfig()
+      const facts = resolveProviderForModel(name, role => {
+        const rc = cfg.enabled && Object.hasOwn(cfg.roles, role) ? cfg.roles[role] : undefined
+        if (!rc) return null
+        if (session) {
+          const pin = pins.peek(pinKey(role, session), Date.now(), rc.pinTtlMs)
+          if (pin) return pin
+          const old = rc.grandfather
+          if (old?.sessions.includes(session)) return { provider: old.provider, model: old.model, pinned: false }
+        }
+        // A quota-dependent choice is unknown until assigned.
+        return rc.fixed ? { ...rc.fixed, pinned: false } : null
+      })
+      return Response.json({ version: 1, ...facts }, { headers: { 'cache-control': 'no-store' } })
+    },
+  }, {
     method: 'GET',
     path: '/pool/role',
     handler: async (req) => {

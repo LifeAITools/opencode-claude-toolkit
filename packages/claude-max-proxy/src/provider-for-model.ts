@@ -6,14 +6,14 @@
  * из имени НЕЛЬЗЯ. Кто шлёт письма-прогрев (реестр присутствия), должен спросить прокси: «чей это агент и сколько у него
  * живёт кэш».
  *
- * ПОРЯДОК ОТВЕТА (первый подходящий): (1) роль из пула — решение прокси на эту сессию (закреплено на 12 ч);
+ * ПОРЯДОК ОТВЕТА (первый подходящий): (1) роль из пула — решение прокси на эту сессию (с учётом срока закрепления роли);
  * (2) имя, которое само называет поставщика — по префиксу и суффиксу; (3) не знаем — `provider: null`, а НЕ догадка.
- * СРОК — из `cacheLifetimeFor(provider)`: нет данных → null.
+ * СРОК — из `modelFactsFor(provider, model)`: нет данных → null.
  *
- * ПОДМЕНА В ХОДЕ СЕССИИ: нет. Закрепление «роль:сессия» держится POOL_PIN_TTL_MS (12 ч), живую сессию прокси не
+ * ПОДМЕНА В ХОДЕ СЕССИИ: нет. Закрепление «роль:сессия» учитывает настройки роли, живую сессию прокси не
  * переселяет; поэтому ответ верен для сессии на смену, а `pinned` в ответе говорит, закреплено ли оно уже.
  */
-import { cacheLifetimeFor, type CacheLifetime } from '../../../src/cache-lifetime.js'
+import { modelFactsFor, type ModelFacts } from '../../../src/model-facts.js'
 
 export type ProviderVia = 'pool' | 'name' | 'unknown'
 
@@ -24,7 +24,8 @@ export interface ProviderForModel {
   via: ProviderVia
   /** Закреплена ли пара за этой сессией (только для роли из пула). */
   pinned: boolean | null
-  cacheLifetime: CacheLifetime | null
+  cacheLifetime: ModelFacts['cacheLifetime']
+  modelFacts?: ModelFacts | null
 }
 
 export interface PoolAnswer { provider: string | null; model?: string; pinned?: boolean }
@@ -36,7 +37,7 @@ export interface PoolAnswer { provider: string | null; model?: string; pinned?: 
  * осталось. Список закрытый и называется здесь, в одном месте: незнакомый префикс не срезается (имя остаётся как есть и
  * получает `unknown`, а не догадку). Правило разбора принадлежит этой двери, а не тому, кто её читает.
  */
-const ROUTE_PREFIXES = ['opencode:', 'dsh:', 'kiberos-claude/', 'kiberos-go/', 'bailian-cli/', 'opencode-go/', 'opencode/'] as const
+const ROUTE_PREFIXES = ['opencode:', 'dsh:', 'kiberos-claude/', 'kiberos-go/', 'kiberos-go-spark/', 'kiberos-go-gemini/', 'kiberos-go-kimi/', 'kiberos-go-minimax/', 'kiberos-go-beam/', 'bailian-cli/', 'opencode-go/', 'opencode/'] as const
 
 export function stripRoutePrefix(name: string): string {
   let n = name.trim()
@@ -67,9 +68,13 @@ export function resolveProviderForModel(name: string, ask: (role: string) => Poo
   const bare = stripRoutePrefix(name)
   const pooled = ask(bare)
   if (pooled && typeof pooled.provider === 'string' && pooled.provider) {
-    return { name, provider: pooled.provider, model: pooled.model ?? null, via: 'pool', pinned: pooled.pinned ?? null, cacheLifetime: cacheLifetimeFor(pooled.provider) }
+    const modelFacts = pooled.model ? modelFactsFor(pooled.provider, pooled.model) : null
+    return { name, provider: pooled.provider, model: pooled.model ?? null, via: 'pool', pinned: pooled.pinned ?? null, modelFacts, cacheLifetime: modelFacts?.cacheLifetime ?? null }
   }
   const named = providerFromName(name)
-  if (named) return { name, provider: named.provider, model: named.model, via: 'name', pinned: null, cacheLifetime: cacheLifetimeFor(named.provider) }
+  if (named) {
+    const modelFacts = modelFactsFor(named.provider, named.model)
+    return { name, ...named, via: 'name', pinned: null, modelFacts, cacheLifetime: modelFacts?.cacheLifetime ?? null }
+  }
   return { name, provider: null, model: null, via: 'unknown', pinned: null, cacheLifetime: null }
 }

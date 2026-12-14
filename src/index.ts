@@ -188,6 +188,9 @@ export {
   supportsAdaptiveThinking,
   supportsSamplingParams,
 } from './models.js'
+export { listModelFacts, modelFactsFor } from './model-facts.js'
+export type { ModelFacts } from './model-facts.js'
+export type { CacheLifetime } from './cache-lifetime.js'
 export type { ModelMetadata } from './models.js'
 
 // Per-organization credential vault (multi-org session support)

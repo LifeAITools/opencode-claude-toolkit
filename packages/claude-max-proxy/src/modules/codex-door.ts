@@ -49,7 +49,8 @@ import {
 } from '../spark-translate.js'
 
 /** Closed list on purpose: only the newest of each line (founder, TG 106828). CODEX_MODELS overrides it. */
-export const DEFAULT_CODEX_MODELS = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] as const
+import { DEFAULT_CODEX_MODELS } from '../../../../src/model-facts.js'
+export { DEFAULT_CODEX_MODELS }
 
 export function codexModels(override: string | undefined): string[] {
   const list = (override ?? '').split(',').map(s => s.trim()).filter(Boolean)

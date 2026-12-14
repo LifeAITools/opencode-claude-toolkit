@@ -132,11 +132,16 @@ export class FastPoolPins {
     return added
   }
 
+  peek(sessionId: string, nowMs: number, ttlMs: number = POOL_PIN_TTL_MS): ResolvedPick | null {
+    const p = this.pins.get(sessionId)
+    return p && nowMs - p.at < ttlMs ? { provider: p.provider, model: p.model, why: 'pin', pinned: true } : null
+  }
+
   resolve(sessionId: string | null, choose: () => PoolPick | null, nowMs: number, ttlMs: number = POOL_PIN_TTL_MS): ResolvedPick | null {
     if (sessionId) {
-      const p = this.pins.get(sessionId)
-      if (p && nowMs - p.at < ttlMs) return { provider: p.provider, model: p.model, why: 'pin', pinned: true }
-      if (p) this.pins.delete(sessionId)
+      const p = this.peek(sessionId, nowMs, ttlMs)
+      if (p) return p
+      this.pins.delete(sessionId)
     }
     const picked = choose()
     if (!picked) return null

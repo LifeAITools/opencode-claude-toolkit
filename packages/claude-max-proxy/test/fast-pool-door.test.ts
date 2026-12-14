@@ -94,3 +94,26 @@ describe('door answer', () => {
     expect(await get(join(dir, 'pins5.json'), 'role=lat-fast&session=s')).toMatchObject({ enabled: false })
   })
 })
+
+test('read-only model facts never seed or create a pin and respect old sessions', async () => {
+  const path = join(dir, 'facts-pins.json')
+  const cfg = cfgFile({ enabled: true, roles: { 'lat-fast': {
+    fixed: { provider: 'open-design', model: 'deepseek-v4.1-flash-eco-od' },
+    grandfather: { sessions: ['old'], provider: 'anthropic', model: 'claude-haiku-5-5' },
+  } } })
+  writeFileSync(path, '{"pins":{}}')
+  _setPoolPathsForTest(cfg, path)
+  const route = createFastPoolDoorModule().routes.find(r => r.path === '/model-facts')!
+  const read = async (q: string) => (await route.handler(new Request('http://x/model-facts?' + q), {} as any)).json() as Promise<any>
+  expect((await read('')).models.length).toBeGreaterThan(20)
+  expect(await read('name=lat-fast&session=old')).toMatchObject({ provider: 'anthropic', pinned: false })
+  expect(await read('name=lat-fast&session=new')).toMatchObject({ provider: 'open-design', pinned: false })
+  expect(readFileSync(path, 'utf8')).toBe('{"pins":{}}')
+  await get(path, 'role=lat-fast&session=new')
+  const original = readFileSync(path, 'utf8')
+  expect(await read('name=lat-fast&session=old')).toMatchObject({ provider: 'anthropic', pinned: true })
+  expect(await read('name=lat-fast&session=new')).toMatchObject({ provider: 'open-design', pinned: true })
+  expect(readFileSync(path, 'utf8')).toBe(original)
+  expect(await read('name=kiberos-go-spark/muse-spark-1.3-contributor')).toMatchObject({ cacheLifetime: { minutes: 30 } })
+  expect(await read('name=kiberos-go-kimi/kimi-k3.1-pro-go')).toMatchObject({ cacheLifetime: null })
+})

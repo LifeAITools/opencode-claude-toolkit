@@ -1,0 +1,8 @@
+[Unit]
+Description=Check Codex cache misses every minute
+[Timer]
+OnCalendar=minutely
+AccuracySec=3s
+Persistent=true
+[Install]
+WantedBy=timers.target

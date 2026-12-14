@@ -1,0 +1,7 @@
+[Unit]
+Description=Audit large Codex uncached inputs from the local proxy ledger and journal
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 %h/projects/vibe/claude-code-sdk/packages/claude-max-proxy/scripts/codex_cold_watch.py

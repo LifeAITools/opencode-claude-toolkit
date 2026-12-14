@@ -275,6 +275,33 @@ describe('codex door: request path', () => {
     expect(unknown.seen[0].headers['session_id']).toBe('shared:gpt-6.2-sol')
   })
 
+  test('the group is decided once at birth: a session known before keeps its own number, a newborn keeps its group after the share changes', async () => {
+    const SYS = 'You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent.\n\nWork.'
+    const old = deps()
+    old.d.births.add('ses_old')   // родилась до механизма
+    old.d.config.codexSharedSessionPercent = 100
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: SYS, messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }] }, { sessionId: 'ses_old' }, old.d)
+    expect(old.seen[0].headers['session_id']).toBe('ses_old')
+    expect(old.events.find(e => e.kind === 'CODEX_REQUEST')).toMatchObject({ cacheArm: 'off' })
+
+    const born = deps()
+    born.d.config.codexSharedSessionPercent = 100
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: SYS, messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_new' }, born.d)
+    expect(born.seen[0].headers['session_id']).toBe('shared:gpt-6.2-sol')
+    born.d.config.codexSharedSessionPercent = 0   // долю выключили — живая сессия не переезжает
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: SYS, messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }] }, { sessionId: 'ses_new' }, born.d)
+    expect(born.seen[1].headers['session_id']).toBe('shared:gpt-6.2-sol')
+  })
+
+  test('the group survives a proxy restart (registry on disk)', async () => {
+    const a = deps()
+    a.d.config.codexSharedSessionPercent = 100
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: 'You are a coding agent.', messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_persist' }, a.d)
+    const reborn = new CodexBirthRegistry(join(dir, 'births.json'), () => now)
+    expect(reborn.has('ses_persist')).toBe(true)
+    expect(reborn.armOf('ses_persist')).toBe('shared')
+  })
+
   test('nobody chose an effort → the role default goes upstream and says so', async () => {
     const { d, seen, events } = deps()
     await serveCodexRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_b' }, d)

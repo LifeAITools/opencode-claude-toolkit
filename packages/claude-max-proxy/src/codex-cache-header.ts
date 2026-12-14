@@ -12,6 +12,9 @@
  *     ~13k токенов (замер 797 новых сессий: coding agent / reviewer / без метки читают одно и то же 13 056), поэтому делить их
  *     по ролям значило бы отнять у профессий шанс читать общее. Две разные головы под одним именем друг друга не затирают (опыт 14.12).
  *   - Внутренний номер сессии (сторож рождений, журнал, учёт) НЕ меняется: подменяется только строка, уходящая поставщику.
+ *   - ТОЛЬКО новая сессия (рождена после включения) и только пока запрос мал (≤ SHARED_MAX_INPUT_TOKENS): живые и большие не трогаем.
+ *     Размер смотрим ТОЛЬКО при рождении: группа решается один раз (реестр рождений хранит её на диске) и до конца жизни сессии
+ *     не меняется — смена заголовка посреди разговора стоила бы холодной записи всего контекста.
  *   - percent = 0 (по умолчанию) — выключено, поведение прежнее. Откат — одна настройка CODEX_SHARED_SESSION_PERCENT.
  * Чистый модуль: ни сети, ни файлов.
  */
@@ -32,9 +35,16 @@ export function bucketOf(sessionId: string): number {
   return ((h[0]! << 8) | h[1]!) % 100
 }
 
+/** Выше этого размера запроса сессию в общую группу не берём: ради опыта нельзя рисковать большим кэшем (слово фаундера 14.12, TG 108080). */
+export const SHARED_MAX_INPUT_TOKENS = 30_000
+
 export function chooseCacheSessionHeader(opts: {
   sessionId: string
   model: string
+  /** Рождена ли сессия ПОСЛЕ включения сравнения (по реестру рождений). Старая живая сессия никогда не получает общее имя. */
+  bornAfterEnable: boolean
+  /** Грубый размер ТЕКУЩЕГО запроса в токенах; null — неизвестен (тогда в общую группу не берём). */
+  approxTokens: number | null
   /** Не влияет на выбор (оставлено, чтобы вызов не менялся); общее имя только по модели. */
   role?: string | null
   percent: number
@@ -42,6 +52,9 @@ export function chooseCacheSessionHeader(opts: {
   const { sessionId, model } = opts
   const percent = Number.isFinite(opts.percent) ? Math.max(0, Math.min(100, Math.floor(opts.percent))) : 0
   if (!sessionId || percent <= 0) return { value: sessionId, arm: 'off' }
+  // Старая живая сессия и большой запрос: заголовок не трогаем и в сравнение не берём (ни shared, ни control).
+  if (!opts.bornAfterEnable) return { value: sessionId, arm: 'off' }
+  if (opts.approxTokens === null || opts.approxTokens > SHARED_MAX_INPUT_TOKENS) return { value: sessionId, arm: 'off' }
   if (bucketOf(sessionId) < percent) return { value: `shared:${model}`, arm: 'shared' }
   return { value: sessionId, arm: 'control' }
 }

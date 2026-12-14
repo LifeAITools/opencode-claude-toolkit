@@ -31,7 +31,7 @@ import { readCallerSession, resolveSessionIdentity } from '../session-identity.j
 import { hasMarkerInLastUserMessage } from './go-door.js'
 import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.js'
 import { appendCodexUsage, roleFromInstructions } from '../codex-usage-ledger.js'
-import { chooseCacheSessionHeader } from '../codex-cache-header.js'
+import { chooseCacheSessionHeader, type CacheArm } from '../codex-cache-header.js'
 import { resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
   translateToResponsesBody,
@@ -75,6 +75,8 @@ const BIRTH_TTL_MS = 30 * 24 * 3_600_000
 /** Sessions whose first turn the door has seen. On disk: the rule must survive a proxy restart. */
 export class CodexBirthRegistry {
   private readonly seen = new Map<string, number>()
+  /** Группа сравнения общего session_id, решённая ОДИН РАЗ при рождении сессии и больше не меняющаяся (смена доли не должна перебрасывать живую сессию). */
+  private readonly arms = new Map<string, CacheArm>()
   constructor(private readonly path: string, private readonly now: () => number = () => Date.now()) {
     try {
       if (existsSync(path)) {
@@ -82,18 +84,32 @@ export class CodexBirthRegistry {
         for (const [id, at] of Object.entries<any>(raw?.sessions ?? {})) {
           if (id && typeof at === 'number' && now() - at < BIRTH_TTL_MS) this.seen.set(id, at)
         }
+        for (const [id, arm] of Object.entries<any>(raw?.arms ?? {})) {
+          if (this.seen.has(id) && (arm === 'shared' || arm === 'control' || arm === 'off')) this.arms.set(id, arm)
+        }
       }
     } catch { /* unreadable registry starts empty: the guard then refuses old conversations, which is the safe side */ }
   }
   has(id: string): boolean { return this.seen.has(id) }
+  /** Группа, решённая при рождении; undefined — сессия родилась ДО этого механизма (общего имени ей не давать). */
+  armOf(id: string): CacheArm | undefined { return this.arms.get(id) }
+  setArm(id: string, arm: CacheArm): void {
+    if (!id || this.arms.has(id)) return
+    this.arms.set(id, arm)
+    this.persist()
+  }
   add(id: string): void {
     if (!id || this.seen.has(id)) return
     this.seen.set(id, this.now())
+    this.persist()
+  }
+  private persist(): void {
     try {
       mkdirSync(dirname(this.path), { recursive: true })
       const tmp = `${this.path}.tmp-${process.pid}`
       const sessions = Object.fromEntries([...this.seen].filter(([, at]) => this.now() - at < BIRTH_TTL_MS))
-      writeFileSync(tmp, JSON.stringify({ version: 1, sessions }))
+      const arms = Object.fromEntries([...this.arms].filter(([id]) => id in sessions))
+      writeFileSync(tmp, JSON.stringify({ version: 1, sessions, arms }))
       renameSync(tmp, this.path)
     } catch { /* the registry lives in memory for this run; nothing else may break on it */ }
   }
@@ -271,7 +287,7 @@ export interface CodexDeps {
   models: string[]
   emit: (event: Record<string, unknown>) => void
   tokens: Pick<CodexTokenStore, 'get' | 'forceRefresh'>
-  births: Pick<CodexBirthRegistry, 'has' | 'add'>
+  births: Pick<CodexBirthRegistry, 'has' | 'add' | 'armOf' | 'setArm'>
   quotaPath: string
   /** Directory of the per-week usage ledgers (one file per weekly window). */
   usageLedgerDir: string
@@ -321,7 +337,8 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   }
   if (!body.messages?.length) return sparkErrorResponse(400, 'messages is required', 'invalid_request_error')
 
-  if (!deps.births.has(sessionId)) {
+  const knownBefore = deps.births.has(sessionId)
+  if (!knownBefore) {
     const markerOk = hasMarkerInLastUserMessage(body, cfg.goRewriteGuardMarker)
     if (!markerOk && !isFirstTurn(body)) {
       const tokens = approxTokens(body)
@@ -371,9 +388,19 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   }
 
   // Что уходит поставщику заголовком session_id (кэш ChatGPT привязан к нему): по умолчанию номер сессии, у части новых — общий «роль+модель».
-  const cacheHeader = chooseCacheSessionHeader({
-    sessionId, model: body.model, role: sessionRole(sessionId, body), percent: cfg.codexSharedSessionPercent ?? 0,
-  })
+  const cacheHeader = (() => {
+    const fixed = deps.births.armOf(sessionId)
+    // Сессия уже имеет группу — она не меняется до конца жизни, какую бы долю ни выставили потом.
+    if (fixed === 'shared') return { value: `shared:${body.model}`, arm: 'shared' as CacheArm }
+    if (fixed !== undefined) return { value: sessionId, arm: fixed }
+    // Группы нет: решаем ТОЛЬКО для рождающейся сессии; ранее известная (родилась до механизма) остаётся на своём номере.
+    const choice = chooseCacheSessionHeader({
+      sessionId, model: body.model, role: sessionRole(sessionId, body), percent: cfg.codexSharedSessionPercent ?? 0,
+      bornAfterEnable: !knownBefore, approxTokens: approxTokens(body),
+    })
+    if (!knownBefore) deps.births.setArm(sessionId, choice.arm)
+    return choice
+  })()
   emit({
     level: 'info', kind: EVENT.CODEX_REQUEST, sessionId,
     model: body.model, stream: body.stream === true, hasTools: !!(body.tools?.length),

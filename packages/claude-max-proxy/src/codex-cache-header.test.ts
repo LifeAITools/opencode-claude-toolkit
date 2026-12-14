@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'bun:test'
 import { bucketOf, chooseCacheSessionHeader } from './codex-cache-header'
 
-const base = { sessionId: 'ses_1', model: 'gpt-6.2-sol', role: 'coding agent' }
+const base = { sessionId: 'ses_1', model: 'gpt-6.2-sol', role: 'coding agent', bornAfterEnable: true, approxTokens: 5000 as number | null }
 
 describe('chooseCacheSessionHeader', () => {
   test('percent 0 (default) → the session number, comparison off', () => {
@@ -36,6 +36,14 @@ describe('chooseCacheSessionHeader', () => {
       expect(a).toEqual(b)
       if (a.arm === 'control') expect(a.value).toBe(id)
     }
+  })
+  test('a session born before the comparison is never touched, whatever its bucket', () => {
+    expect(chooseCacheSessionHeader({ ...base, bornAfterEnable: false, percent: 100 })).toEqual({ value: 'ses_1', arm: 'off' })
+  })
+  test('a big request never joins the shared group (founder: no experiment on big sessions)', () => {
+    expect(chooseCacheSessionHeader({ ...base, approxTokens: 30_001, percent: 100 })).toEqual({ value: 'ses_1', arm: 'off' })
+    expect(chooseCacheSessionHeader({ ...base, approxTokens: 30_000, percent: 100 }).arm).toBe('shared')
+    expect(chooseCacheSessionHeader({ ...base, approxTokens: null, percent: 100 }).arm).toBe('off')
   })
   test('out-of-range percent is clamped, garbage means off', () => {
     expect(chooseCacheSessionHeader({ ...base, percent: 250 }).arm).toBe('shared')

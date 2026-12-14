@@ -21,6 +21,7 @@
 
 import { createHash } from 'crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ModuleContext, ProxyModule, RouteDefinition } from '../module.js'
 import type { ProxyConfig } from '../config.js'
@@ -31,7 +32,7 @@ import { readCallerSession, resolveSessionIdentity } from '../session-identity.j
 import { hasMarkerInLastUserMessage } from './go-door.js'
 import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.js'
 import { appendCodexUsage, roleFromInstructions } from '../codex-usage-ledger.js'
-import { chooseCacheSessionHeader, SharedNameLoad, type CacheArm } from '../codex-cache-header.js'
+import { chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
 import { resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
   translateToResponsesBody,
@@ -74,6 +75,18 @@ function approxTokens(body: unknown): number {
 
 // ─── Birth registry ────────────────────────────────────────────────────────────────────────────────
 
+type PinnedHead = { digest: string; trunk?: string }
+
+export function readLineage(dir: string | undefined, session: string): Lineage | undefined {
+  if (!dir) return
+  const id = createHash('sha256').update(session).digest('hex').slice(0, 32)
+  try {
+    const { trunk, parent } = JSON.parse(readFileSync(join(dir, id + '.json'), 'utf8'))
+    const valid = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{32}$/.test(v)
+    if (valid(trunk) && (parent === null || valid(parent))) return { trunk, parent }
+  } catch { /* Older or non-DSH client. Select using the translated prefix alone. */ }
+}
+
 const BIRTH_TTL_MS = 30 * 24 * 3_600_000
 
 /** Sessions whose first turn the door has seen. On disk: the rule must survive a proxy restart. */
@@ -82,6 +95,7 @@ export class CodexBirthRegistry {
   /** Группа сравнения общего session_id, решённая ОДИН РАЗ при рождении сессии и больше не меняющаяся (смена доли не должна перебрасывать живую сессию). */
   private readonly arms = new Map<string, CacheArm>()
   /** Готовое имя заголовка, выданное при рождении (для shared — с хэшем инструментов и ведром): смена числа вёдер или набора не переселяет живую сессию. */
+  private readonly heads = new Map<string, PinnedHead>()
   private readonly names = new Map<string, string>()
   constructor(private readonly path: string, private readonly now: () => number = () => Date.now()) {
     try {
@@ -92,6 +106,9 @@ export class CodexBirthRegistry {
         }
         for (const [id, arm] of Object.entries<any>(raw?.arms ?? {})) {
           if (this.seen.has(id) && (arm === 'shared' || arm === 'control' || arm === 'off')) this.arms.set(id, arm)
+        }
+        for (const [id, head] of Object.entries<any>(raw?.heads ?? {})) {
+          if (this.seen.has(id) && typeof head?.digest === 'string') this.heads.set(id, head)
         }
         for (const [id, name] of Object.entries<any>(raw?.names ?? {})) {
           if (this.seen.has(id) && typeof name === 'string' && name.length > 0 && name.length < 200) this.names.set(id, name)
@@ -104,10 +121,13 @@ export class CodexBirthRegistry {
   armOf(id: string): CacheArm | undefined { return this.arms.get(id) }
   /** Готовое имя заголовка, решённое при рождении; undefined — не решалось (или родилась до механизма). */
   nameOf(id: string): string | undefined { return this.names.get(id) }
-  setArm(id: string, arm: CacheArm, name?: string): void {
+  headOf(id: string): PinnedHead | undefined { return this.heads.get(id) }
+  setArm(id: string, arm: CacheArm, name?: string, head?: PinnedHead): void {
     if (!id || this.arms.has(id)) return
+    if (!this.seen.has(id)) this.seen.set(id, this.now())
     this.arms.set(id, arm)
     if (name) this.names.set(id, name)
+    if (head) this.heads.set(id, head)
     this.persist()
   }
   add(id: string): void {
@@ -122,7 +142,8 @@ export class CodexBirthRegistry {
       const sessions = Object.fromEntries([...this.seen].filter(([, at]) => this.now() - at < BIRTH_TTL_MS))
       const arms = Object.fromEntries([...this.arms].filter(([id]) => id in sessions))
       const names = Object.fromEntries([...this.names].filter(([id]) => id in sessions))
-      writeFileSync(tmp, JSON.stringify({ version: 1, sessions, arms, names }))
+      const heads = Object.fromEntries([...this.heads].filter(([id]) => id in sessions))
+      writeFileSync(tmp, JSON.stringify({ version: 1, sessions, arms, names, heads }))
       renameSync(tmp, this.path)
     } catch { /* the registry lives in memory for this run; nothing else may break on it */ }
   }
@@ -304,13 +325,13 @@ export interface CodexDeps {
   models: string[]
   emit: (event: Record<string, unknown>) => void
   tokens: Pick<CodexTokenStore, 'get' | 'forceRefresh'>
-  births: Pick<CodexBirthRegistry, 'has' | 'add' | 'armOf' | 'setArm' | 'nameOf'>
+  births: Pick<CodexBirthRegistry, 'has' | 'add' | 'armOf' | 'setArm' | 'nameOf'> & Partial<Pick<CodexBirthRegistry, 'headOf'>>
   quotaPath: string
   /** Directory of the per-week usage ledgers (one file per weekly window). */
   usageLedgerDir: string
   /** Нагрузка на общие имена (в памяти); нет — создаётся на дверь. */
   sharedLoad?: SharedNameLoad
-  affinityPath?: string
+  lineageDir?: string
   fetchImpl?: typeof fetch
   now?: () => number
 }
@@ -368,7 +389,6 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
         'Start a NEW session for this model: an old session is restarted, not migrated.',
         'invalid_request_error')
     }
-    deps.births.add(sessionId)
   }
 
   let auth: CodexAuth
@@ -418,6 +438,10 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     toolsHash: shortHash(JSON.stringify((translation.body as any).tools ?? [])),
     instrHash: shortHash(instructions),
   }
+  let digest: string | undefined
+  const headDigest = () => digest ??= createHash('sha256')
+    .update(JSON.stringify([body.model, (translation.body as any).tools ?? [], instructions])).digest('hex')
+  let lineage: Lineage | undefined
   const cacheHeader = (() => {
     const fixed = deps.births.armOf(sessionId)
     // Сессия уже имеет группу и имя — они не меняются до конца её жизни, какую бы долю или число вёдер ни выставили потом.
@@ -428,21 +452,26 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       sessionId, model: body.model, role: sessionRole(sessionId, body), percent: cfg.codexSharedSessionPercent ?? 0,
       bornAfterEnable: !knownBefore, approxTokens: approxTokens(body),
       toolsHash: headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
-      pickBucket: (prefix) => load.pickBucket(prefix, buckets, cap, instructions),
+      pickBucket: (prefix) => {
+        lineage = readLineage(deps.lineageDir, sessionId)
+        return load.pickBucket(prefix, buckets, cap, instructions, lineage)
+      },
     })
-    if (!knownBefore) deps.births.setArm(sessionId, choice.arm, choice.arm === 'shared' ? choice.value : undefined)
+    // No await between deciding and pinning. Concurrent first requests reuse the first assignment.
+    if (!knownBefore) {
+      if (choice.arm === 'shared') deps.births.setArm(sessionId, choice.arm, choice.value, { digest: headDigest(), trunk: lineage?.trunk })
+      else deps.births.setArm(sessionId, choice.arm)
+    }
     return choice
   })()
-  const publish = () => publishAffinity(deps.affinityPath, load, cfg)
-  if (cacheHeader.arm === 'shared') {
-    load.record(cacheHeader.value)
-    publish()
-  }
+  const pinned = deps.births.headOf?.(sessionId)
+  const headChanged = pinned !== undefined && pinned.digest !== headDigest()
+  if (cacheHeader.arm === 'shared') load.record(cacheHeader.value)
   emit({
     level: 'info', kind: EVENT.CODEX_REQUEST, sessionId,
     model: body.model, stream: body.stream === true, hasTools: !!(body.tools?.length),
     effort: effort.effort, effortSource: effort.source, turns: body.messages.length,
-    cacheArm: cacheHeader.arm,
+    cacheArm: cacheHeader.arm, headChanged, trunk: pinned?.trunk,
   })
 
   const upstreamHeaders: Record<string, string> = {
@@ -526,10 +555,9 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       droppedReasoning,
       ...(rate ? { windows: rate.windows.map(w => `${w.name}:${Math.round((w.usedFraction ?? 0) * 1000) / 10}%`) } : {}),
     })
-    if (cacheHeader.arm === 'shared' && final && usage.input_tokens + usage.cached_tokens > 0
+    if (cacheHeader.arm === 'shared' && !headChanged && final && usage.input_tokens + usage.cached_tokens > 0
         && cacheHeader.value.startsWith('shared:' + body.model + ':' + headHashes.toolsHash + ':')) {
-      load.complete(sessionId, cacheHeader.value, instructions)
-      publish()
+      load.complete(sessionId, cacheHeader.value, instructions, pinned?.trunk)
     }
     // The same turn next to the weekly meter reading, so a model can be priced by the span between two meter steps.
     const week = rate?.windows.find(w => w.name === 'week')
@@ -568,17 +596,6 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
 
 // ─── Module ───────────────────────────────────────────────────────────────────────────────────────
 
-function publishAffinity(path: string | undefined, load: SharedNameLoad, cfg: CodexDoorConfig) {
-  if (!path) return
-  try {
-    mkdirSync(dirname(path), { recursive: true })
-    const tmp = path + '.' + process.pid + '.tmp'
-    const snapshot = load.snapshot(cfg.codexSharedSessionPercent ?? 0, cfg.codexSharedBuckets ?? 1, cfg.codexSharedBucketRpmCap ?? 10)
-    writeFileSync(tmp, JSON.stringify(snapshot), { mode: 0o600 })
-    renameSync(tmp, path)
-  } catch { /* Optional local hint. Never fail a request over telemetry. */ }
-}
-
 let ctx: ModuleContext
 
 export function createCodexDoorModule(): ProxyModule {
@@ -611,7 +628,7 @@ export function createCodexDoorModule(): ProxyModule {
       emit: (e) => ctx.emit(e as any),
       tokens: store,
       births: new CodexBirthRegistry(join(CLAUDE_LOCAL, 'codex-sessions.json')),
-      affinityPath: join(CLAUDE_LOCAL, 'codex-affinity-v1.json'),
+      lineageDir: join(homedir(), '.dsh', 'head-prints', 'packer', 'lineage-v1'),
       quotaPath: join(CLAUDE_LOCAL, 'codex-quota.json'),
       usageLedgerDir: join(CLAUDE_LOCAL, 'codex-usage'),
     }
@@ -651,10 +668,6 @@ export function createCodexDoorModule(): ProxyModule {
   return {
     name: 'codex-door',
     routes,
-    init(c) {
-      ctx = c
-      // Publish an empty cohort before DSH assembles even the first request.
-      publishAffinity(join(CLAUDE_LOCAL, 'codex-affinity-v1.json'), new SharedNameLoad(), c.config)
-    },
+    init(c) { ctx = c },
   }
 }

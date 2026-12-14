@@ -65,7 +65,8 @@ function fingerprint(text: string) {
   return { blocks, exact: digest(text), length: bytes.length }
 }
 
-type Recent = { at: number; name: string; head: ReturnType<typeof fingerprint> }
+export type Lineage = { trunk: string; parent: string | null }
+type Recent = { trunk?: string; at: number; name: string; head: ReturnType<typeof fingerprint> }
 
 export class SharedNameLoad {
   private readonly hits = new Map<string, number[]>()
@@ -86,36 +87,22 @@ export class SharedNameLoad {
     return this.trim(this.hits.get(name) ?? [], this.now()).length
   }
 
-  complete(session: string, name: string, instructions: string): void {
+  complete(session: string, name: string, instructions: string, trunk?: string): void {
     const id = digest(session)
     this.recent.delete(id)
-    this.recent.set(id, { at: this.now(), name, head: fingerprint(instructions) })
+    this.recent.set(id, { trunk, at: this.now(), name, head: fingerprint(instructions) })
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
   }
 
-  // DSH joins its own print by hashed session id. No instructions or tool bodies cross processes.
-  snapshot(percent: number, buckets: number, cap: number) {
-    const at = this.now()
-    const rows = []
-    for (const [id, r] of this.recent) {
-      if (at - r.at >= RECENT_MS) { this.recent.delete(id); continue }
-      const bucket = Number(r.name.split(':').pop())
-      if (bucket < Math.min(64, Math.max(1, buckets))) {
-        rows.push({ id, name: r.name, at: r.at, rpm: this.perMinute(r.name) })
-      }
-    }
-    return { version: 1, at, percent, cap, rows }
-  }
-
-  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = ''): number {
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
     const loads = Array.from({ length: n }, (_, i) => this.perMinute(namePrefix + ':' + i))
     const min = Math.min(...loads)
     const head = fingerprint(instructions)
     const now = this.now()
     let best = loads.findIndex(load => load < cap || (min >= cap && load === min))
-    let longest = -1, latest = -1
-    for (const r of this.recent.values()) {
+    let longest = -1, nearest = -1, latest = -1
+    for (const [id, r] of this.recent) {
       if (now - r.at >= RECENT_MS) continue
       const i = Number(r.name.split(':').pop())
       if (r.name !== namePrefix + ':' + i || loads[i] === undefined) continue
@@ -128,7 +115,10 @@ export class SharedNameLoad {
           length += 256
         }
       }
-      if (length > longest || (length === longest && r.at > latest)) {
+      // Translated bytes take precedence. Break ties by direct reference, family, then recency.
+      const affinity = lineage?.parent === id ? 2 : lineage && lineage.trunk === r.trunk ? 1 : 0
+      if (length > longest || (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))) {
+        nearest = affinity
         best = i
         longest = length
         latest = r.at

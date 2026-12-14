@@ -4,11 +4,12 @@
  * раз повторила запрос. Главное — не тратить одноразовый ключ обновления зря.
  */
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CodexAuthError } from './codex-token'
-import { serveCodexRequest, type CodexDeps } from './modules/codex-door'
+import { CodexBirthRegistry, serveCodexRequest, type CodexDeps } from './modules/codex-door'
 
 const auth = (token: string) => ({ accessToken: token, refreshToken: 'r', idToken: 'i', expiresAt: 9e9, accountId: 'acc-1', email: 'a@x' }) as any
 const SSE_OK = [
@@ -81,4 +82,40 @@ describe('дверь Codex: 401 token_expired', () => {
     expect((await serveCodexRequest(body, { sessionId: 's1' }, s.deps)).status).toBe(200)
     expect(refreshed).toBe(0)
   })
+})
+
+test('DSH lineage, session header and translated head survive concurrent birth and restart', async () => {
+  const { deps, events } = setup([ok], async () => auth('unused'))
+  const dir = mkdtempSync(join(tmpdir(), 'lineage-'))
+  const registry = join(dir, 'registry.json')
+  const sessionId = 'session-alpha'
+  const id = createHash('sha256').update(sessionId).digest('hex').slice(0, 32)
+  const file = join(dir, id + '.json')
+  const trunk = 'a'.repeat(32)
+  writeFileSync(file, JSON.stringify({ trunk, parent: null }))
+  deps.lineageDir = dir
+  deps.births = new CodexBirthRegistry(registry)
+  deps.config.codexSharedSessionPercent = 100
+  deps.config.codexSharedBuckets = 3
+  const headers: string[] = []
+  deps.fetchImpl = (async (_url, init) => {
+    headers.push(new Headers(init?.headers).get('session_id')!)
+    return ok()
+  }) as typeof fetch
+  const send = async (system = 'stable') => {
+    const response = await serveCodexRequest({ ...body, system }, { sessionId }, deps)
+    expect(response.status).toBe(200)
+    await response.text()
+  }
+  await Promise.all([send(), send()])
+  deps.births = new CodexBirthRegistry(registry)
+  deps.sharedLoad = undefined
+  deps.config.codexSharedSessionPercent = 0
+  writeFileSync(file, JSON.stringify({ trunk: 'b'.repeat(32), parent: null }))
+  await send()
+  await send('changed')
+  expect(headers[0]).toMatch(/^shared:gpt-6\.2-sol:[a-f0-9]{8}:0$/)
+  expect(new Set(headers).size).toBe(1)
+  expect(deps.births.headOf?.(sessionId)?.trunk).toBe(trunk)
+  expect(events.filter(e => e.kind === 'CODEX_REQUEST').map(e => e.headChanged)).toEqual([false, false, false, true])
 })

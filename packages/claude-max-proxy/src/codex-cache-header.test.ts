@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { describe, test, expect } from 'bun:test'
 import { SharedNameLoad, bucketOf, cacheBucketOf, chooseCacheSessionHeader } from './codex-cache-header'
 
@@ -116,16 +117,19 @@ describe('SharedNameLoad', () => {
     expect(pick()).toBe(1)
     now += 300_000
     expect(pick()).toBe(0)
-    expect(l.snapshot(10, 3, 1).rows).toHaveLength(0)
   })
-  test('only successful turns are advertised, no text or raw identifiers', () => {
-    const l = new SharedNameLoad(() => 123)
-    l.record(prefix + ':1')
-    expect(l.snapshot(10, 2, 10).rows).toHaveLength(0)
-    l.complete('private-session', prefix + ':1', 'secret instructions')
-    const snapshot = l.snapshot(10, 2, 10)
-    expect(snapshot.rows[0]?.rpm).toBe(1)
-    expect(JSON.stringify(snapshot)).not.toMatch(/private-session|secret instructions/)
-    expect(l.snapshot(10, 1, 10).rows).toHaveLength(0)
+  test('direct reference, then trunk, then recency within identical translated prefixes', () => {
+    let now = 0
+    const l = new SharedNameLoad(() => ++now)
+    l.complete('parent', prefix + ':2', 'same', 'root')
+    l.complete('sibling', prefix + ':1', 'same', 'root')
+    l.complete('other', prefix + ':0', 'same', 'other')
+    const lineage = { parent: createHash('sha256').update('parent').digest('hex').slice(0, 32), trunk: 'root' }
+    const pick = () => l.pickBucket(prefix, 3, 1, 'same', lineage)
+    expect(pick()).toBe(2)
+    l.record(prefix + ':2')
+    expect(pick()).toBe(1)
+    l.complete('sibling', prefix + ':1', 'different', 'root')
+    expect(pick()).toBe(0)
   })
 })

@@ -26,6 +26,9 @@ export interface CodexUsageRow {
   role?: string | null
   /** Группа сравнения общего session_id (codex-cache-header.ts): shared | control | off; у старых строк поля нет. */
   cacheArm?: string | null
+  /** 8 знаков sha256 от инструментов и от инструкций, уходящих поставщику; нужны, чтобы увидеть, какие пары голов бывают и что из них читает кэш. У старых строк поля нет. */
+  toolsHash?: string | null
+  instrHash?: string | null
 }
 
 /** One file per weekly window: `codex-usage-2026-12-19.jsonl`. No reset known → `codex-usage-unknown.jsonl`. */

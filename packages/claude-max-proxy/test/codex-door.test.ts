@@ -275,6 +275,22 @@ describe('codex door: request path', () => {
     expect(unknown.seen[0].headers['session_id']).toBe('shared:gpt-6.2-sol')
   })
 
+  test('the ledger row carries 8-char hashes of the tools and the instructions that go upstream', async () => {
+    const { d } = deps()
+    d.usageLedgerDir = join(dir, 'usage')
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: 'You are a coding agent.', tools: [{ name: 't1', description: 'd', input_schema: { type: 'object', properties: {} } }], messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_h1' }, d)
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: 'You are a reviewer.', tools: [{ name: 't1', description: 'd', input_schema: { type: 'object', properties: {} } }], messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_h2' }, d)
+    const { readCodexUsage } = await import('../src/codex-usage-ledger.js')
+    const { readdirSync } = await import('fs')
+    const f = readdirSync(d.usageLedgerDir).map(n => join(d.usageLedgerDir, n))[0]!
+    const rows = readCodexUsage(f)
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.toolsHash).toMatch(/^[0-9a-f]{8}$/)
+    expect(rows[0]!.instrHash).toMatch(/^[0-9a-f]{8}$/)
+    expect(rows[0]!.toolsHash).toBe(rows[1]!.toolsHash)      // те же инструменты — тот же хэш
+    expect(rows[0]!.instrHash).not.toBe(rows[1]!.instrHash)  // другая профессия — другой хэш инструкций
+  })
+
   test('the group is decided once at birth: a session known before keeps its own number, a newborn keeps its group after the share changes', async () => {
     const SYS = 'You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent.\n\nWork.'
     const old = deps()

@@ -64,6 +64,10 @@ export function isFirstTurn(body: MessagesRequest): boolean {
     && !(Array.isArray(m.content) && m.content.some((b: any) => b?.type === 'tool_result')))
 }
 
+function shortHash(text: string): string {
+  return createHash('sha256').update(text).digest('hex').slice(0, 8)
+}
+
 function approxTokens(body: unknown): number {
   return Math.round(JSON.stringify(body ?? '').length / 4)
 }
@@ -388,6 +392,12 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   }
 
   // Что уходит поставщику заголовком session_id (кэш ChatGPT привязан к нему): по умолчанию номер сессии, у части новых — общий «роль+модель».
+  // Хэши того, что уйдёт поставщику (слово фаундера 14.12 и владельца dsh): по ним в журнале видно, какие пары «одинаковые инструменты,
+  // разные инструкции» бывают и что из них читает кэш. 8 знаков sha256, считается один раз на запрос.
+  const headHashes = {
+    toolsHash: shortHash(JSON.stringify((translation.body as any).tools ?? [])),
+    instrHash: shortHash(String((translation.body as any).instructions ?? '')),
+  }
   const cacheHeader = (() => {
     const fixed = deps.births.armOf(sessionId)
     // Сессия уже имеет группу — она не меняется до конца жизни, какую бы долю ни выставили потом.
@@ -499,6 +509,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       weekResetAt: week?.resetAt ?? null,
       role: sessionRole(sessionId, body),
       cacheArm: cacheHeader.arm,
+      toolsHash: headHashes.toolsHash, instrHash: headHashes.instrHash,
     })
   }
 

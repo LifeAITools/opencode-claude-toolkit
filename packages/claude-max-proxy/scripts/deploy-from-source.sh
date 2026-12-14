@@ -18,6 +18,7 @@
 #
 # Usage:
 #   bash deploy-from-source.sh --dry-run   # show what would change, no writes
+#   bash deploy-from-source.sh --wait-codex  # wait for outstanding Codex streams before restart
 #   bash deploy-from-source.sh             # backup -> build -> deploy -> restart -> verify
 set -euo pipefail
 
@@ -636,6 +637,31 @@ if [ -n "${PORT_PID:-}" ] && [ "$PORT_PID" != "$UNIT_PID" ]; then
   log "ABORT: port 5050 held by stray pid $PORT_PID (unit MainPID=$UNIT_PID)."
   log "A non-systemd proxy instance is running. Verify and stop it first: kill $PORT_PID"
   exit 1
+fi
+
+# Streaming calls return a Response before the client finishes reading. When requested,
+# wait for the running process to finish Codex streams immediately before the restart.
+if [[ "${1:-}" == "--wait-codex" && "${UNIT_PID:-0}" != 0 ]]; then
+  python3 - "$UNIT_PID" <<'PYWAIT'
+import collections, re, subprocess, sys, time
+deadline = time.monotonic() + 300
+while True:
+    rows = subprocess.check_output(['journalctl', '--user', '-u', 'claude-max-proxy.service',
+        '_PID=' + sys.argv[1], '--since', '-1 hour', '--no-pager', '-o', 'cat'], text=True)
+    opened = collections.Counter()
+    for line in rows.splitlines():
+        line = re.sub(r'\x1b\[[0-9;]*m', '', line)
+        event = re.search(r'\bCODEX_(REQUEST|COMPLETE|ABORTED|ERROR)\s+sessionId=(\S+)', line)
+        if event:
+            kind, sid = event.groups()
+            opened[sid] = max(0, opened[sid] + (1 if kind == 'REQUEST' else -1))
+    if not sum(opened.values()):
+        print('Codex streams pending in journal: 0')
+        break
+    if time.monotonic() > deadline:
+        sys.exit('Codex requests still pending. Service was not restarted.')
+    time.sleep(0.5)
+PYWAIT
 fi
 
 # 5. Restart both services

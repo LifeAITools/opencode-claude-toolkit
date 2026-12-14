@@ -1,3 +1,4 @@
+import type { ByteRef, ByteMatch } from './codex-bytes.js'
 /**
  * Какой `session_id` дверь Codex отдаёт поставщику (слово фаундера 14.12.2026, TG 108035/108040).
  *
@@ -66,12 +67,12 @@ function fingerprint(text: string) {
 }
 
 export type Lineage = { trunk: string; parent: string | null }
-type Recent = { trunk?: string; at: number; name: string; head: ReturnType<typeof fingerprint> }
+type Recent = { snapshot?: ByteRef; trunk?: string; at: number; name: string; head: ReturnType<typeof fingerprint> }
 
 // One sample per completed session. Only hashes and lengths leave the selector.
 export type BucketAudit = {
   at: number; cap: number; loads: number[]; selected: number
-  candidates: Array<{ bucket: number; id: string; prefixBytes: number; exact: boolean; affinity: number; at: number }>
+  candidates: Array<{ bucket: number; id: string; prefixBytes: number; inputPrefixBytes?: number; wirePrefixBytes?: number; exact: boolean; affinity: number; at: number }>
 }
 
 export class SharedNameLoad {
@@ -112,14 +113,14 @@ export class SharedNameLoad {
     return this.trim(this.hits.get(name) ?? [], this.now()).length
   }
 
-  complete(session: string, name: string, instructions: string, trunk?: string): void {
+  complete(session: string, name: string, instructions: string, trunk?: string, snapshot?: ByteRef): void {
     const id = digest(session)
     this.recent.delete(id)
-    this.recent.set(id, { trunk, at: this.now(), name, head: fingerprint(instructions) })
+    this.recent.set(id, { snapshot, trunk, at: this.now(), name, head: fingerprint(instructions) })
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
   }
 
-  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void): number {
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef) => ByteMatch | undefined): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
     const loads = Array.from({ length: n }, (_, i) => this.perMinute(namePrefix + ':' + i))
     const min = Math.min(...loads)
@@ -134,8 +135,11 @@ export class SharedNameLoad {
       if (r.name !== namePrefix + ':' + i || loads[i] === undefined) continue
       const excluded = loads[i]! >= cap && loads[i] !== min
       if (excluded && !audit) continue
+      const match = r.snapshot && compare?.(r.snapshot)
+      if (match && (!match.sameTools || !match.sameChoice)) continue
       let length = 0
-      if (head.exact === r.head.exact) length = head.length + 1
+      if (match) length = match.instructionPrefixBytes + (match.sameInstructions ? 1 : 0)
+      else if (head.exact === r.head.exact) length = head.length + 1
       else {
         for (const [j, hash] of head.blocks.entries()) {
           if (hash !== r.head.blocks[j]) break
@@ -144,9 +148,11 @@ export class SharedNameLoad {
       }
       // Translated bytes take precedence. Break ties by direct reference, family, then recency.
       const affinity = lineage?.parent === id ? 2 : lineage && lineage.trunk === r.trunk ? 1 : 0
-      if (audit) candidates.push({ bucket: i, id, prefixBytes: Math.min(length, head.length),
+      const inputPrefixBytes = match?.sameInstructions ? match.inputPrefixBytes : undefined
+      if (audit) candidates.push({ inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
         exact: head.exact === r.head.exact, affinity, at: r.at })
       if (excluded) continue
+      length += inputPrefixBytes ?? 0
       if (length > longest || (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))) {
         nearest = affinity
         best = i

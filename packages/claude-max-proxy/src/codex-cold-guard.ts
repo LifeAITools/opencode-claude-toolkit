@@ -3,6 +3,9 @@ import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { readCodexUsage, type CodexUsageRow } from './codex-usage-ledger'
 
+import type { ByteRef, ByteMatch } from './codex-bytes.js'
+
+export const REWRITE_LIMIT = 30_000
 export const COLD_LIMIT = 50_000
 // DSH supplies only the byte count before translation. Never credit another
 // session's tools as a guaranteed hit. The final gate measures the translated body.
@@ -15,6 +18,12 @@ export const COLD_IDLE_MS = 20 * 60_000
 const hash = (x: string) => createHash('sha256').update(x).digest('hex')
 
 export interface CacheFacts {
+  snapshot?: ByteRef
+  match?: ByteMatch
+  choiceHash?: string
+  limit?: number
+  phase?: 'first' | 'append' | 'rewrite'
+
   accountHash: string
   bindingHash: string
   headDigest: string
@@ -30,6 +39,7 @@ export interface CacheFacts {
 // History grows at the tail. Compare exactly the previous serialized input, excluding
 // the closing bracket so a normal append preserves the fingerprint.
 export function assessCodexInput(current: {
+  match?: ByteMatch; choiceHash?: string
   model: string; account: string; name: string; toolsHash: string; instrHash: string
   headDigest: string; input: unknown[]; headBytes: number; now: number; known: boolean
 }, previous?: CodexUsageRow): CacheFacts {
@@ -50,7 +60,13 @@ export function assessCodexInput(current: {
     if (previous.instrHash && previous.instrHash !== current.instrHash) risk.push('instructions_changed')
     if (last && last.headDigest !== current.headDigest && !risk.length) risk.push('head_changed')
     if (!last && (!previous.toolsHash || !previous.instrHash)) risk.push('unknown_head')
-    if (last && hash(serialized.slice(0, last.inputChars)) !== last.inputDigest) risk.push('history_changed')
+    const match = current.match
+    if (match && !match.sameKey) risk.push('cache_key_changed')
+    if (match && !match.sameTools && !risk.includes('tools_changed')) risk.push('tools_changed')
+    if (match && !match.sameInstructions && !risk.includes('instructions_changed')) risk.push('instructions_changed')
+    if ((match && !match.sameChoice) || (last?.choiceHash && current.choiceHash !== last.choiceHash)) risk.push('tool_choice_changed')
+    if (match ? match.inputPrefixBytes !== match.oldInputBytes :
+        last && hash(serialized.slice(0, last.inputChars)) !== last.inputDigest) risk.push('history_changed')
     if (idleMs !== null && idleMs >= COLD_IDLE_MS) risk.push('idle')
   }
   const bytes = current.headBytes + inputBytes
@@ -70,8 +86,12 @@ export function assessCodexInput(current: {
     }
   }
   const growth = estimatedTokens(appendedBytes)
+  // The tighter budget applies to rewriting an existing context. A verified
+  // append only pays for the tail, even in a very long conversation.
+  const phase = risk.includes('first_turn') ? 'first' : risk.length ? 'rewrite' : 'append'
+  const limit = phase === 'rewrite' ? REWRITE_LIMIT : COLD_LIMIT
   if (!risk.length && growth >= COLD_LIMIT) risk.push('large_append')
-  return { accountHash, bindingHash, headDigest: current.headDigest, inputDigest: hash(serialized),
+  return { phase, limit, match: current.match, choiceHash: current.choiceHash, accountHash, bindingHash, headDigest: current.headDigest, inputDigest: hash(serialized),
     inputChars: serialized.length, inputBytes, estimatedTotal,
     predictedFresh: risk.some(r => r !== 'large_append') ? estimatedTotal : growth, idleMs, risk }
 }

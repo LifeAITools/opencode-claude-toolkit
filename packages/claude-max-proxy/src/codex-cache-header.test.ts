@@ -166,3 +166,14 @@ test('birth audit retains capped neighbors and prefix lengths without affecting 
   expect(audit.candidates[1]).toMatchObject({ bucket: 1, exact: false, prefixBytes: 256 })
   expect(JSON.stringify(audit)).not.toContain('private')
 })
+
+test('break a tie using actual history bytes before relation or recency', () => {
+  const load = new SharedNameLoad(() => 123456)
+  const prefix = 'shared:sol:tools'
+  for (const i of [1, 0]) load.complete('s'+i, prefix+':'+i, 'head', 'root', {file:String(i),sha256:'test'})
+  const selected = load.pickBucket(prefix, 2, 10, 'head',
+    {trunk:'root',parent:createHash('sha256').update('s0').digest('hex').slice(0,32)}, undefined,
+    ref => ({ inputPrefixBytes:ref.file==='1'? 101:100, sameChoice:true, sameTools:true, sameInstructions:true,
+      sameKey:false, instructionPrefixBytes:4, oldWireBytes:200, wireBytes:200, wirePrefixBytes:120, oldInputBytes:110, inputBytes:110 }))
+  expect(selected).toBe(1)
+})

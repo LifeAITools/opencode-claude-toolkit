@@ -24,7 +24,7 @@
  * Dir override: CLAUDE_MAX_PROXY_CAPTURE_DIR (default: ~/.claude-local/proxy-body-dumps).
  */
 
-import { mkdirSync, readdirSync, statSync, unlinkSync, writeFile } from 'node:fs'
+import { readFileSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFile } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 
@@ -54,6 +54,8 @@ function ensureDir(dir: string): void {
 }
 
 let _turnCounter = 0
+// An immediate follow-up can arrive before the asynchronous capture finishes.
+const pending = new Map<string, Buffer>()
 
 /**
  * Dump a request body. Non-blocking, errors swallowed.
@@ -65,7 +67,7 @@ export function captureBody(
   rawBody: ArrayBuffer,
   headers: Record<string, string>,
   meta: { sessionId: string; sourcePid: number | null; srcPort: number | null },
-): void {
+): string | undefined {
   if (!captureEnabled()) return
   const dir = captureDir()
   ensureDir(dir)
@@ -76,7 +78,9 @@ export function captureBody(
 
   // Body: raw bytes (the same JSON CC sends to Anthropic).
   const bodyPath = join(dir, `${base}.json`)
-  writeFile(bodyPath, Buffer.from(rawBody), () => { /* swallow */ })
+  const bytes = Buffer.from(rawBody)
+  pending.set(bodyPath, bytes)
+  writeFile(bodyPath, bytes, { mode: 0o600 }, () => { pending.delete(bodyPath) })
 
   // Sidecar with headers + session attribution.
   const metaPath = join(dir, `${base}.meta.json`)
@@ -88,7 +92,14 @@ export function captureBody(
     headers: redactHeaders(headers),
     capturedBy: 'claude-max-proxy/body-capture',
   }
-  writeFile(metaPath, JSON.stringify(sidecar, null, 2), () => { /* swallow */ })
+  writeFile(metaPath, JSON.stringify(sidecar, null, 2), { mode: 0o600 }, () => { /* swallow */ })
+  return base
+}
+
+export function readCodexCapture(base: string): Buffer | undefined {
+  if (!captureEnabled() || !/^proxy-no-port-\d+-\d+$/.test(base)) return
+  const path = join(captureDir(), base + '.json')
+  try { return pending.get(path) ?? readFileSync(path) } catch { return }
 }
 
 /** Strip secret-bearing headers so dumps are shareable. Keeps beta/content-type/UA visible. */

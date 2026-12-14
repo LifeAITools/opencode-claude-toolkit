@@ -26,6 +26,7 @@ import { dirname, join } from 'node:path'
 import type { ModuleContext, ProxyModule, RouteDefinition } from '../module.js'
 import type { ProxyConfig } from '../config.js'
 import { EVENT } from '../event-bus.js'
+import { matchCapture, sha256Bytes } from '../codex-bytes.js'
 import { captureBody } from '../body-capture.js'
 import { CLAUDE_LOCAL } from '../quota-paths.js'
 import { readCallerSession, resolveSessionIdentity } from '../session-identity.js'
@@ -89,7 +90,7 @@ export function readLineage(dir: string | undefined, session: string): Lineage |
   } catch { /* Older or non-DSH client. Select using the translated prefix alone. */ }
 }
 
-const BIRTH_TTL_MS = 30 * 24 * 3_600_000
+// A cold cache does not end a session. Retain its identity across long pauses.
 
 /** Sessions whose first turn the door has seen. On disk: the rule must survive a proxy restart. */
 export class CodexBirthRegistry {
@@ -104,7 +105,7 @@ export class CodexBirthRegistry {
       if (existsSync(path)) {
         const raw = JSON.parse(readFileSync(path, 'utf8'))
         for (const [id, at] of Object.entries<any>(raw?.sessions ?? {})) {
-          if (id && typeof at === 'number' && now() - at < BIRTH_TTL_MS) this.seen.set(id, at)
+          if (id && typeof at === 'number' && Number.isFinite(at)) this.seen.set(id, at)
         }
         for (const [id, arm] of Object.entries<any>(raw?.arms ?? {})) {
           if (this.seen.has(id) && (arm === 'shared' || arm === 'control' || arm === 'off')) this.arms.set(id, arm)
@@ -146,7 +147,7 @@ export class CodexBirthRegistry {
     try {
       mkdirSync(dirname(this.path), { recursive: true })
       const tmp = `${this.path}.tmp-${process.pid}`
-      const sessions = Object.fromEntries([...this.seen].filter(([, at]) => this.now() - at < BIRTH_TTL_MS))
+      const sessions = Object.fromEntries(this.seen)
       const arms = Object.fromEntries([...this.arms].filter(([id]) => id in sessions))
       const names = Object.fromEntries([...this.names].filter(([id]) => id in sessions))
       const heads = Object.fromEntries([...this.heads].filter(([id]) => id in sessions))
@@ -389,7 +390,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   }
   if (!body.messages?.length) return sparkErrorResponse(400, 'messages is required', 'invalid_request_error')
 
-  const knownBefore = deps.births.has(sessionId)
+  let knownBefore = deps.births.has(sessionId)
   if (!knownBefore) {
     const markerOk = hasMarkerInLastUserMessage(body, cfg.goRewriteGuardMarker)
     if (!markerOk && !isFirstTurn(body)) {
@@ -450,6 +451,8 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       if (existsSync(deps.usageLedgerDir)) emit({ level: 'warn', kind: EVENT.CODEX_ERROR, msg: 'cache history unavailable' })
     }
   }
+  // A concurrent request may have established the pin during the token lookup.
+  knownBefore = deps.births.has(sessionId)
   const previous = deps.recent.get(sessionId)
   if (!deps.sharedLoad) {
     deps.sharedLoad = new SharedNameLoad(now)
@@ -477,6 +480,10 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const headDigest = () => digest ??= createHash('sha256')
     .update(JSON.stringify([body.model, (translation.body as any).tools ?? [], instructions])).digest('hex')
   const lineage = !knownBefore ? readLineage(deps.lineageDir, sessionId) : undefined
+  // The byte comparison, capture and actual POST use one serialization.
+  const wireBody = JSON.stringify(translation.body)
+  const raw = Buffer.from(wireBody)
+  const match = matchCapture(previous?.cache?.snapshot, raw, translation.body)
   let placement: CodexUsageRow['placement']
   const cacheHeader = (() => {
     const fixed = deps.births.armOf(sessionId)
@@ -486,26 +493,29 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     // Группы нет: решаем ТОЛЬКО для рождающейся сессии; ранее известная (родилась до механизма) остаётся на своём номере.
     const choice = chooseCacheSessionHeader({
       sessionId, model: body.model, role: sessionRole(sessionId, body), percent: cfg.codexSharedSessionPercent ?? 0,
-      bornAfterEnable: !knownBefore, approxTokens: approxTokens(body),
+      bornAfterEnable: !knownBefore && !previous && isFirstTurn(body), approxTokens: approxTokens(body),
       toolsHash: headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
       pickBucket: (prefix) => {
-        return load.pickBucket(prefix, buckets, cap, instructions, lineage, view => { placement = view })
+        return load.pickBucket(prefix, buckets, cap, instructions, lineage, view => { placement = view },
+          ref => matchCapture(ref, raw, translation.body))
       },
     })
     return choice
   })()
   const cache = assessCodexInput({
     model: body.model, name: cacheHeader.value, account: auth.accountId, known: knownBefore,
+    match, choiceHash: createHash('sha256').update(JSON.stringify(translation.body.tool_choice ?? null)).digest('hex'),
     ...headHashes, headDigest: headDigest(), input: translation.body.input,
     headBytes: Buffer.byteLength(JSON.stringify([translation.body.tools ?? [], instructions])), now: now(),
   }, previous)
+  const limit = cache.limit ?? COLD_LIMIT
   const pinned = deps.births.headOf?.(sessionId)
   const headChanged = pinned ? pinned.digest !== headDigest()
     : cache.risk.some(r => ['tools_changed', 'instructions_changed', 'model_changed', 'head_changed'].includes(r))
   const trunk = pinned?.trunk ?? lineage?.trunk
   const logDecision = (decision: 'blocked' | 'approved', reason: string, predictedTokens = cache.predictedFresh) => {
     const event = { sessionId, model: body.model, decision, predictedTokens, idleMs: cache.idleMs,
-      reason, cacheArm: cacheHeader.arm, headChanged, trunk, ...headHashes }
+      reason, phase: cache.phase, limit, match, cacheArm: cacheHeader.arm, headChanged, trunk, ...headHashes }
     if (decision === 'blocked') emit({ level: 'warn', kind: EVENT.CODEX_COLD_BLOCKED, ...event })
     if (!deps.decisionPath) return
     try {
@@ -513,19 +523,27 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     } catch { emit({ level: 'error', kind: EVENT.CODEX_ERROR, msg: 'failed to log cache decision' }) }
   }
   let approved = false
-  if (cache.predictedFresh >= COLD_LIMIT || cache.risk.includes('account_changed')) {
-    const changedAccount = cache.risk.includes('account_changed')
-    approved = !changedAccount && !!deps.consentPath && !!sessionId &&
+  // A changed identity is not a cache rewrite consent. Require restoration.
+  const identityLost = cache.risk.some(r => ['account_changed', 'binding_changed', 'binding_lost', 'model_changed', 'cache_key_changed'].includes(r))
+  // Eviction at the provider cannot be predicted perfectly. Stop only the affected
+  // session when a completed turn unexpectedly exceeded the budget. The ledger
+  // survives restart and the next completed, approved turn clears the stop.
+  const surprise = previous?.cache && !previous.approved && previous.cache.predictedFresh < COLD_LIMIT &&
+    previous.freshIn >= COLD_LIMIT
+  if (surprise) cache.risk.push('previous_unexpected_large_fresh')
+  if (cache.predictedFresh >= limit || identityLost || surprise) {
+    approved = !identityLost && !!deps.consentPath && !!sessionId &&
       !Object.hasOwn(Object.prototype, sessionId) && consumeConsent(deps.consentPath, sessionId, now())
     if (!approved) {
       const reason = cache.risk.join(',')
-      const message = 'Cache guard: Codex stopped before upstream. Estimated fresh input ~' +
-        cache.predictedFresh + ' tokens (' + reason + '). ' +
-        (changedAccount ? 'Account changed. Restore the original account or start a new session.'
+      const message = 'Cache guard: Codex stopped before upstream. ' +
+        (surprise ? 'Previous unexpected fresh input: ' + previous!.freshIn + ' tokens. ' : '') +
+        'Estimated fresh input ~' + cache.predictedFresh + ' tokens (' + reason + '). ' +
+        (identityLost ? 'Restore the original account, model and session binding or start a new session.'
           : 'Start a smaller new session, or ask the operator for a single-use cache rewrite grant for session ' + sessionId + '.')
       logDecision('blocked', reason)
       return Response.json({ error: { type: 'cache_rewrite_guard', door: 'codex', sessionId, message,
-        predictedTokens: cache.predictedFresh, minTokens: COLD_LIMIT, idleMs: cache.idleMs, reason } }, { status: 400 })
+        predictedTokens: cache.predictedFresh, minTokens: limit, phase: cache.phase, idleMs: cache.idleMs, reason } }, { status: 400 })
     }
   }
   if (approved) logDecision('approved', cache.risk.join(','))
@@ -557,15 +575,15 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     ...(cacheHeader.value ? { 'session_id': cacheHeader.value } : {}),
   }
   try {
-    const raw = Buffer.from(JSON.stringify(translation.body))
-    captureBody(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength), upstreamHeaders, { sessionId, sourcePid: null, srcPort: null })
+    const file = captureBody(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength), upstreamHeaders, { sessionId, sourcePid: null, srcPort: null })
+    if (file) cache.snapshot = { file, sha256: sha256Bytes(raw) }
   } catch { /* the recorder never breaks a turn */ }
 
   const fetchImpl = deps.fetchImpl ?? fetch
   const callUpstream = () => fetchImpl(`${cfg.codexUpstreamUrl.replace(/\/$/, '')}/responses`, {
     method: 'POST',
     headers: upstreamHeaders,
-    body: JSON.stringify(translation.body),
+    body: wireBody,
     signal: wire.signal ?? undefined,
   })
   inflightCalls++
@@ -633,7 +651,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     })
     if (cacheHeader.arm === 'shared' && !headChanged && final && usage.input_tokens + usage.cached_tokens > 0
         && cacheHeader.value.startsWith('shared:' + body.model + ':' + headHashes.toolsHash + ':')) {
-      load.complete(sessionId, cacheHeader.value, instructions, trunk)
+      load.complete(sessionId, cacheHeader.value, instructions, trunk, cache.snapshot)
       saveBuckets()
     }
     // The same turn next to the weekly meter reading, so a model can be priced by the span between two meter steps.

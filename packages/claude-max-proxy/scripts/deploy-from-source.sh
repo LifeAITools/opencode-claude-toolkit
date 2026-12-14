@@ -259,10 +259,9 @@ EnvironmentFile=-$HOME/.claude-local/open-design-keys.env
 # Очередь за место на аккаунте Open Design ждёт 90 с, а не 30 (слово фаундера 12.12.2026, TG 107344/107352: «могут ждать дольше без отказа»).
 # Потолок сверху — stream_timeout 120 с посредника LiteLLM на маршруте deepseek-v4.1-flash-eco-od: выше 120 ждать бессмысленно, отказ даст он.
 Environment=OD_QUEUE_MAX_WAIT_MS=90000
-# Сравнение на настоящем трафике (слово фаундера 14.12.2026, TG 108035/108040): половина НОВЫХ сессий Codex отдаёт поставщику общий
-# session_id по МОДЕЛИ (без роли, TG 108052) (кэш ChatGPT привязан к этому заголовку), половина как раньше. Доля решается хэшем номера сессии.
-# 14.12 08:05: снижено с 50 до 10 по слову фаундера (TG 108056: осторожно, чтобы не было много записей туда-сюда); поднимать после опыта «общее начало + короткие хвосты». Откат: 0 здесь и перезапуск. Разбор через сутки: поле cacheArm в журнале расхода ~/.claude-local/codex-usage/.
-Environment=CODEX_SHARED_SESSION_PERCENT=10
+# All eligible new Codex sessions use shared placement. Existing arms and headers
+# stay pinned. Set to 0 and redeploy to stop new admissions without moving live sessions.
+Environment=CODEX_SHARED_SESSION_PERCENT=100
 # Вёдра общего имени (слово фаундера 14.12 «добавляй»; договорено с владельцем dsh): имя = shared:<модель>:<хэш всего tools>:<ведро>.
 # Предел поставщика ~15 запросов в минуту на имя (документация обычного API; для подписки не проверен). Замер нагрузки с 13.12 вечера:
 # Sol 24 запроса в плохую минуту (пик 37), Astra 11 (пик 17) — для ≤10–12 на ведро нужно Sol 3, Astra 2. Настройка одна на обе модели.

@@ -24,7 +24,7 @@ def bucket_check(view, name, by_hash):
     def admissible(i):
         return loads[i] < cap or loads[i] == min(loads)
     def score(c):
-        return (c['prefixBytes'] + int(c['exact']), c['affinity'], c['at'])
+        return (c['prefixBytes'] + int(c['exact']) + c.get('inputPrefixBytes', 0), c['affinity'], c['at'])
     all_recent = [c for c in view['candidates'] if 0 <= view['at'] - c['at'] < HORIZON * 1000]
     eligible = [c for c in all_recent if admissible(c['bucket'])]
     best = max(eligible, key=score, default=None)
@@ -43,7 +43,7 @@ def bucket_check(view, name, by_hash):
     def detail(c):
         if not c:
             return None
-        return dict(bucket=c['bucket'], prefixBytes=c['prefixBytes'], exact=c['exact'],
+        return dict(bucket=c['bucket'], inputPrefixBytes=c.get('inputPrefixBytes'), wirePrefixBytes=c.get('wirePrefixBytes'), prefixBytes=c['prefixBytes'], exact=c['exact'],
                     neighbor=by_hash.get(c['id']), affinity=c['affinity'],
                     ageMs=view['at'] - c['at'])
     return dict(result=result, selected=selected, loads=loads, cap=cap,
@@ -89,6 +89,8 @@ def quality(rows, births, owners, end):
     by_hash = {sha256(sid.encode()).hexdigest()[:32]: sid for sid in sessions}
     groups = defaultdict(Counter)
     causes = Counter()
+    byte_checks = Counter()
+    latest_bytes = {}
     timeline = []
     first = []
     alerts = []
@@ -125,6 +127,12 @@ def quality(rows, births, owners, end):
                 group.update(turns=1, hits=int(r['cachedIn'] > 0), fresh=r['freshIn'], cached=r['cachedIn'])
             last = prior.get(sid)
             if cache and not is_first:
+                if cache.get('phase'):
+                    match = cache.get('match')
+                    byte_checks['compared' if match else 'snapshot_unavailable'] += 1
+                    if match:
+                        latest_bytes[sid] = dict(at=r['at'], kind=kind, model=r['model'], phase=cache['phase'],
+                            predictedFresh=cache.get('predictedFresh'), cached=r['cachedIn'], fresh=r['freshIn'], **match)
                 reasons = list(cache.get('risk', []))
                 if r.get('headChanged') and not (last or {}).get('headChanged'):
                     reasons.append('birth_head_drift')
@@ -176,7 +184,7 @@ def quality(rows, births, owners, end):
     for group in groups.values():
         group['readPct'] = round(100 * group['cached'] / (group['cached'] + group['fresh']), 2)
     bucket_results = Counter(b['bucketCheck']['result'] for b in first if 'bucketCheck' in b)
-    return dict(bucketResults=bucket_results, windowHours=24, checkedAt=datetime.fromtimestamp(end).astimezone().isoformat(),
+    return dict(byteChecks=byte_checks, latestBytes=latest_bytes, bucketResults=bucket_results, windowHours=24, checkedAt=datetime.fromtimestamp(end).astimezone().isoformat(),
                 groups=groups, firstTurns=first, firstResults=Counter(x['result'] for x in first),
                 continuationSignals=causes, review=sorted(alerts, key=lambda a: -a['fresh']))
 
@@ -197,4 +205,4 @@ def update_quality(root, births, owners, end):
     report = quality(rows, births, owners, end)
     packer_checks(root, report, births, owners)
     store(root / 'codex-cache-quality.json', report)
-    return dict(bucketResults=report['bucketResults'], packerResults=report['packerResults'], firstResults=report['firstResults'], continuationSignals=report['continuationSignals'])
+    return dict(byteChecks=report['byteChecks'], bucketResults=report['bucketResults'], packerResults=report['packerResults'], firstResults=report['firstResults'], continuationSignals=report['continuationSignals'])

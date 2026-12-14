@@ -198,3 +198,104 @@ test('first input preview uses final Codex guard units and inclusive limit', asy
   expect(firstInputGuard(621119)?.estimatedTokens).toBe(177463)
   for (const n of [0, -1, NaN, Infinity, 4.5]) expect(firstInputGuard(n)).toBeUndefined()
 })
+
+test('full rollout keeps control/off and long-lived bindings, including after a restart', async () => {
+  const { deps } = setup([ok], async () => auth('unused'))
+  const registry = join(deps.usageLedgerDir, 'registry.json')
+  const old = new CodexBirthRegistry(registry, () => Date.now() - 60 * 86400_000)
+  old.setArm('control', 'control')
+  old.setArm('off', 'off')
+  old.setArm('existing', 'shared', 'shared:gpt-6.2-sol:12345678:2')
+  deps.births = new CodexBirthRegistry(registry)
+  deps.config.codexSharedSessionPercent = 100
+  const headers: string[] = []
+  deps.fetchImpl = (async (_url, init) => {
+    headers.push(new Headers(init?.headers).get('session_id')!)
+    return ok()
+  }) as typeof fetch
+  for (const sessionId of ['control','off','existing','root','child','large']) {
+    const req = sessionId === 'large' ? {...body, messages: [{role:'user', content:'w'.repeat(125000)}]} : body
+    const response = await serveCodexRequest(req, { sessionId }, deps)
+    expect(response.status).toBe(200)
+    await response.text()
+  }
+  expect(headers.slice(0, 3)).toEqual(['control','off','shared:gpt-6.2-sol:12345678:2'])
+  expect(headers[3]).toMatch(/^shared:gpt-6\.2-sol:/)
+  expect(headers[4]).toBe(headers[3])
+  expect(headers[5]).toBe('large')
+  expect(deps.recent?.get('child')?.placement?.candidates[0].exact).toBe(true)
+})
+
+test('unexpected provider write stops only the affected session across restart until one grant', async () => {
+  const surprise = () => new Response(SSE_OK.replace('"input_tokens":10', '"input_tokens":50000'))
+  const { deps, seenAuth } = setup([surprise, ok], async () => auth('unused'))
+  deps.config.codexSharedSessionPercent = 100
+  deps.consentPath = join(deps.usageLedgerDir,'consent.json')
+  const registry = join(deps.usageLedgerDir,'registry.json')
+  deps.births = new CodexBirthRegistry(registry)
+  const send = async (sessionId: string) => {
+    const res = await serveCodexRequest({...body, stream:false}, {sessionId}, deps)
+    return { status:res.status, text:await res.text() }
+  }
+  expect((await send('affected')).status).toBe(200)
+  deps.recent = undefined
+  deps.births = new CodexBirthRegistry(registry)
+  expect((await send('affected')).text).toContain('previous_unexpected_large_fresh')
+  expect((await send('sibling')).status).toBe(200)
+  expect((await send('affected')).status).toBe(400)
+  expect(seenAuth).toHaveLength(2)
+  writeFileSync(deps.consentPath, JSON.stringify({affected:{grantedAt:Date.now(),ttlMs:3600000}}))
+  expect((await send('affected')).status).toBe(200)
+  expect((await send('affected')).status).toBe(200)
+  expect(seenAuth).toHaveLength(4)
+})
+
+test('lost bucket or changed model cannot consume a cache rewrite grant', async () => {
+  const { deps, seenAuth } = setup([ok], async () => auth('unused'))
+  deps.config.codexSharedSessionPercent = 100
+  deps.consentPath = join(deps.usageLedgerDir, 'consent.json')
+  deps.births = new CodexBirthRegistry(join(deps.usageLedgerDir,'registry.json'))
+  const send = (model: string) => serveCodexRequest({...body, model, stream:false}, {sessionId:'fixed'}, deps)
+  expect((await send(body.model)).status).toBe(200)
+  writeFileSync(deps.consentPath, JSON.stringify({fixed:{grantedAt:Date.now(),ttlMs:3600000}}))
+  deps.models.push('second')
+  expect((await send('second')).status).toBe(400)
+  deps.births = new CodexBirthRegistry(join(deps.usageLedgerDir,'empty.json'))
+  expect((await send(body.model)).status).toBe(400)
+  expect(seenAuth).toHaveLength(1)
+  expect(JSON.parse(readFileSync(deps.consentPath, 'utf8')).fixed).toBeDefined()
+})
+
+test('actual wire bytes survive restart; changing a single UTF-8 byte in a 34k history is blocked before fetch', async () => {
+  const { deps, seenAuth } = setup([ok], async () => auth('unused'))
+  const registry = join(deps.usageLedgerDir,'registry.json')
+  deps.births = new CodexBirthRegistry(registry)
+  deps.decisionPath = join(deps.usageLedgerDir,'decisions.jsonl')
+  const sid = 'compare-byte'
+  const send = (text: string, choice: any = 'auto') => serveCodexRequest({
+    ...body, stream:false, tool_choice: choice, messages:[{role:'user', content:text}],
+  }, {sessionId:sid}, deps)
+  const text = 'я'.repeat(60000)
+  const initial = await send(text)
+  expect(initial.status).toBe(200)
+  const first = deps.recent?.get(sid)?.cache
+  expect(first?.phase).toBe('first')
+  expect(first?.snapshot).toBeDefined()
+  deps.recent = undefined
+  deps.births = new CodexBirthRegistry(registry)
+  const changed = await send(text.slice(0,-1)+'ю')
+  expect(changed.status).toBe(400)
+  const error = (await changed.json() as any).error
+  expect(error).toMatchObject({ minTokens:30000, phase:'rewrite', reason:'history_changed' })
+  const record = JSON.parse(readFileSync(deps.decisionPath,'utf8').trim())
+  expect(record.match.inputPrefixBytes).toBeGreaterThan(119998)
+  expect(record.match.inputPrefixBytes).toBeLessThan(record.match.oldInputBytes)
+  expect(record.match.wirePrefixBytes).toBeGreaterThan(record.match.inputPrefixBytes)
+  expect((await send(text, 'any')).status).toBe(400)
+  expect(seenAuth).toHaveLength(1)
+  expect((await send(text)).status).toBe(200)
+  const after = deps.recent?.get(sid)?.cache
+  expect(after?.match?.wirePrefixBytes).toBe(after?.match?.wireBytes)
+  expect(after?.phase).toBe('append')
+  expect(seenAuth).toHaveLength(2)
+})

@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { listModelFacts, modelFactsFor, type ModelFacts } from '../../../src/model-facts.js'
+import { listModelFacts, modelFactsFor, withInputLimit, type ModelFacts } from '../../../src/model-facts.js'
 
 // Read only routing metadata. Never expose the config, provider credentials,
 // URLs, or parser exceptions (which may contain entire config lines).
@@ -58,7 +58,7 @@ export function mediatorRoutes(): Routes {
 
 export function factsForRoute(r: Route): ModelFacts {
   const known = modelFactsFor(r.provider, r.model)
-  return known ? { ...known, contextWindow: known.contextWindow ?? r.contextWindow }
+  return known ? withInputLimit(known, r.contextWindow)
     : { ...r, cacheLifetime: null, lifetimeScope: null, rewriteMinTokens: null, coldRewriteAfterSec: null }
 }
 

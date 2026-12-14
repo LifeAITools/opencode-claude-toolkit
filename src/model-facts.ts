@@ -6,7 +6,19 @@ export const DEFAULT_CODEX_MODELS = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-te
 export interface ModelFacts {
   provider: string
   model: string
+  /** Effective input ceiling. A provider's total context also includes output. */
   contextWindow: number | null
+  context?: {
+    totalTokens: number
+    maxInputTokens: number
+    maxOutputTokens: number
+    source: string
+    measuredMaxInput: number
+    measuredAt: string
+    handoverReserve: number
+  }
+  routeMaxInput?: number | null
+  handoverAt?: number
   cacheLifetime: CacheLifetime | null
   lifetimeScope: 'model' | 'provider' | null
   rewriteMinTokens: number | null
@@ -38,9 +50,28 @@ for (const [model, meta] of Object.entries(MAX_MODELS)) {
     rewriteMinTokens: meta.rewriteMinTokens ?? null, coldRewriteAfterSec: meta.coldRewriteAfterSec ?? null,
   }, provider === 'opencode-go' && model.endsWith('-go') ? [model.slice(0, -3)] : [])
 }
-// The CLI's local window is account-dependent, not a limit for this subscription.
-for (const model of DEFAULT_CODEX_MODELS)
-  register('codex', model, { cacheLifetime: cacheLifetimeFor('codex'), lifetimeScope: 'provider' })
+// Published API envelope and our subscription ledger are distinct evidence.
+// Observed successes are lower bounds, never a ceiling. The route may be smaller.
+const observed = new Map([['gpt-6.3-astra', 920_281], ['gpt-6.2-sol', 808_402]])
+for (const model of DEFAULT_CODEX_MODELS) {
+  const measuredMaxInput = observed.get(model)
+  const context = measuredMaxInput ? {
+    totalTokens: 1_050_000, maxInputTokens: 922_000, maxOutputTokens: 128_000,
+    source: 'https://developers.openai.com/api/docs/models/' + model,
+    measuredMaxInput, measuredAt: '2026-12-14', handoverReserve: 20_000,
+  } : undefined
+  register('codex', model, { cacheLifetime: cacheLifetimeFor('codex'), lifetimeScope: 'provider',
+    ...(context ? { context, contextWindow: context.maxInputTokens } : {}) })
+}
+
+export function withInputLimit(facts: ModelFacts, routeMaxInput: number | null): ModelFacts {
+  const limits = [facts.contextWindow, facts.context?.maxInputTokens, routeMaxInput]
+    .filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0)
+  const contextWindow = limits.length ? Math.min(...limits) : null
+  const reserve = facts.context?.handoverReserve
+  const handoverAt = contextWindow && reserve && contextWindow > reserve ? contextWindow - reserve : undefined
+  return { ...facts, contextWindow, routeMaxInput, handoverAt }
+}
 
 // Input windows from the DSH route catalog. Keep the eco variant distinct.
 for (const model of ['deepseek-v4.1-flash-od', 'deepseek-v4.1-flash-eco-od'])
@@ -51,9 +82,9 @@ register('zai', 'glm-5.3', { contextWindow: 204_800, lifetimeScope: 'model',
 
 export function modelFactsFor(provider: string, model: string): ModelFacts | null {
   const facts = catalog.get(provider.trim().toLowerCase())?.get(model.trim().toLowerCase())
-  return facts ? structuredClone(facts) : null
+  return facts ? withInputLimit(structuredClone(facts), null) : null
 }
 
 export function listModelFacts(): ModelFacts[] {
-  return structuredClone([...catalog.values()].flatMap(index => [...new Set(index.values())]))
+  return structuredClone([...catalog.values()].flatMap(index => [...new Set(index.values())])).map(f => withInputLimit(f, null))
 }

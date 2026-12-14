@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { CodexDecisions } from './codex-decisions'
 import { CodexAuthError } from './codex-token'
 import { CodexBirthRegistry, serveCodexRequest, type CodexDeps } from './modules/codex-door'
 
@@ -294,8 +295,35 @@ test('actual wire bytes survive restart; changing a single UTF-8 byte in a 34k h
   expect((await send(text, 'any')).status).toBe(400)
   expect(seenAuth).toHaveLength(1)
   expect((await send(text)).status).toBe(200)
-  const after = deps.recent?.get(sid)?.cache
+  const after = (deps as CodexDeps).recent?.get(sid)?.cache
   expect(after?.match?.wirePrefixBytes).toBe(after?.match?.wireBytes)
   expect(after?.phase).toBe('append')
   expect(seenAuth).toHaveLength(2)
+})
+
+test('decision is operator-only, single-use and unresolved delivery survives restart', async () => {
+  const { deps, seenAuth } = setup([() => { throw Error('lost response') }], async () => auth('unused'))
+  const dir = join(deps.usageLedgerDir, 'control')
+  deps.births = new CodexBirthRegistry(join(deps.usageLedgerDir, 'births.json'))
+  deps.decisions = new CodexDecisions(dir)
+  const sessionId = 'single-use'
+  const send = () => serveCodexRequest({
+    ...body, stream: false, messages: [{ role: 'user', content: 'я'.repeat(140000) }],
+  }, { sessionId }, deps)
+  const decisionId = /cache-decision-v1=([a-f0-9-]{36})/.exec(await (await send()).text())?.[1]
+  expect(decisionId).toBeDefined()
+  const approve = (role: string) => deps.decisions!.control(new Request('http://localhost/v1/cache/control', {
+    method: 'POST', headers: { authorization: 'Bearer ' + readFileSync(join(dir, role), 'utf8'), 'content-type': 'application/json' },
+    body: JSON.stringify({ version: 1, sessionId, decisionId, op: 'approve' }),
+  }))
+  expect((await approve('reader')).status).toBe(403)
+  expect((await approve('operator')).status).toBe(200)
+  expect((await approve('operator')).status).toBe(410)
+  expect(seenAuth).toHaveLength(0)
+  expect((await send()).status).toBe(502)
+  deps.decisions.close()
+  deps.decisions = new CodexDecisions(dir)
+  expect(await (await send()).text()).toContain('Previous delivery unresolved')
+  expect(seenAuth).toHaveLength(1)
+  deps.decisions.close()
 })

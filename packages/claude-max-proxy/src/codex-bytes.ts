@@ -42,7 +42,7 @@ export function compareBytes(old: Buffer, raw: Buffer, body: ResponsesRequest): 
 
 export function matchCapture(ref: ByteRef | undefined, raw: Buffer, body: ResponsesRequest, active?: ActiveBytes): ByteMatch | undefined {
   if (!ref) return
-  let old = ref.active ? active?.read(ref.active) : undefined
+  let old: Buffer | undefined = ref.active ? active?.read(ref.active) : undefined
   if (!old || sha256Bytes(old) !== ref.sha256) old = readCodexCapture(ref.file)
   if (!old || sha256Bytes(old) !== ref.sha256) return
   try { return compareBytes(old, raw, body) } catch { return }

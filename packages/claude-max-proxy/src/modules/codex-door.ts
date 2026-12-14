@@ -1,3 +1,4 @@
+import { CodexDecisions } from '../codex-decisions'
 import { recordRoute } from '../served-route.js'
 /**
  * Codex door — POST /codex/v1/messages (Anthropic in, Responses out) for the ChatGPT subscription
@@ -344,6 +345,7 @@ export interface CodexDeps {
   sharedLoad?: SharedNameLoad
   lineageDir?: string
   recent?: Map<string, CodexUsageRow>
+  decisions?: CodexDecisions
   decisionPath?: string
   consentPath?: string
   activeBytes?: ActiveBytes
@@ -536,12 +538,18 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const surprise = previous?.cache && !previous.approved && previous.cache.predictedFresh < COLD_LIMIT &&
     previous.freshIn >= COLD_LIMIT
   if (surprise) cache.risk.push('previous_unexpected_large_fresh')
-  if (cache.predictedFresh >= limit || identityLost || surprise) {
-    approved = !identityLost && !!deps.consentPath && !!sessionId &&
-      !Object.hasOwn(Object.prototype, sessionId) && consumeConsent(deps.consentPath, sessionId, now())
+  const guarded = cache.predictedFresh >= limit || identityLost || !!surprise
+  const review = !identityLost && !surprise && deps.decisions
+    ? deps.decisions.check({sid:sessionId,account:auth.accountId,bucket:cacheHeader.value,arm:cacheHeader.arm,body:translation.body,cache,limit,guarded})
+    : undefined
+  if (guarded || review) {
+    approved = review?.approved === true || (!review?.hold && !review?.mismatch && !identityLost && !!deps.consentPath && !!sessionId &&
+      !Object.hasOwn(Object.prototype, sessionId) && consumeConsent(deps.consentPath, sessionId, now()))
     if (!approved) {
       const reason = cache.risk.join(',')
       const message = 'Cache guard: Codex stopped before upstream. ' +
+        (review?.id ? 'cache-decision-v1=' + review.id + ' ' : '') +
+        (review?.hold ? 'Previous delivery unresolved. Manual review required. ' : '') +
         (surprise ? 'Previous unexpected fresh input: ' + previous!.freshIn + ' tokens. ' : '') +
         'Estimated fresh input ~' + cache.predictedFresh + ' tokens (' + reason + '). ' +
         (identityLost ? 'Restore the original account, model and session binding or start a new session.'
@@ -552,6 +560,9 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     }
   }
   if (approved) logDecision('approved', cache.risk.join(','))
+  const finishDecision = (ok:boolean) => {
+    if(review?.approved && review.id) deps.decisions!.finish(sessionId,review.id,ok)
+  }
   if (knownBefore && !pinned) deps.births.pinExisting?.(sessionId, { digest: headDigest(), trunk })
   // Pin only after the guard. No asynchronous work between choosing a bucket and recording it.
   if (!knownBefore && deps.births.armOf(sessionId) === undefined) {
@@ -604,6 +615,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
         const renewed = await deps.tokens.forceRefresh(auth.accessToken)
         emit({ level: 'warn', kind: EVENT.CODEX_TOKEN_REFRESHED, sessionId, model: body.model, msg: 'provider rejected the token as expired before its calendar date; refreshed once and retrying' })
         if (renewed.accountId && renewed.accountId !== auth.accountId && (previous || cache.estimatedTotal >= COLD_LIMIT)) {
+          finishDecision(false)
           logDecision('blocked', 'account_changed_on_refresh', cache.estimatedTotal)
           return sparkErrorResponse(400, 'Cache guard: account changed during refresh. Restore the original account or start a new session.', 'invalid_request_error')
         }
@@ -616,6 +628,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       }
     }
   } catch (err: any) {
+    finishDecision(false)
     const aborted = err?.name === 'AbortError'
     emit({ level: aborted ? 'info' : 'error', kind: aborted ? EVENT.CODEX_ABORTED : EVENT.CODEX_ERROR, sessionId, model: body.model, msg: (aborted ? 'client aborted' : `codex backend unreachable: ${err?.message}`).slice(0, 200) })
     return aborted
@@ -630,6 +643,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   if (rate) writeCodexQuota(deps.quotaPath, auth, rate, (deps.now ?? Date.now)())
 
   if (!upstream.ok) {
+    finishDecision(false)
     const errText = await upstream.text().catch(() => '')
     let errMessage = `Codex upstream error (${upstream.status})`
     try {
@@ -679,6 +693,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     }
     if (final && usage.input_tokens + usage.cached_tokens > 0) deps.recent!.set(sessionId, row)
     appendCodexUsage(deps.usageLedgerDir, row)
+    finishDecision(!!final && usage.input_tokens + usage.cached_tokens > 0)
   }
 
   if (body.stream !== true) {
@@ -690,6 +705,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       message.id = `msg_codex_${final.id}`
       return new Response(JSON.stringify(message), { status: 200, headers: { 'content-type': 'application/json' } })
     } catch (err: any) {
+      finishDecision(false)
       emit({ level: 'error', kind: EVENT.CODEX_ERROR, sessionId, model: body.model, msg: `reverse-translate: ${err?.message}`.slice(0, 200) })
       return sparkErrorResponse(502, `Reverse translation error: ${err?.message}`, 'api_error')
     }
@@ -705,6 +721,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     messageId, model: body.model, eventNames: true, onStart: started,
     onComplete: (...args) => { started(); meter(...args) },
     onFailure: (f, durationMs) => {
+      finishDecision(false)
       emit({ level: 'error', kind: EVENT.CODEX_ERROR, sessionId, model: body.model, durationMs, code: f.code, errorType: f.type, msg: `provider stream failure: ${f.message}`.slice(0, 300) })
       const overflow = f.code === 'context_length_exceeded' || /input exceeds the context window/i.test(f.message)
       early.resolve(overflow ? sparkErrorResponse(400, 'context_length_exceeded: ' + f.message, 'invalid_request_error') : null)
@@ -713,7 +730,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const timer = setTimeout(started, 1500)
   try {
     const refusal = await early.promise
-    if (refusal) await stream.body?.cancel().catch(() => {})
+    if (refusal) await (await stream).body?.cancel().catch(() => {})
     return refusal ?? stream
   } finally { clearTimeout(timer) }
 }
@@ -754,6 +771,7 @@ export function createCodexDoorModule(): ProxyModule {
       tokens: store,
       births: new CodexBirthRegistry(join(CLAUDE_LOCAL, 'codex-sessions.json')),
       lineageDir: join(homedir(), '.dsh', 'head-prints', 'packer', 'lineage-v1'),
+      decisions: new CodexDecisions(join(CLAUDE_LOCAL, 'codex-decisions-v1')),
       decisionPath: join(CLAUDE_LOCAL, 'codex-cold-decisions.jsonl'),
       consentPath: loadKeepaliveConfig().rewriteGuard.consentGrantPath,
       activeBytes,
@@ -765,6 +783,7 @@ export function createCodexDoorModule(): ProxyModule {
   }
 
   const routes: RouteDefinition[] = [
+    { method: 'POST', path: '/v1/cache/control', handler: async req => ensureDeps().decisions!.control(req) },
     { method: 'OPTIONS', path: '/codex/v1/messages', handler: async () => sparkCorsPreflight() },
     {
       method: 'GET',
@@ -799,6 +818,7 @@ export function createCodexDoorModule(): ProxyModule {
     routes,
     init(c) {
       ctx = c
+      ensureDeps()
       activeBytes.sweep()
       setInterval(() => activeBytes.sweep(), 60_000).unref()
     },

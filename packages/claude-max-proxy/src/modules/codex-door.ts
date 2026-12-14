@@ -388,6 +388,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const t0 = Date.now()
   const cfg = deps.config
   const emit = deps.emit
+  const requestedAt = Date.now()
   const sessionId = wire.sessionId
 
   if (!body.model) return sparkErrorResponse(400, 'model is required', 'invalid_request_error')
@@ -638,7 +639,21 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     inflightCalls--
   }
 
-  if (upstream.ok) recordRoute(sessionId, 'codex', body.model, auth.email)
+  if (upstream.ok) {
+    // Reuse the guard's exact comparison against the bytes we actually POST.
+    // The neighbour selector zeroes input when instructions differ. In that
+    // case the length is unknown, not a measured zero-byte history match.
+    const ref = match ?? placement?.neighbour
+    recordRoute(sessionId, 'codex', body.model, auth.email, undefined, undefined, {
+      requestedAt, arm: cacheHeader.arm, trunk,
+      bucket: cacheHeader.arm === 'shared' ? cacheHeader.value : undefined,
+      bytes: raw.length, source: match ? 'previous' : ref ? 'neighbour' : 'none',
+      wire: ref?.wirePrefixBytes, instructions: ref?.instructionPrefixBytes,
+      input: match || ref?.sameInstructions ? ref?.inputPrefixBytes : undefined,
+      sameInstructions: ref?.sameInstructions,
+      sameTools: match?.sameTools ?? (ref ? true : undefined),
+    })
+  }
   const rate = parseCodexRateHeaders(upstream.headers)
   if (rate) writeCodexQuota(deps.quotaPath, auth, rate, (deps.now ?? Date.now)())
 

@@ -1,3 +1,4 @@
+import { recordRoute } from '../served-route.js'
 /**
  * Spark-responses module — POST /spark/v1/messages (Anthropic in, Responses out).
  *
@@ -223,6 +224,7 @@ export async function serveSparkRequest(body: MessagesRequest, wire: SparkWire, 
           return resp
         }
 
+        recordRoute(sessionId, 'opencode-go', body.model, null, target.orgName)
         const messageId = `msg_spark_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
 
         if (!wantStream) {

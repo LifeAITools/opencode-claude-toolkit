@@ -1,3 +1,4 @@
+import { recordRoute } from '../served-route.js'
 /**
  * open-design-door — POST /od/chat/completions: OpenAI-совместимая дверь к OpenDesign.
  *
@@ -961,6 +962,7 @@ async function serve(req: Request): Promise<Response> {
   rec.quota_seen = pickQuotaSeen(respHeaders)
   rec.error = classifyError(upstream.status, false)
 
+  if (upstream.ok && rec.call_kind === 'real') recordRoute(sessionId, PROVIDER, body.model, chosen.email)
   const passHeaders: Record<string, string> = {
     'content-type': upstream.headers.get('content-type') ?? (parsed?.stream === true ? 'text/event-stream' : 'application/json'),
     'x-open-design-account': chosen.email,

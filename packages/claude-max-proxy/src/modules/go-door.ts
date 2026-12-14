@@ -1,3 +1,4 @@
+import { recordRoute } from '../served-route.js'
 /**
  * Go-door — POST /go/chat/completions и POST /go/responses: дверь к OpenCode Go с организациями.
  *
@@ -1677,6 +1678,7 @@ async function serve(req: Request, dialect: 'chat' | 'responses'): Promise<Respo
   // маршрута go_org/go_session в журнале посредника стали 0 — его хук узнавал модели Go
   // по credential-имени, которого у модели больше нет). Правило заказчика: выбирает дверь,
   // а пишет тот, кто видит факт со стороны.
+  if (upstream.ok && kind === 'real') recordRoute(sessionId, 'opencode-go', model, null, org.name)
   passHeaders.set('x-kiberos-served-org', org.name)
   if (orgKey) passHeaders.set('x-kiberos-org-key', orgKey)
   passHeaders.set('x-kiberos-org-source', orgSource)

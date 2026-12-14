@@ -1,3 +1,4 @@
+import { recordRoute } from '../served-route.js'
 /**
  * Anthropic module — POST /v1/messages passthrough with subscription enrichment.
  *
@@ -151,7 +152,7 @@ export function createAnthropicModule(): ProxyModule {
 
         captureBody(rawBody, headers, { sessionId, sourcePid, srcPort })
 
-        return ctx.proxyClient.handleRequest(forwardBody, forwardHeaders, {
+        const response = await ctx.proxyClient.handleRequest(forwardBody, forwardHeaders, {
           sessionId,
           sourcePid,
           idSource,
@@ -172,6 +173,12 @@ export function createAnthropicModule(): ProxyModule {
           // rewrite guard's interactive-only mode lets it through.
           interactive: isNativeCC,
         })
+        if (response.ok && sparkModel) {
+          const id = response.headers.get('anthropic-organization-id')
+          const org = id ? ctx.proxyClient.orgSurface().orgs.find(o => o.orgId === id) : undefined
+          recordRoute(sessionId, 'anthropic', sparkModel, org?.accountEmail, org?.orgName)
+        }
+        return response
       },
     },
   ]

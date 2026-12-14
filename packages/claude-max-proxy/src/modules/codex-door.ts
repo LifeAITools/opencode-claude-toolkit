@@ -1,3 +1,4 @@
+import { recordRoute } from '../served-route.js'
 /**
  * Codex door — POST /codex/v1/messages (Anthropic in, Responses out) for the ChatGPT subscription
  * (12.12.2026, founder's word TG 106809/106813/106824/106828).
@@ -624,6 +625,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     inflightCalls--
   }
 
+  if (upstream.ok) recordRoute(sessionId, 'codex', body.model, auth.email)
   const rate = parseCodexRateHeaders(upstream.headers)
   if (rate) writeCodexQuota(deps.quotaPath, auth, rate, (deps.now ?? Date.now)())
 

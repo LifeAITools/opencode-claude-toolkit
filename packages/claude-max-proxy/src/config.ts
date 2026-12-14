@@ -95,7 +95,7 @@ export interface ProxyConfig {
   codexDefaultEffort: CodexEffort
   /** Сколько вызовов двери могут идти одновременно; свыше — 429 с retry-after (запас неизвестен — бережём). */
   codexMaxConcurrent: number
-  /** Доля НОВЫХ сессий Codex (0..100), которым поставщику уходит общий session_id «роль+модель»; 0 — выключено (слово фаундера 14.12, TG 108035). */
+  /** Доля НОВЫХ сессий Codex (0..100), которым поставщику уходит общий session_id по модели; 0 — выключено (слово фаундера 14.12, TG 108035). */
   codexSharedSessionPercent: number
 
   // Go door (/go/*): registry of OpenCode Go orgs + the pass store. Both unset = door answers 503 loudly.

@@ -6,9 +6,11 @@
  * только случайно: 472 из 797 новых сессий (59%) на первом ходе не прочитали из кэша ничего.
  * Опыт 14.12 (research/codex-session-id-two-heads-probe.py): под ОДНИМ номером две разные головы друг друга не затирают.
  *
- * Сравнение на настоящем трафике: доля `percent` НОВЫХ сессий получает общий заголовок «роль+модель», остальные как раньше.
+ * Сравнение на настоящем трафике: доля `percent` НОВЫХ сессий получает общий заголовок «модель», остальные как раньше.
  *   - Доля решается ХЭШЕМ номера сессии: без состояния, одна сессия всегда в одной группе, перезапуск прокси ничего не меняет.
- *   - Роль неизвестна (не распознана из инструкций) → общего заголовка НЕТ: смешать разные головы под одним именем нельзя.
+ *   - Общее имя ТОЛЬКО по модели, без роли (слово фаундера 14.12, TG 108052): у всех профессий на одной модели общая голова
+ *     ~13k токенов (замер 797 новых сессий: coding agent / reviewer / без метки читают одно и то же 13 056), поэтому делить их
+ *     по ролям значило бы отнять у профессий шанс читать общее. Две разные головы под одним именем друг друга не затирают (опыт 14.12).
  *   - Внутренний номер сессии (сторож рождений, журнал, учёт) НЕ меняется: подменяется только строка, уходящая поставщику.
  *   - percent = 0 (по умолчанию) — выключено, поведение прежнее. Откат — одна настройка CODEX_SHARED_SESSION_PERCENT.
  * Чистый модуль: ни сети, ни файлов.
@@ -33,12 +35,13 @@ export function bucketOf(sessionId: string): number {
 export function chooseCacheSessionHeader(opts: {
   sessionId: string
   model: string
-  role: string | null
+  /** Не влияет на выбор (оставлено, чтобы вызов не менялся); общее имя только по модели. */
+  role?: string | null
   percent: number
 }): CacheHeaderChoice {
-  const { sessionId, model, role } = opts
+  const { sessionId, model } = opts
   const percent = Number.isFinite(opts.percent) ? Math.max(0, Math.min(100, Math.floor(opts.percent))) : 0
-  if (!sessionId || percent <= 0 || !role) return { value: sessionId, arm: 'off' }
-  if (bucketOf(sessionId) < percent) return { value: `shared:${role}:${model}`, arm: 'shared' }
+  if (!sessionId || percent <= 0) return { value: sessionId, arm: 'off' }
+  if (bucketOf(sessionId) < percent) return { value: `shared:${model}`, arm: 'shared' }
   return { value: sessionId, arm: 'control' }
 }

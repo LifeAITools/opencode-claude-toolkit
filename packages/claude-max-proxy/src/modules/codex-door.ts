@@ -261,7 +261,7 @@ export interface CodexDoorConfig {
   codexUserAgent: string
   codexDefaultEffort: CodexEffort
   codexMaxConcurrent: number
-  /** Доля НОВЫХ сессий (0..100), которым поставщику отдаётся общий session_id «роль+модель»; 0 — выключено (codex-cache-header.ts). */
+  /** Доля НОВЫХ сессий (0..100), которым поставщику отдаётся общий session_id по модели; 0 — выключено (codex-cache-header.ts). */
   codexSharedSessionPercent?: number
   goRewriteGuardMarker: string
 }

@@ -259,7 +259,7 @@ EnvironmentFile=-$HOME/.claude-local/open-design-keys.env
 # Потолок сверху — stream_timeout 120 с посредника LiteLLM на маршруте deepseek-v4.1-flash-eco-od: выше 120 ждать бессмысленно, отказ даст он.
 Environment=OD_QUEUE_MAX_WAIT_MS=90000
 # Сравнение на настоящем трафике (слово фаундера 14.12.2026, TG 108035/108040): половина НОВЫХ сессий Codex отдаёт поставщику общий
-# session_id «роль+модель» (кэш ChatGPT привязан к этому заголовку), половина как раньше. Доля решается хэшем номера сессии.
+# session_id по МОДЕЛИ (без роли, TG 108052) (кэш ChatGPT привязан к этому заголовку), половина как раньше. Доля решается хэшем номера сессии.
 # Откат: 0 здесь и перезапуск. Разбор через сутки: поле cacheArm в журнале расхода ~/.claude-local/codex-usage/.
 Environment=CODEX_SHARED_SESSION_PERCENT=50
 # 🔴 Registry path is EXPLICIT: the compiled binary resolves import.meta.dir to bin/, so a

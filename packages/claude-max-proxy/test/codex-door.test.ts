@@ -260,19 +260,19 @@ describe('codex door: request path', () => {
     await serveCodexRequest(
       { model: 'gpt-6.2-sol', system: 'You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent.\n\nWork.', messages: [{ role: 'user', content: 'ping' }] },
       { sessionId: 'ses_shared' }, d)
-    expect(seen[0].headers['session_id']).toBe('shared:coding agent:gpt-6.2-sol')
+    expect(seen[0].headers['session_id']).toBe('shared:gpt-6.2-sol')
     expect(seen[0].body.prompt_cache_key).toBe('ses_shared')
     expect(events.find(e => e.kind === 'CODEX_REQUEST')).toMatchObject({ sessionId: 'ses_shared', cacheArm: 'shared' })
   })
 
-  test('shared session header is off by default and for an unknown role', async () => {
+  test('shared session header is off by default; with no role it still shares by model', async () => {
     const off = deps()
     await serveCodexRequest({ model: 'gpt-6.2-sol', system: 'You are a coding agent.', messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_off' }, off.d)
     expect(off.seen[0].headers['session_id']).toBe('ses_off')
     const unknown = deps()
     unknown.d.config.codexSharedSessionPercent = 100
     await serveCodexRequest({ model: 'gpt-6.2-sol', system: 'Be terse.', messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_unk' }, unknown.d)
-    expect(unknown.seen[0].headers['session_id']).toBe('ses_unk')
+    expect(unknown.seen[0].headers['session_id']).toBe('shared:gpt-6.2-sol')
   })
 
   test('nobody chose an effort → the role default goes upstream and says so', async () => {

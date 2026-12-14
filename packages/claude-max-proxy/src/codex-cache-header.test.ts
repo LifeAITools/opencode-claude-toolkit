@@ -7,12 +7,13 @@ describe('chooseCacheSessionHeader', () => {
   test('percent 0 (default) → the session number, comparison off', () => {
     expect(chooseCacheSessionHeader({ ...base, percent: 0 })).toEqual({ value: 'ses_1', arm: 'off' })
   })
-  test('percent 100 → every session with a known role shares one header per role+model', () => {
-    expect(chooseCacheSessionHeader({ ...base, percent: 100 })).toEqual({ value: 'shared:coding agent:gpt-6.2-sol', arm: 'shared' })
-    expect(chooseCacheSessionHeader({ ...base, sessionId: 'ses_2', model: 'gpt-6.3-astra', percent: 100 }).value).toBe('shared:coding agent:gpt-6.3-astra')
+  test('percent 100 → every session shares one header per MODEL, whatever the profession', () => {
+    expect(chooseCacheSessionHeader({ ...base, percent: 100 })).toEqual({ value: 'shared:gpt-6.2-sol', arm: 'shared' })
+    expect(chooseCacheSessionHeader({ ...base, role: 'reviewer', percent: 100 }).value).toBe('shared:gpt-6.2-sol')
+    expect(chooseCacheSessionHeader({ ...base, sessionId: 'ses_2', model: 'gpt-6.3-astra', percent: 100 }).value).toBe('shared:gpt-6.3-astra')
   })
-  test('unknown role never shares: different heads must not hide under one name', () => {
-    expect(chooseCacheSessionHeader({ ...base, role: null, percent: 100 })).toEqual({ value: 'ses_1', arm: 'off' })
+  test('an unknown role shares too: the name depends on the model only', () => {
+    expect(chooseCacheSessionHeader({ ...base, role: null, percent: 100 })).toEqual({ value: 'shared:gpt-6.2-sol', arm: 'shared' })
   })
   test('no session number → nothing to choose', () => {
     expect(chooseCacheSessionHeader({ ...base, sessionId: '', percent: 100 }).arm).toBe('off')

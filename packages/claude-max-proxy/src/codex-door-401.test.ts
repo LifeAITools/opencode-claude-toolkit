@@ -191,3 +191,10 @@ test('legacy warm turn compares only new tail, but still guards large tool outpu
   input[2]!.output = 'x'.repeat(200000)
   expect(assessCodexInput(current, previous).risk).toEqual(['large_append'])
 })
+
+test('first input preview uses final Codex guard units and inclusive limit', async () => {
+  const { firstInputGuard } = await import('./codex-cold-guard')
+  expect(firstInputGuard(175000)).toEqual({ version: 1, bytes: 175000, estimatedTokens: 50000, limitInclusive: 50000 })
+  expect(firstInputGuard(621119)?.estimatedTokens).toBe(177463)
+  for (const n of [0, -1, NaN, Infinity, 4.5]) expect(firstInputGuard(n)).toBeUndefined()
+})

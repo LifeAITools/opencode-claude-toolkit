@@ -248,3 +248,17 @@ describe('parsePoolConfig: роли, fixed и grandfather', () => {
     expect(parseRoleConfig({ members: [{ provider: 'zai', model: 'm' }] }).pinTtlMs).toBeUndefined()
   })
 })
+
+test('lat-fast keeps its original session model beyond the configured pool TTL and restart', () => {
+  const { mkdtempSync } = require('fs')
+  const path = mkdtempSync(require('path').join(require('os').tmpdir(), 'lat-fast-')) + '/pins.json'
+  const role = { pinTtlDays: 7, fixed: { provider: 'open-design', model: 'flash' } }
+  const { roles } = parsePoolConfig({ enabled: true, roles: { 'lat-fast': role, other: role } })
+  expect(roles.other.pinTtlMs).toBe(7 * 24 * H)
+  const old = { provider: 'anthropic', model: 'haiku', why: 'fixed' }
+  new FastPoolPins(path).resolve('lat-fast:s', () => old, NOW)
+  const pins = new FastPoolPins(path)
+  const resolve = (id: string) => pins.resolve(id, () => ({ ...role.fixed, why: 'fixed' }), NOW + 365 * 24 * H, roles['lat-fast'].pinTtlMs)
+  expect(resolve('lat-fast:s')?.model).toBe('haiku')
+  expect(resolve('lat-fast:new')?.model).toBe('flash')
+})

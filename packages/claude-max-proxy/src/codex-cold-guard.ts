@@ -4,6 +4,13 @@ import { join } from 'node:path'
 import { readCodexUsage, type CodexUsageRow } from './codex-usage-ledger'
 
 export const COLD_LIMIT = 50_000
+// DSH supplies only the byte count before translation. Never credit another
+// session's tools as a guaranteed hit. The final gate measures the translated body.
+const estimatedTokens = (bytes: number) => Math.ceil(bytes / 3.5)
+export function firstInputGuard(bytes: number) {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) return undefined
+  return { version: 1, bytes, estimatedTokens: estimatedTokens(bytes), limitInclusive: COLD_LIMIT }
+}
 export const COLD_IDLE_MS = 20 * 60_000
 const hash = (x: string) => createHash('sha256').update(x).digest('hex')
 
@@ -48,7 +55,7 @@ export function assessCodexInput(current: {
   }
   const bytes = current.headBytes + inputBytes
   const priorTokens = previous ? previous.freshIn + previous.cachedIn : 0
-  const estimatedTotal = Math.max(Math.ceil(bytes / 3.5),
+  const estimatedTotal = Math.max(estimatedTokens(bytes),
     last && inputBytes >= last.inputBytes ? priorTokens : 0)
   // Pre-1.4.16 rows lack serialized byte counts. Estimated bytes/3.5 minus actual
   // token usage is NOT growth (especially for tool-heavy and multilingual sessions).
@@ -62,7 +69,7 @@ export function assessCodexInput(current: {
       appendedBytes += Buffer.byteLength(JSON.stringify(part))
     }
   }
-  const growth = Math.ceil(appendedBytes / 3.5)
+  const growth = estimatedTokens(appendedBytes)
   if (!risk.length && growth >= COLD_LIMIT) risk.push('large_append')
   return { accountHash, bindingHash, headDigest: current.headDigest, inputDigest: hash(serialized),
     inputChars: serialized.length, inputBytes, estimatedTotal,

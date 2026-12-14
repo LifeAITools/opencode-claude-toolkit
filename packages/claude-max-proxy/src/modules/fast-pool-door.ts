@@ -23,6 +23,7 @@ import { readFileSync, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ProxyModule, RouteDefinition } from '../module.js'
+import { firstInputGuard } from '../codex-cold-guard.js'
 import { resolveProviderForModel } from '../provider-for-model.js'
 import { chooseProvider, FastPoolPins, membersFromUnified, ratesByProviderFromSamples, type PoolConfigEntry } from '../fast-pool.js'
 import { UNIFIED_QUOTA_JSON } from '../quota-unified.js'
@@ -75,6 +76,9 @@ export function parsePoolConfig(raw: any): PoolConfig {
     for (const [name, cfg] of Object.entries<any>(src)) {
       if (!name || !cfg || typeof cfg !== 'object') continue
       const parsed = parseRoleConfig(cfg)
+      // Session ids are not leases. Re-selecting lat-fast after a long pause
+      // breaks the prefix even when the previous pin survived a restart.
+      if (name === 'lat-fast') parsed.pinTtlMs = Infinity
       if (parsed.members.length > 0 || parsed.fixed) roles[name] = parsed
     }
   }
@@ -178,10 +182,13 @@ export function createFastPoolDoorModule(): ProxyModule {
       const name = (url.searchParams.get('name') ?? '').trim()
       const session = url.searchParams.get('session')
       if (!name) return Response.json({ error: 'name is required' }, { status: 400 })
-      return Response.json(resolveProviderForModel(name, (role) => {
+      const facts = resolveProviderForModel(name, (role) => {
         const d: any = decideRole(role, session)
         return d && d.enabled === true ? { provider: d.provider ?? null, model: d.model, pinned: d.pinned } : null
-      }))
+      })
+      const bytes = Number(url.searchParams.get('firstInputBytes'))
+      const firstGuard = facts.provider === 'codex' ? firstInputGuard(bytes) : undefined
+      return Response.json({ ...facts, firstGuard })
     },
   }]
   return { name: 'fast-pool-door', routes, init() { /* без состояния, кроме закреплений на диске */ } }

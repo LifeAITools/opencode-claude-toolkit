@@ -8,6 +8,24 @@ import codex_cold_watch as watch
 
 
 class WatchTest(unittest.TestCase):
+    def test_quality_at_birth_and_continuation(self):
+        from codex_quality import quality, stamp
+        def row(sid, seconds, cached, first=False, account='a'):
+            return dict(sessionId=sid, at=f'2026-12-14T08:00:{seconds:02d}Z', model='sol',
+                        toolsHash='tools', instrHash='instr', cacheArm='shared',
+                        cache=dict(accountHash=account, risk=['first_turn'] if first else []),
+                        cachedIn=cached, freshIn=20000 - cached)
+        start = stamp(row('s', 0, 0)['at'])
+        rows = [row('older', 1, 15000), row('other', 2, 15000, account='b'),
+                row('overlap', 5, 15000), row('s', 6, 0, True), row('s', 7, 1000)]
+        for bucket, result in [('one', 'same_bucket_miss'), ('two', 'different_bucket_review_load')]:
+            births = dict(sessions={'s': (start + 4) * 1000},
+                          names=dict(older='one', other='two', overlap='two', s=bucket))
+            report = quality(rows, births, {}, start + 10)
+            self.assertEqual(report['firstResults'], {result: 1})
+            self.assertEqual(report['firstTurns'][0]['neighbor'], 'older')
+            self.assertEqual(report['continuationSignals'], {'low_previous_prefix_reuse': 1})
+
     def test_session_origin_survives_child_disposal(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / '.claude-local'

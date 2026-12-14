@@ -148,6 +148,12 @@ def monitor(root, end, read_journal=journal):
                    threshold=LIMIT, responses=len(events), newCases=added, totalCases=len(seen),
                    malformed=malformed, journalOnly=missing, ledgerOnly=unmatched, errors=errors,
                    maxFresh=max((r['freshIn'] for _, r, _ in events), default=None))
+    try:
+        from codex_quality import update_quality
+        summary['quality'] = update_quality(root, births, owners, end)
+    except Exception as exc:
+        summary['quality'] = dict(error=type(exc).__name__)
+        print(f'CODEX_QUALITY_ERROR {type(exc).__name__}')
     tmp = report.with_suffix('.tmp')
     tmp.write_text(json.dumps(summary, indent=2) + '\n')
     tmp.replace(report)

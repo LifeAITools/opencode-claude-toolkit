@@ -2,9 +2,13 @@
 from collections import Counter, defaultdict, deque
 from datetime import datetime
 import json
+import os
+import re
+import subprocess
+from pathlib import Path
 from hashlib import sha256
 
-from codex_attribution import store
+from codex_attribution import load, store
 
 HORIZON = 1800
 WINDOW = 86400
@@ -189,6 +193,59 @@ def quality(rows, births, owners, end):
                 continuationSignals=causes, review=sorted(alerts, key=lambda a: -a['fresh']))
 
 
+def compare_roots(root, before, after):
+    if not before or not after:
+        return None
+    for ref in (before, after):
+        name = ref.get('file') or ''
+        if not re.fullmatch(r'proxy-no-port-\d+-\d+', name) or not (root / 'proxy-body-dumps' / (name + '.json')).is_file():
+            return None
+    try:
+        run = subprocess.run([Path.home() / '.local/bin/bun', Path(__file__).with_name('compare-root-prefix.ts')],
+            input=json.dumps([before, after]), text=True, capture_output=True, timeout=4, check=True,
+            env={**os.environ, 'CLAUDE_MAX_PROXY_CAPTURE_DIR': str(root / 'proxy-body-dumps')})
+        return json.loads(run.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def previous_roots(root, report, rows, births, owners):
+    # Compare even expired or differently routed predecessors. Never refresh their TTL.
+    targets = {b['sessionId']: b for b in report['firstTurns'] if b['kind'] == 'root'}
+    if not targets:
+        return
+    saved = {b['sessionId']: b.get('previousRoot') for b in
+             load(root / 'codex-cache-quality.json', {}).get('firstTurns', [])}
+    history = defaultdict(list)
+    for row in sorted(rows, key=lambda x: x['at']):
+        sid = row['sessionId']
+        owner = owners.get(sid, {})
+        binding = owner.get('binding') or owner.get('projectBindingHint')
+        if not binding or owner.get('kind') != 'root' or not (row['freshIn'] + row['cachedIn']):
+            continue
+        target = targets.get(sid)
+        if target and target['at'] == row['at']:
+            born = births['sessions'][sid] / 1000
+            prev = next((p for p in reversed(history[binding])
+                         if p['sessionId'] != sid and stamp(p['at']) < born), None)
+            old = saved.get(sid) or {}
+            if prev:
+                a, b = prev.get('cache') or {}, row.get('cache') or {}
+                meta = dict(sessionId=prev['sessionId'], at=prev['at'], model=prev['model'],
+                            idleSeconds=round(born - stamp(prev['at']), 1),
+                            sameModel=prev['model'] == row['model'],
+                            sameAccount=(a['accountHash'] == b['accountHash']
+                                         if a.get('accountHash') and b.get('accountHash') else None))
+                if old.get('at') == prev['at'] and old.get('sessionId') == prev['sessionId']:
+                    meta['bytes'] = old.get('bytes')
+                if not meta.get('bytes'):
+                    meta['bytes'] = compare_roots(root, a.get('snapshot'), b.get('snapshot'))
+                target['previousRoot'] = meta
+            elif old:
+                target['previousRoot'] = old
+        history[binding].append(row)
+
+
 def update_quality(root, births, owners, end):
     rows = []
     for path in (root / 'codex-usage').glob('codex-usage-*.jsonl'):
@@ -204,5 +261,6 @@ def update_quality(root, births, owners, end):
                     continue
     report = quality(rows, births, owners, end)
     packer_checks(root, report, births, owners)
+    previous_roots(root, report, rows, births, owners)
     store(root / 'codex-cache-quality.json', report)
     return dict(byteChecks=report['byteChecks'], bucketResults=report['bucketResults'], packerResults=report['packerResults'], firstResults=report['firstResults'], continuationSignals=report['continuationSignals'])

@@ -8,6 +8,33 @@ import codex_cold_watch as watch
 
 
 class WatchTest(unittest.TestCase):
+    def test_previous_root_exact_bytes(self):
+        from codex_quality import previous_roots
+        from hashlib import sha256
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / 'proxy-body-dumps'
+            folder.mkdir()
+            rows, owners = [], {}
+            for n, sid in enumerate(['old','child','overlap','new']):
+                raw = json.dumps(dict(input=['текст' + sid], instructions='общие'), ensure_ascii=False).encode()
+                name = f'proxy-no-port-00-{n}'
+                (folder / (name + '.json')).write_bytes(raw)
+                owners[sid] = dict(binding='forge',kind='child' if sid == 'child' else 'root')
+                rows.append(dict(sessionId=sid, model='astra', at=f'1970-01-01T00:00:0{n}Z', cachedIn=0,
+                                 freshIn=20, cache=dict(snapshot=dict(file=name, sha256=sha256(raw).hexdigest()))))
+            report = dict(firstTurns=[dict(sessionId='new',kind='root',at=rows[-1]['at'])])
+            def check():
+                previous_roots(root, report, rows, dict(sessions={'new':1500}), owners)
+                return report['firstTurns'][0]['previousRoot']
+            result = check()
+            self.assertEqual(result['sessionId'], 'old')
+            self.assertEqual(result['bytes']['inputPrefixBytes'],len('["текст'.encode()))
+            self.assertTrue(result['bytes']['sameInstructions'])
+            attribution.store(root / 'codex-cache-quality.json', report)
+            (folder / 'proxy-no-port-00-0.json').unlink()
+            self.assertEqual(check(),result)
+
     def test_bucket_load_and_maximum(self):
         from codex_quality import bucket_check
         def c(bucket, length, at=999999, affinity=0):

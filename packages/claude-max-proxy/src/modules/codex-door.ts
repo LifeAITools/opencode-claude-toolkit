@@ -355,6 +355,7 @@ export interface CodexDeps {
 }
 
 export interface CodexWire {
+  attempt?: string | null
   sessionId: string
   signal?: AbortSignal | null
 }
@@ -645,6 +646,8 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     // case the length is unknown, not a measured zero-byte history match.
     const ref = match ?? placement?.neighbour
     recordRoute(sessionId, 'codex', body.model, auth.email, undefined, undefined, {
+      // Never persist arbitrary headers or forward the nonce upstream.
+      attempt: wire.attempt && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(wire.attempt) ? wire.attempt : undefined,
       requestedAt, arm: cacheHeader.arm, trunk,
       bucket: cacheHeader.arm === 'shared' ? cacheHeader.value : undefined,
       bytes: raw.length, source: match ? 'previous' : ref ? 'neighbour' : 'none',
@@ -823,7 +826,7 @@ export function createCodexDoorModule(): ProxyModule {
             return 'codex-' + (server.requestIP(req)?.address ?? 'unknown')
           },
         })
-        return serveCodexRequest(body, { sessionId: identity.sessionId ?? '', signal: req.signal }, ensureDeps())
+        return serveCodexRequest(body, { sessionId: identity.sessionId ?? '', attempt: req.headers.get('x-dsh-attempt'), signal: req.signal }, ensureDeps())
       },
     },
   ]

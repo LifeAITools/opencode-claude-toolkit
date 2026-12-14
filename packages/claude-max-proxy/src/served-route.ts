@@ -6,6 +6,7 @@ import { CLAUDE_LOCAL } from './quota-paths.js'
 // Exact serialized overlap and provider-reported cached tokens are separate
 // measurements. No neighbour identity, account hashes or prompt slices here.
 export interface PrefixReceipt {
+  attempt?: string
   requestedAt: number
   arm: 'shared' | 'off' | 'control'
   bucket?: string

@@ -1,11 +1,40 @@
 import json
 import tempfile
+import subprocess
+import codex_attribution as attribution
 import unittest
 from pathlib import Path
 import codex_cold_watch as watch
 
 
 class WatchTest(unittest.TestCase):
+    def test_session_origin_survives_child_disposal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / '.claude-local'
+            root.mkdir()
+            dsh = root.parent / '.dsh'
+            for sid in ['parent', 'child']:
+                folder = dsh / 'sessions' / 'project' / sid
+                folder.mkdir(parents=True)
+                row = dict(type='session', id=sid, cwd='/project', agentPreset='validator')
+                if sid == 'child':
+                    row.update(origin='subagent', parentSession='parent')
+                content = (json.dumps(row) + '\nprivate message').encode()
+                subprocess.run(['zstd', '-q', '-o', str(folder / 'session.v4.jsonl.zstd')], input=content, check=True)
+            (dsh / 'fleet-sessions.json').write_text(json.dumps({'owner': {'sessionId': 'parent'}}))
+            result = attribution.owners(root, {'child'})
+            self.assertEqual(result['child']['binding'], 'owner')
+            self.assertEqual(result['child']['kind'], 'child')
+            self.assertEqual(result['parent']['kind'], 'root')
+            self.assertNotIn('private message', json.dumps(result))
+            (dsh / 'sessions').rename(dsh / 'archived')
+            self.assertEqual(attribution.owners(root, {'child'}), result)
+
+    def test_idle_and_changed_heads(self):
+        prev = dict(at='2026-12-14T09:23:12+02:00', model='sol', toolsHash='a', instrHash='b')
+        row = dict(prev, at='2026-12-14T09:59:41+02:00', instrHash='c')
+        self.assertEqual(attribution.explain(row, prev, None)['possibleCauses'], ['instructions_changed', 'idle'])
+
     def test_limit_and_partial_read(self):
         self.assertIsNone(watch.classify(49999, 0))
         self.assertEqual(watch.classify(50000, 0), 'cold')

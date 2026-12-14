@@ -11,6 +11,10 @@ import { appendFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 export interface CodexUsageRow {
+  cache?: import('./codex-cold-guard').CacheFacts
+  headChanged?: boolean
+  approved?: boolean
+  trunk?: string
   at: string
   model: string
   sessionId: string | null

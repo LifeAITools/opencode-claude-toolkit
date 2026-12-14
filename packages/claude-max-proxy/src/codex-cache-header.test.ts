@@ -133,3 +133,20 @@ describe('SharedNameLoad', () => {
     expect(pick()).toBe(0)
   })
 })
+
+test('bucket history survives restart without retaining text or extending warmth', () => {
+  let now = 100
+  const before = new SharedNameLoad(() => now)
+  before.record('shared:model:tools:1')
+  before.complete('session', 'shared:model:tools:1', 'private instructions', 'root')
+  const data = JSON.stringify(before.snapshot())
+  expect(data).not.toContain('private instructions')
+  const after = new SharedNameLoad(() => now)
+  after.restore(JSON.parse(data))
+  expect(after.perMinute('shared:model:tools:1')).toBe(1)
+  expect(after.pickBucket('shared:model:tools', 3, 10, 'private instructions')).toBe(1)
+  now += 300000
+  const stale = new SharedNameLoad(() => now)
+  stale.restore(JSON.parse(data))
+  expect(stale.snapshot()).toEqual({ hits: [], recent: [] })
+})

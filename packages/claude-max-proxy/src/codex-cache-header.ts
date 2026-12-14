@@ -73,6 +73,25 @@ export class SharedNameLoad {
   private readonly recent = new Map<string, Recent>()
   constructor(private readonly now: () => number = () => Date.now()) {}
 
+  snapshot() {
+    const now = this.now()
+    return {
+      hits: Array.from(this.hits, ([key, times]) => [key, this.trim(times, now)] as const).filter(([, times]) => times.length),
+      recent: [...this.recent].filter(([, r]) => now - r.at < RECENT_MS),
+    }
+  }
+
+  restore(data: ReturnType<SharedNameLoad['snapshot']>) {
+    const now = this.now()
+    for (const [name, times] of data.hits) {
+      const live = times.filter(t => t <= now && now - t < 60_000)
+      if (live.length) this.hits.set(name, live)
+    }
+    for (const [id, r] of data.recent.slice(-512)) {
+      if (r.at <= now && now - r.at < RECENT_MS && typeof r.name === 'string' && Array.isArray(r.head?.blocks)) this.recent.set(id, r)
+    }
+  }
+
   record(name: string): void {
     const t = this.now()
     const a = this.hits.get(name) ?? []

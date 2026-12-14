@@ -20,7 +20,7 @@
  */
 
 import { createHash } from 'crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ModuleContext, ProxyModule, RouteDefinition } from '../module.js'
@@ -31,7 +31,9 @@ import { CLAUDE_LOCAL } from '../quota-paths.js'
 import { readCallerSession, resolveSessionIdentity } from '../session-identity.js'
 import { hasMarkerInLastUserMessage } from './go-door.js'
 import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.js'
-import { appendCodexUsage, roleFromInstructions } from '../codex-usage-ledger.js'
+import { consumeConsent, loadKeepaliveConfig } from '@life-ai-tools/claude-code-sdk'
+import { assessCodexInput, COLD_LIMIT, recentCodexTurns } from '../codex-cold-guard.js'
+import { appendCodexUsage, roleFromInstructions, type CodexUsageRow } from '../codex-usage-ledger.js'
 import { chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
 import { resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
@@ -122,6 +124,11 @@ export class CodexBirthRegistry {
   /** Готовое имя заголовка, решённое при рождении; undefined — не решалось (или родилась до механизма). */
   nameOf(id: string): string | undefined { return this.names.get(id) }
   headOf(id: string): PinnedHead | undefined { return this.heads.get(id) }
+  pinExisting(id: string, head: PinnedHead): void {
+    if (!this.seen.has(id) || this.heads.has(id)) return
+    this.heads.set(id, head)
+    this.persist()
+  }
   setArm(id: string, arm: CacheArm, name?: string, head?: PinnedHead): void {
     if (!id || this.arms.has(id)) return
     if (!this.seen.has(id)) this.seen.set(id, this.now())
@@ -325,13 +332,17 @@ export interface CodexDeps {
   models: string[]
   emit: (event: Record<string, unknown>) => void
   tokens: Pick<CodexTokenStore, 'get' | 'forceRefresh'>
-  births: Pick<CodexBirthRegistry, 'has' | 'add' | 'armOf' | 'setArm' | 'nameOf'> & Partial<Pick<CodexBirthRegistry, 'headOf'>>
+  births: Pick<CodexBirthRegistry, 'has' | 'add' | 'armOf' | 'setArm' | 'nameOf'> & Partial<Pick<CodexBirthRegistry, 'headOf' | 'pinExisting'>>
   quotaPath: string
   /** Directory of the per-week usage ledgers (one file per weekly window). */
   usageLedgerDir: string
   /** Нагрузка на общие имена (в памяти); нет — создаётся на дверь. */
   sharedLoad?: SharedNameLoad
   lineageDir?: string
+  recent?: Map<string, CodexUsageRow>
+  decisionPath?: string
+  consentPath?: string
+  bucketPath?: string
   fetchImpl?: typeof fetch
   now?: () => number
 }
@@ -431,7 +442,31 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   // Хэши того, что уйдёт поставщику (слово фаундера 14.12 и владельца dsh): по ним в журнале видно, какие пары «одинаковые инструменты,
   // разные инструкции» бывают и что из них читает кэш. 8 знаков sha256, считается один раз на запрос.
   const instructions = String((translation.body as any).instructions ?? '')
-  const load = deps.sharedLoad ??= new SharedNameLoad(deps.now)
+  const now = deps.now ?? Date.now
+  if (!deps.recent) {
+    try { deps.recent = recentCodexTurns(deps.usageLedgerDir, now()) }
+    catch {
+      deps.recent = new Map()
+      if (existsSync(deps.usageLedgerDir)) emit({ level: 'warn', kind: EVENT.CODEX_ERROR, msg: 'cache history unavailable' })
+    }
+  }
+  const previous = deps.recent.get(sessionId)
+  if (!deps.sharedLoad) {
+    deps.sharedLoad = new SharedNameLoad(now)
+    if (deps.bucketPath && existsSync(deps.bucketPath)) {
+      try { deps.sharedLoad.restore(JSON.parse(readFileSync(deps.bucketPath, 'utf8'))) }
+      catch { emit({ level: 'warn', kind: EVENT.CODEX_ERROR, msg: 'bucket history unreadable' }) }
+    }
+  }
+  const load = deps.sharedLoad
+  const saveBuckets = () => {
+    if (!deps.bucketPath) return
+    try {
+      const tmp = deps.bucketPath + '.' + process.pid
+      writeFileSync(tmp, JSON.stringify(load.snapshot()), { mode: 0o600 })
+      renameSync(tmp, deps.bucketPath)
+    } catch { emit({ level: 'warn', kind: EVENT.CODEX_ERROR, msg: 'failed to persist bucket history' }) }
+  }
   const buckets = cfg.codexSharedBuckets ?? 1
   const cap = cfg.codexSharedBucketRpmCap ?? 10
   const headHashes = {
@@ -441,7 +476,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   let digest: string | undefined
   const headDigest = () => digest ??= createHash('sha256')
     .update(JSON.stringify([body.model, (translation.body as any).tools ?? [], instructions])).digest('hex')
-  let lineage: Lineage | undefined
+  const lineage = !knownBefore ? readLineage(deps.lineageDir, sessionId) : undefined
   const cacheHeader = (() => {
     const fixed = deps.births.armOf(sessionId)
     // Сессия уже имеет группу и имя — они не меняются до конца её жизни, какую бы долю или число вёдер ни выставили потом.
@@ -453,25 +488,61 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       bornAfterEnable: !knownBefore, approxTokens: approxTokens(body),
       toolsHash: headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
       pickBucket: (prefix) => {
-        lineage = readLineage(deps.lineageDir, sessionId)
         return load.pickBucket(prefix, buckets, cap, instructions, lineage)
       },
     })
-    // No await between deciding and pinning. Concurrent first requests reuse the first assignment.
-    if (!knownBefore) {
-      if (choice.arm === 'shared') deps.births.setArm(sessionId, choice.arm, choice.value, { digest: headDigest(), trunk: lineage?.trunk })
-      else deps.births.setArm(sessionId, choice.arm)
-    }
     return choice
   })()
+  const cache = assessCodexInput({
+    model: body.model, name: cacheHeader.value, account: auth.accountId, known: knownBefore,
+    ...headHashes, headDigest: headDigest(), input: translation.body.input,
+    headBytes: Buffer.byteLength(JSON.stringify([translation.body.tools ?? [], instructions])), now: now(),
+  }, previous)
   const pinned = deps.births.headOf?.(sessionId)
-  const headChanged = pinned !== undefined && pinned.digest !== headDigest()
-  if (cacheHeader.arm === 'shared') load.record(cacheHeader.value)
+  const headChanged = pinned ? pinned.digest !== headDigest()
+    : cache.risk.some(r => ['tools_changed', 'instructions_changed', 'model_changed', 'head_changed'].includes(r))
+  const trunk = pinned?.trunk ?? lineage?.trunk
+  const logDecision = (decision: 'blocked' | 'approved', reason: string, predictedTokens = cache.predictedFresh) => {
+    const event = { sessionId, model: body.model, decision, predictedTokens, idleMs: cache.idleMs,
+      reason, cacheArm: cacheHeader.arm, headChanged, trunk, ...headHashes }
+    if (decision === 'blocked') emit({ level: 'warn', kind: EVENT.CODEX_COLD_BLOCKED, ...event })
+    if (!deps.decisionPath) return
+    try {
+      appendFileSync(deps.decisionPath, JSON.stringify({ at: new Date(now()).toISOString(), ...event }) + '\n', { mode: 0o600 })
+    } catch { emit({ level: 'error', kind: EVENT.CODEX_ERROR, msg: 'failed to log cache decision' }) }
+  }
+  let approved = false
+  if (cache.predictedFresh >= COLD_LIMIT || cache.risk.includes('account_changed')) {
+    const changedAccount = cache.risk.includes('account_changed')
+    approved = !changedAccount && !!deps.consentPath && !!sessionId &&
+      !Object.hasOwn(Object.prototype, sessionId) && consumeConsent(deps.consentPath, sessionId, now())
+    if (!approved) {
+      const reason = cache.risk.join(',')
+      const message = 'Cache guard: Codex stopped before upstream. Estimated fresh input ~' +
+        cache.predictedFresh + ' tokens (' + reason + '). ' +
+        (changedAccount ? 'Account changed. Restore the original account or start a new session.'
+          : 'Start a smaller new session, or ask the operator for a single-use cache rewrite grant for session ' + sessionId + '.')
+      logDecision('blocked', reason)
+      return Response.json({ error: { type: 'cache_rewrite_guard', door: 'codex', sessionId, message,
+        predictedTokens: cache.predictedFresh, minTokens: COLD_LIMIT, idleMs: cache.idleMs, reason } }, { status: 400 })
+    }
+  }
+  if (approved) logDecision('approved', cache.risk.join(','))
+  if (knownBefore && !pinned) deps.births.pinExisting?.(sessionId, { digest: headDigest(), trunk })
+  // Pin only after the guard. No asynchronous work between choosing a bucket and recording it.
+  if (!knownBefore && deps.births.armOf(sessionId) === undefined) {
+    deps.births.setArm(sessionId, cacheHeader.arm, cacheHeader.arm === 'shared' ? cacheHeader.value : undefined,
+      { digest: headDigest(), trunk })
+  }
+  if (cacheHeader.arm === 'shared') {
+    load.record(cacheHeader.value)
+    saveBuckets()
+  }
   emit({
     level: 'info', kind: EVENT.CODEX_REQUEST, sessionId,
     model: body.model, stream: body.stream === true, hasTools: !!(body.tools?.length),
     effort: effort.effort, effortSource: effort.source, turns: body.messages.length,
-    cacheArm: cacheHeader.arm, headChanged, trunk: pinned?.trunk,
+    cacheArm: cacheHeader.arm, headChanged, trunk, approved, predictedTokens: cache.predictedFresh,
   })
 
   const upstreamHeaders: Record<string, string> = {
@@ -508,6 +579,10 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       try {
         const renewed = await deps.tokens.forceRefresh(auth.accessToken)
         emit({ level: 'warn', kind: EVENT.CODEX_TOKEN_REFRESHED, sessionId, model: body.model, msg: 'provider rejected the token as expired before its calendar date; refreshed once and retrying' })
+        if (renewed.accountId && renewed.accountId !== auth.accountId && (previous || cache.estimatedTotal >= COLD_LIMIT)) {
+          logDecision('blocked', 'account_changed_on_refresh', cache.estimatedTotal)
+          return sparkErrorResponse(400, 'Cache guard: account changed during refresh. Restore the original account or start a new session.', 'invalid_request_error')
+        }
         auth = renewed
         upstreamHeaders['authorization'] = `Bearer ${auth.accessToken}`
         if (auth.accountId) upstreamHeaders['chatgpt-account-id'] = auth.accountId     // аккаунт мог смениться вместе с планом
@@ -557,11 +632,13 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     })
     if (cacheHeader.arm === 'shared' && !headChanged && final && usage.input_tokens + usage.cached_tokens > 0
         && cacheHeader.value.startsWith('shared:' + body.model + ':' + headHashes.toolsHash + ':')) {
-      load.complete(sessionId, cacheHeader.value, instructions, pinned?.trunk)
+      load.complete(sessionId, cacheHeader.value, instructions, trunk)
+      saveBuckets()
     }
     // The same turn next to the weekly meter reading, so a model can be priced by the span between two meter steps.
     const week = rate?.windows.find(w => w.name === 'week')
-    appendCodexUsage(deps.usageLedgerDir, {
+    const row: CodexUsageRow = {
+      cache, headChanged, approved, trunk,
       at: new Date((deps.now ?? Date.now)()).toISOString(), model: body.model, sessionId: sessionId ?? null,
       freshIn: usage.input_tokens, cachedIn: usage.cached_tokens, out: usage.output_tokens,
       reasoning: final?.usage?.output_tokens_details?.reasoning_tokens ?? null,
@@ -570,7 +647,9 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       role: sessionRole(sessionId, body),
       cacheArm: cacheHeader.arm,
       toolsHash: headHashes.toolsHash, instrHash: headHashes.instrHash,
-    })
+    }
+    if (final && usage.input_tokens + usage.cached_tokens > 0) deps.recent!.set(sessionId, row)
+    appendCodexUsage(deps.usageLedgerDir, row)
   }
 
   if (body.stream !== true) {
@@ -578,7 +657,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       const tapped = tapCompleted(upstream, (res) => { final = res })
       final = await accumulateResponsesSSE(tapped)
       const { message, droppedReasoning, cachedTokens } = translateFromResponsesObject(final)
-      meter({ input_tokens: final.usage?.input_tokens ?? 0, output_tokens: final.usage?.output_tokens ?? 0, cached_tokens: cachedTokens }, Date.now() - t0, droppedReasoning)
+      meter({ input_tokens: message.usage.input_tokens, output_tokens: message.usage.output_tokens, cached_tokens: cachedTokens }, Date.now() - t0, droppedReasoning)
       message.id = `msg_codex_${final.id}`
       return new Response(JSON.stringify(message), { status: 200, headers: { 'content-type': 'application/json' } })
     } catch (err: any) {
@@ -629,6 +708,9 @@ export function createCodexDoorModule(): ProxyModule {
       tokens: store,
       births: new CodexBirthRegistry(join(CLAUDE_LOCAL, 'codex-sessions.json')),
       lineageDir: join(homedir(), '.dsh', 'head-prints', 'packer', 'lineage-v1'),
+      decisionPath: join(CLAUDE_LOCAL, 'codex-cold-decisions.jsonl'),
+      consentPath: loadKeepaliveConfig().rewriteGuard.consentGrantPath,
+      bucketPath: join(CLAUDE_LOCAL, 'codex-buckets-v1.json'),
       quotaPath: join(CLAUDE_LOCAL, 'codex-quota.json'),
       usageLedgerDir: join(CLAUDE_LOCAL, 'codex-usage'),
     }

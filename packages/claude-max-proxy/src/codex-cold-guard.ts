@@ -1,0 +1,73 @@
+import { createHash } from 'node:crypto'
+import { readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { readCodexUsage, type CodexUsageRow } from './codex-usage-ledger'
+
+export const COLD_LIMIT = 50_000
+export const COLD_IDLE_MS = 20 * 60_000
+const hash = (x: string) => createHash('sha256').update(x).digest('hex')
+
+export interface CacheFacts {
+  accountHash: string
+  bindingHash: string
+  headDigest: string
+  inputDigest: string
+  inputChars: number
+  inputBytes: number
+  estimatedTotal: number
+  predictedFresh: number
+  idleMs: number | null
+  risk: string[]
+}
+
+// History grows at the tail. Compare exactly the previous serialized input, excluding
+// the closing bracket so a normal append preserves the fingerprint.
+export function assessCodexInput(current: {
+  model: string; account: string; name: string; toolsHash: string; instrHash: string
+  headDigest: string; input: unknown[]; headBytes: number; now: number; known: boolean
+}, previous?: CodexUsageRow): CacheFacts {
+  const serialized = JSON.stringify(current.input).slice(0, -1)
+  const inputBytes = Buffer.byteLength(serialized)
+  const accountHash = hash(current.account)
+  const bindingHash = hash(current.name)
+  const last = previous?.cache
+  const idleMs = previous ? Math.max(0, current.now - Date.parse(previous.at)) : null
+  const risk: string[] = []
+  if (!previous) risk.push(current.known ? 'unknown_history' : 'first_turn')
+  else {
+    if (!current.known) risk.push('binding_lost')
+    if (previous.model !== current.model) risk.push('model_changed')
+    if (last && last.accountHash !== accountHash) risk.push('account_changed')
+    if (last && last.bindingHash !== bindingHash) risk.push('binding_changed')
+    if (previous.toolsHash && previous.toolsHash !== current.toolsHash) risk.push('tools_changed')
+    if (previous.instrHash && previous.instrHash !== current.instrHash) risk.push('instructions_changed')
+    if (last && last.headDigest !== current.headDigest && !risk.length) risk.push('head_changed')
+    if (!last && (!previous.toolsHash || !previous.instrHash)) risk.push('unknown_head')
+    if (last && hash(serialized.slice(0, last.inputChars)) !== last.inputDigest) risk.push('history_changed')
+    if (idleMs !== null && idleMs >= COLD_IDLE_MS) risk.push('idle')
+  }
+  const bytes = current.headBytes + inputBytes
+  const priorTokens = previous ? previous.freshIn + previous.cachedIn : 0
+  const estimatedTotal = Math.max(Math.ceil(bytes / 3.5),
+    last && inputBytes >= last.inputBytes ? priorTokens : 0)
+  const growth = last ? Math.ceil(Math.max(0, inputBytes - last.inputBytes) / 3.5)
+    : Math.max(0, estimatedTotal - priorTokens)
+  if (!risk.length && growth >= COLD_LIMIT) risk.push('large_append')
+  return { accountHash, bindingHash, headDigest: current.headDigest, inputDigest: hash(serialized),
+    inputChars: serialized.length, inputBytes, estimatedTotal,
+    predictedFresh: risk.some(r => r !== 'large_append') ? estimatedTotal : growth, idleMs, risk }
+}
+
+export function recentCodexTurns(dir: string, now: number) {
+  const rows = new Map<string, CodexUsageRow>()
+  for (const file of readdirSync(dir).filter(f => /^codex-usage-.*\.jsonl$/.test(f))) {
+    for (const row of readCodexUsage(join(dir, file))) {
+      const t = Date.parse(row.at)
+      if (!row.sessionId || !Number.isFinite(t) || now - t > 30 * 86400_000 || t > now ||
+          !(row.freshIn + row.cachedIn > 0)) continue
+      const old = rows.get(row.sessionId)
+      if (!old || Date.parse(old.at) < t) rows.set(row.sessionId, row)
+    }
+  }
+  return rows
+}

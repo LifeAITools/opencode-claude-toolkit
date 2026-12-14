@@ -1,4 +1,5 @@
 """Passive Codex cache monitor. No network, prompts, credentials or provider requests."""
+from codex_attribution import enrich, explain
 import hashlib
 import json
 import os
@@ -78,7 +79,7 @@ def monitor(root, end, read_journal=journal):
                 events.append((*pair, 'both'))
             elif at >= start + 2:
                 missing += 1
-                events.append((at, dict(sessionId=sid, model=model, freshIn=fresh, cachedIn=cached), 'journal'))
+                events.append((at, dict(at=local(at), sessionId=sid, model=model, freshIn=fresh, cachedIn=cached), 'journal'))
     except (OSError, RuntimeError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
         errors.append(str(exc)[:180])
     unmatched = sum(map(len, rows.values()))
@@ -88,6 +89,7 @@ def monitor(root, end, read_journal=journal):
     for line in cases.read_text().splitlines():
         if line.strip():
             seen.add(json.loads(line)['id'])
+    owners = enrich(root, cases, births, events)
     added = 0
     with cases.open('a') as output:
         for at, row, source in sorted(events, key=lambda x: x[0]):
@@ -105,12 +107,16 @@ def monitor(root, end, read_journal=journal):
                         cacheArm=row.get('cacheArm') or births.get('arms', {}).get(sid),
                         name=births.get('names', {}).get(sid), trunk=births.get('heads', {}).get(sid, {}).get('trunk'),
                         toolsHash=row.get('toolsHash'), instrHash=row.get('instrHash'))
+            item['owner'] = owners.get(sid)
+            item.update(explain(row, None, births.get('sessions', {}).get(sid)))
             output.write(json.dumps(item) + '\n')
             seen.add(key)
             added += 1
             print(f"CODEX_LARGE_FRESH id={key} at={item['at']} model={item['model']} kind={kind} fresh={fresh} cached={cached}")
         output.flush()
         os.fsync(output.fileno())
+    if added:
+        enrich(root, cases, births, events)
     if malformed or missing or unmatched or errors:
         print(f'CODEX_METER_GAP malformed={malformed} journalOnly={missing} ledgerOnly={unmatched} errors={errors}')
     summary = dict(checkedAt=local(time.time()), since=local(start), untilEpoch=end if not errors else start,

@@ -117,6 +117,7 @@ export type EventKind =
   /** Обновить ключ не удалось: дверь отвечает отказом, в device-code не уходит (фронт не вешать). */
   | 'CODEX_TOKEN_FAILED'
   /** Разговор, начатый на другой модели, пришёл на Codex с историей и без записи о рождении здесь: ход остановлен (Cache guard). */
+  | 'CODEX_COLD_BLOCKED'
   | 'CODEX_MIGRATION_BLOCKED'
 
   // OpenDesign door (/od/*) — СВОИ имена, а не GO_*: иначе счётчики двери Go считали бы
@@ -241,6 +242,7 @@ export const EVENT = {
   CODEX_ABORTED: 'CODEX_ABORTED',
   CODEX_TOKEN_REFRESHED: 'CODEX_TOKEN_REFRESHED',
   CODEX_TOKEN_FAILED: 'CODEX_TOKEN_FAILED',
+  CODEX_COLD_BLOCKED: 'CODEX_COLD_BLOCKED',
   CODEX_MIGRATION_BLOCKED: 'CODEX_MIGRATION_BLOCKED',
   OD_REQUEST: 'OD_REQUEST',
   OD_COMPLETE: 'OD_COMPLETE',

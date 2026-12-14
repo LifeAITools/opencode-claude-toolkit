@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CodexAuthError } from './codex-token'
@@ -118,4 +118,61 @@ test('DSH lineage, session header and translated head survive concurrent birth a
   expect(new Set(headers).size).toBe(1)
   expect(deps.births.headOf?.(sessionId)?.trunk).toBe(trunk)
   expect(events.filter(e => e.kind === 'CODEX_REQUEST').map(e => e.headChanged)).toEqual([false, false, false, true])
+})
+
+test('cold risk is denied before fetch, no birth or bucket charge, one grant, honest buffered meter', async () => {
+  const { deps, seenAuth, events } = setup([() => new Response(SSE_OK.replace('"input_tokens":10', '"input_tokens":117318').replace('"cached_tokens":0', '"cached_tokens":114506'))], async () => auth('unused'))
+  const dir = deps.usageLedgerDir
+  const sessionId = 'validator'
+  const path = join(dir, 'births.json')
+  deps.births = new CodexBirthRegistry(path)
+  deps.consentPath = join(dir, 'grant.json')
+  deps.decisionPath = join(dir, 'decisions.jsonl')
+  let now = Date.now()
+  deps.now = () => now
+  const send = (text: string, system = 'stable') => serveCodexRequest({
+    ...body, system, stream: false, messages: [{ role: 'user', content: text }],
+  }, { sessionId }, deps)
+  const large = 'word '.repeat(74000)
+  const deny = await send(large)
+  expect(deny.status).toBe(400)
+  expect((await deny.json() as any).error.message).toMatch(/^Cache guard:/)
+  expect(deps.births.has(sessionId)).toBe(false)
+  expect(seenAuth).toHaveLength(0)
+  expect(deps.sharedLoad?.snapshot().hits).toEqual([])
+  writeFileSync(deps.consentPath, JSON.stringify({ validator: { grantedAt: now, ttlMs: 3600000 } }))
+  expect((await send(large)).status).toBe(200)
+  expect(deps.recent?.get(sessionId)?.freshIn).toBe(2812)
+  expect(deps.recent?.get(sessionId)?.cachedIn).toBe(114506)
+  expect(deps.births.headOf?.(sessionId)).toBeDefined()
+  expect((await send(large)).status).toBe(200)
+  expect((await send(large, 'different')).status).toBe(400)
+  expect((await send('x' + large)).status).toBe(400)
+  expect((await send(large + 'x'.repeat(200000))).status).toBe(400)
+  // 14 Dec, validator: same head and a 36m28s gap, including a proxy restart.
+  now += 2188_000
+  deps.recent = undefined
+  deps.births = new CodexBirthRegistry(path)
+  expect((await send(large)).status).toBe(400)
+  expect(events.at(-1)).toMatchObject({ kind: 'CODEX_COLD_BLOCKED', reason: 'idle', idleMs: 2188_000 })
+  expect(seenAuth).toHaveLength(2)
+  const decisions = readFileSync(deps.decisionPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  expect(decisions.map(d => d.decision)).toEqual(['blocked', 'approved', 'blocked', 'blocked', 'blocked', 'blocked'])
+  expect(decisions.at(-1).reason).toBe('idle')
+})
+
+test('streamed turn with continuing history and small append passes, model switch is stopped', async () => {
+  const { deps, seenAuth } = setup([ok], async () => auth('unused'))
+  const sessionId = 'root'
+  deps.births = new CodexBirthRegistry(join(deps.usageLedgerDir, 'births.json'))
+  deps.models.push('second')
+  const history = [{ role: 'user', content: 'a'.repeat(160000) }]
+  const first = await serveCodexRequest({ ...body, messages: history }, { sessionId }, deps)
+  await first.text()
+  const messages = [...history, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'x'.repeat(20000) }]
+  const next = await serveCodexRequest({ ...body, messages }, { sessionId }, deps)
+  await next.text()
+  expect(next.status).toBe(200)
+  expect((await serveCodexRequest({ ...body, model: 'second', messages }, { sessionId }, deps)).status).toBe(400)
+  expect(seenAuth).toHaveLength(2)
 })

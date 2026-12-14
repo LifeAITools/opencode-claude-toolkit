@@ -50,8 +50,19 @@ export function assessCodexInput(current: {
   const priorTokens = previous ? previous.freshIn + previous.cachedIn : 0
   const estimatedTotal = Math.max(Math.ceil(bytes / 3.5),
     last && inputBytes >= last.inputBytes ? priorTokens : 0)
-  const growth = last ? Math.ceil(Math.max(0, inputBytes - last.inputBytes) / 3.5)
-    : Math.max(0, estimatedTotal - priorTokens)
+  // Pre-1.4.16 rows lack serialized byte counts. Estimated bytes/3.5 minus actual
+  // token usage is NOT growth (especially for tool-heavy and multilingual sessions).
+  // For that one transition, estimate only input following the latest assistant output.
+  let appendedBytes = 0
+  if (last) appendedBytes = Math.max(0, inputBytes - last.inputBytes)
+  else if (previous && !risk.length) {
+    for (let i = current.input.length - 1; i >= 0; i--) {
+      const part = current.input[i] as { role?: string; type?: string }
+      if (part?.role === 'assistant' || part?.type === 'function_call') break
+      appendedBytes += Buffer.byteLength(JSON.stringify(part))
+    }
+  }
+  const growth = Math.ceil(appendedBytes / 3.5)
   if (!risk.length && growth >= COLD_LIMIT) risk.push('large_append')
   return { accountHash, bindingHash, headDigest: current.headDigest, inputDigest: hash(serialized),
     inputChars: serialized.length, inputBytes, estimatedTotal,

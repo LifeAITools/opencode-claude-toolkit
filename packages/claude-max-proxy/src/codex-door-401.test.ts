@@ -176,3 +176,18 @@ test('streamed turn with continuing history and small append passes, model switc
   expect((await serveCodexRequest({ ...body, model: 'second', messages }, { sessionId }, deps)).status).toBe(400)
   expect(seenAuth).toHaveLength(2)
 })
+
+test('legacy warm turn compares only new tail, but still guards large tool output and idle', async () => {
+  const { assessCodexInput } = await import('./codex-cold-guard')
+  const now = Date.now()
+  const previous = { model: 'sol', at: new Date(now - 970).toISOString(), freshIn: 21746,
+    cachedIn: 120873, toolsHash: 'tools', instrHash: 'head', sessionId: 'legacy',
+    out: 127, reasoning: null, weekPct: null, weekResetAt: null }
+  const input = [{ role: 'user', content: 'a'.repeat(698000) }, { type: 'function_call' },
+    { type: 'function_call_output', output: 'ok' }]
+  const current = { ...previous, input, account: 'a', name: 'legacy', headDigest: 'digest', now, known: true, headBytes: 2400 }
+  expect(assessCodexInput(current, previous).predictedFresh).toBeLessThan(100)
+  expect(assessCodexInput({ ...current, now: now + 2188000 }, previous).predictedFresh).toBeGreaterThan(50000)
+  input[2]!.output = 'x'.repeat(200000)
+  expect(assessCodexInput(current, previous).risk).toEqual(['large_append'])
+})

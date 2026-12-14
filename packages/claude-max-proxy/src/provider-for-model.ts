@@ -15,7 +15,9 @@
  */
 import { modelFactsFor, type ModelFacts } from '../../../src/model-facts.js'
 
-export type ProviderVia = 'pool' | 'name' | 'unknown'
+import { factsForRoute, type mediatorRoutes } from './mediator-facts.js'
+
+export type ProviderVia = 'mediator' | 'pool' | 'name' | 'unknown'
 
 export interface ProviderForModel {
   name: string
@@ -37,7 +39,7 @@ export interface PoolAnswer { provider: string | null; model?: string; pinned?: 
  * осталось. Список закрытый и называется здесь, в одном месте: незнакомый префикс не срезается (имя остаётся как есть и
  * получает `unknown`, а не догадку). Правило разбора принадлежит этой двери, а не тому, кто её читает.
  */
-const ROUTE_PREFIXES = ['opencode:', 'dsh:', 'kiberos-claude/', 'kiberos-go/', 'kiberos-go-spark/', 'kiberos-go-gemini/', 'kiberos-go-kimi/', 'kiberos-go-minimax/', 'kiberos-go-beam/', 'bailian-cli/', 'opencode-go/', 'opencode/'] as const
+const ROUTE_PREFIXES = ['opencode:', 'dsh:', 'kiberos-claude/', 'kiberos-go/', 'kiberos-go-spark/', 'kiberos-go-gemini/', 'kiberos-go-kimi/', 'kiberos-go-minimax/', 'kiberos-go-beam/', 'kiberos-go-qwen/', 'kiberos-go-mimo/', 'bailian-cli/', 'opencode-go/', 'opencode/'] as const
 
 export function stripRoutePrefix(name: string): string {
   let n = name.trim()
@@ -64,12 +66,21 @@ export function providerFromName(name: string): { provider: string; model: strin
 /**
  * `ask` — вопрос к пулу про роль (null/undefined = пул выключен или роли в нём нет). Чистая функция: сеть и диск снаружи.
  */
-export function resolveProviderForModel(name: string, ask: (role: string) => PoolAnswer | null | undefined): ProviderForModel {
+export function resolveProviderForModel(name: string, ask: (role: string) => PoolAnswer | null | undefined, routes?: ReturnType<typeof mediatorRoutes>): ProviderForModel {
   const bare = stripRoutePrefix(name)
   const pooled = ask(bare)
   if (pooled && typeof pooled.provider === 'string' && pooled.provider) {
-    const modelFacts = pooled.model ? modelFactsFor(pooled.provider, pooled.model) : null
+    const route = pooled.model ? routes?.get(pooled.model) : null
+    const modelFacts = route?.provider === pooled.provider && route.model === pooled.model
+      ? factsForRoute(route) : pooled.model ? modelFactsFor(pooled.provider, pooled.model) : null
     return { name, provider: pooled.provider, model: pooled.model ?? null, via: 'pool', pinned: pooled.pinned ?? null, modelFacts, cacheLifetime: modelFacts?.cacheLifetime ?? null }
+  }
+  if (routes?.has(bare)) {
+    const route = routes.get(bare)
+    if (!route) return { name, provider: null, model: null, via: 'unknown', pinned: null, cacheLifetime: null }
+    const modelFacts = factsForRoute(route)
+    return { name, provider: route.provider, model: route.model, via: 'mediator', pinned: null,
+      modelFacts, cacheLifetime: modelFacts.cacheLifetime }
   }
   const named = providerFromName(name)
   if (named) {

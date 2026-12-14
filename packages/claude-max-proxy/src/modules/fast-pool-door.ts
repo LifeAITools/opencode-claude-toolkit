@@ -24,7 +24,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ProxyModule, RouteDefinition } from '../module.js'
 import { firstInputGuard } from '../codex-cold-guard.js'
-import { listModelFacts } from '../../../../src/model-facts.js'
+import { combinedCatalog, mediatorRoutes } from '../mediator-facts.js'
 import { resolveProviderForModel } from '../provider-for-model.js'
 import { chooseProvider, FastPoolPins, membersFromUnified, ratesByProviderFromSamples, type PoolConfigEntry } from '../fast-pool.js'
 import { UNIFIED_QUOTA_JSON } from '../quota-unified.js'
@@ -170,7 +170,7 @@ export function createFastPoolDoorModule(): ProxyModule {
     handler: async (req) => {
       const url = new URL(req.url)
       const name = url.searchParams.get('name')?.trim()
-      if (!name) return Response.json({ version: 1, models: listModelFacts() })
+      if (!name) return Response.json({ version: 1, models: combinedCatalog(mediatorRoutes()) })
       const session = url.searchParams.get('session')
       const cfg = loadConfig()
       const facts = resolveProviderForModel(name, role => {
@@ -184,7 +184,7 @@ export function createFastPoolDoorModule(): ProxyModule {
         }
         // A quota-dependent choice is unknown until assigned.
         return rc.fixed ? { ...rc.fixed, pinned: false } : null
-      })
+      }, mediatorRoutes())
       return Response.json({ version: 1, ...facts }, { headers: { 'cache-control': 'no-store' } })
     },
   }, {
@@ -210,7 +210,7 @@ export function createFastPoolDoorModule(): ProxyModule {
       const facts = resolveProviderForModel(name, (role) => {
         const d: any = decideRole(role, session)
         return d && d.enabled === true ? { provider: d.provider ?? null, model: d.model, pinned: d.pinned } : null
-      })
+      }, mediatorRoutes())
       const bytes = Number(url.searchParams.get('firstInputBytes'))
       const firstGuard = facts.provider === 'codex' ? firstInputGuard(bytes) : undefined
       return Response.json({ ...facts, firstGuard })

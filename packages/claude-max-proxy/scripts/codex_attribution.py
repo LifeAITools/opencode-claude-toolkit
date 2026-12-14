@@ -86,7 +86,7 @@ def explain(row, prev, born):
         for key, reason in [('model', 'model_changed'), ('toolsHash', 'tools_changed'), ('instrHash', 'instructions_changed')]:
             if row.get(key) and prev.get(key) and row[key] != prev[key]:
                 reasons.append(reason)
-        if idle >= 1200000:
+        if (cache.get('idleMs') if cache.get('idleMs') is not None else idle) >= 1800000:
             reasons.append('idle')
     elif born and 0 <= at - born / 1000 < 120 and not reasons:
         reasons.append('possible_first_turn')

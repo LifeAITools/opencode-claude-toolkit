@@ -6,7 +6,7 @@ from hashlib import sha256
 
 from codex_attribution import store
 
-HORIZON = 300
+HORIZON = 1800
 WINDOW = 86400
 
 
@@ -69,8 +69,8 @@ def packer_checks(root, report, births, owners):
                     pick = r.get('best') or {}
                     candidates = r.get('candidates') or []
                     other = pick.get('session')
-                    selected = pick.get('sharedBytes', 0)
-                    maximum = max((c['sharedBytes'] for c in candidates), default=None)
+                    selected = pick.get('sharedBytes', 0) + pick.get('partialBytes', 0)
+                    maximum = max((c['sharedBytes'] + c.get('partialBytes', 0) for c in candidates), default=None)
                     outcome = 'no_comparison'
                     if maximum is not None and other:
                         outcome = 'best_logged' if selected >= maximum else 'longer_logged'

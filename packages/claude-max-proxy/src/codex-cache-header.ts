@@ -1,3 +1,4 @@
+import { COLD_IDLE_MS } from './codex-cold-guard.js'
 import type { ByteRef, ByteMatch } from './codex-bytes.js'
 /**
  * Какой `session_id` дверь Codex отдаёт поставщику (слово фаундера 14.12.2026, TG 108035/108040).
@@ -50,7 +51,7 @@ export function cacheBucketOf(sessionId: string, buckets: number): number {
 }
 
 // Conservative local horizon for completed requests. A match is a prediction, not a provider hit.
-const RECENT_MS = 5 * 60_000
+const RECENT_MS = COLD_IDLE_MS
 const digest = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 32)
 
 // Cumulative UTF-8 fingerprints stop matching at the first differing block.
@@ -67,7 +68,7 @@ function fingerprint(text: string) {
 }
 
 export type Lineage = { trunk: string; parent: string | null }
-type Recent = { snapshot?: ByteRef; trunk?: string; at: number; name: string; head: ReturnType<typeof fingerprint> }
+type Recent = { accountHash?: string; snapshot?: ByteRef; trunk?: string; at: number; name: string; head: ReturnType<typeof fingerprint> }
 
 // One sample per completed session. Only hashes and lengths leave the selector.
 export type BucketAudit = {
@@ -113,14 +114,14 @@ export class SharedNameLoad {
     return this.trim(this.hits.get(name) ?? [], this.now()).length
   }
 
-  complete(session: string, name: string, instructions: string, trunk?: string, snapshot?: ByteRef): void {
+  complete(session: string, name: string, instructions: string, trunk?: string, snapshot?: ByteRef, accountHash?: string): void {
     const id = digest(session)
     this.recent.delete(id)
-    this.recent.set(id, { snapshot, trunk, at: this.now(), name, head: fingerprint(instructions) })
+    this.recent.set(id, { accountHash, snapshot, trunk, at: this.now(), name, head: fingerprint(instructions) })
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
   }
 
-  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef) => ByteMatch | undefined): number {
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef) => ByteMatch | undefined, accountHash?: string): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
     const loads = Array.from({ length: n }, (_, i) => this.perMinute(namePrefix + ':' + i))
     const min = Math.min(...loads)
@@ -130,7 +131,7 @@ export class SharedNameLoad {
     const candidates: BucketAudit['candidates'] = []
     let longest = -1, nearest = -1, latest = -1
     for (const [id, r] of this.recent) {
-      if (now - r.at >= RECENT_MS) continue
+      if (now < r.at || now - r.at >= RECENT_MS || (accountHash && r.accountHash !== accountHash)) continue
       const i = Number(r.name.split(':').pop())
       if (r.name !== namePrefix + ':' + i || loads[i] === undefined) continue
       const excluded = loads[i]! >= cap && loads[i] !== min

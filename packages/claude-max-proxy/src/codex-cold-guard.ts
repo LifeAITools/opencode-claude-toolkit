@@ -1,3 +1,4 @@
+import { cacheLifetimeFor } from '../../../src/cache-lifetime.js'
 import { createHash } from 'node:crypto'
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -14,7 +15,7 @@ export function firstInputGuard(bytes: number) {
   if (!Number.isSafeInteger(bytes) || bytes <= 0) return undefined
   return { version: 1, bytes, estimatedTokens: estimatedTokens(bytes), limitInclusive: COLD_LIMIT }
 }
-export const COLD_IDLE_MS = 20 * 60_000
+export const COLD_IDLE_MS = cacheLifetimeFor('codex')!.minutes * 60_000
 const hash = (x: string) => createHash('sha256').update(x).digest('hex')
 
 export interface CacheFacts {

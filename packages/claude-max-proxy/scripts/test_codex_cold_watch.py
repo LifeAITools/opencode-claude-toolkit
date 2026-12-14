@@ -20,7 +20,7 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(check([10, 0], pair), 'better_at_capacity')
         self.assertEqual(check([0, 10], pair), 'load_violation')
         self.assertEqual(check([11, 10], pair), 'better_at_capacity')
-        self.assertEqual(check([0, 0], [c(0, 512, 700000)]), 'no_recent_bucket')
+        self.assertEqual(check([0, 0], [c(0, 512, -800000)]), 'no_recent_bucket')
         self.assertEqual(check([2, 1], [c(0, 256), c(1, 256, affinity=2)]), 'best_available')
         self.assertEqual(check([2, 1], pair, 'shared:sol:head:0'), 'binding_mismatch')
 

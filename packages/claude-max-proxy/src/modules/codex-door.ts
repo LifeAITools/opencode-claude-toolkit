@@ -499,7 +499,8 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       toolsHash: headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
       pickBucket: (prefix) => {
         return load.pickBucket(prefix, buckets, cap, instructions, lineage, view => { placement = view },
-          ref => matchCapture(ref, raw, translation.body, deps.activeBytes))
+          ref => matchCapture(ref, raw, translation.body, deps.activeBytes),
+          createHash('sha256').update(auth.accountId!).digest('hex'))
       },
     })
     return choice
@@ -657,7 +658,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     }
     if (cacheHeader.arm === 'shared' && !headChanged && final && usage.input_tokens + usage.cached_tokens > 0
         && cacheHeader.value.startsWith('shared:' + body.model + ':' + headHashes.toolsHash + ':')) {
-      load.complete(sessionId, cacheHeader.value, instructions, trunk, cache.snapshot)
+      load.complete(sessionId, cacheHeader.value, instructions, trunk, cache.snapshot, cache.accountHash)
       saveBuckets()
     }
     // The same turn next to the weekly meter reading, so a model can be priced by the span between two meter steps.

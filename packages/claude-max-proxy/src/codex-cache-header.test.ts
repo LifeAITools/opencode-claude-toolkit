@@ -115,7 +115,7 @@ describe('SharedNameLoad', () => {
     expect(pick()).toBe(2)
     l.record(prefix + ':2')
     expect(pick()).toBe(1)
-    now += 300_000
+    now += 1800_000
     expect(pick()).toBe(0)
   })
   test('direct reference, then trunk, then recency within identical translated prefixes', () => {
@@ -145,7 +145,7 @@ test('bucket history survives restart without retaining text or extending warmth
   after.restore(JSON.parse(data))
   expect(after.perMinute('shared:model:tools:1')).toBe(1)
   expect(after.pickBucket('shared:model:tools', 3, 10, 'private instructions')).toBe(1)
-  now += 300000
+  now += 1800000
   const stale = new SharedNameLoad(() => now)
   stale.restore(JSON.parse(data))
   expect(stale.snapshot()).toEqual({ hits: [], recent: [] })
@@ -176,4 +176,23 @@ test('break a tie using actual history bytes before relation or recency', () => 
     ref => ({ inputPrefixBytes:ref.file==='1'? 101:100, sameChoice:true, sameTools:true, sameInstructions:true,
       sameKey:false, instructionPrefixBytes:4, oldWireBytes:200, wireBytes:200, wirePrefixBytes:120, oldInputBytes:110, inputBytes:110 }))
   expect(selected).toBe(1)
+})
+
+test('30 minute sliding window, no renewal by reads or restart, account scoped', () => {
+  let now = 100
+  const prefix = 'shared:sol:tools'
+  let load = new SharedNameLoad(() => now)
+  const pick = (account = 'a') => load.pickBucket(prefix, 3, 10, 'same', undefined, undefined, undefined, account)
+  load.complete('s', prefix + ':2', 'same', undefined, undefined, 'a')
+  now += 29 * 60000
+  expect(pick()).toBe(2)
+  expect(pick('b')).toBe(0)
+  load.complete('s', prefix + ':2', 'same', undefined, undefined, 'a')
+  now += 30 * 60000 - 1
+  const restored = new SharedNameLoad(() => now)
+  restored.restore(load.snapshot())
+  load = restored
+  expect(pick()).toBe(2)
+  now += 1
+  expect(pick()).toBe(0)
 })

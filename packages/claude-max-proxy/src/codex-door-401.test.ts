@@ -223,7 +223,7 @@ test('full rollout keeps control/off and long-lived bindings, including after a 
   expect(headers.slice(0, 3)).toEqual(['control','off','shared:gpt-6.2-sol:12345678:2'])
   expect(headers[3]).toMatch(/^shared:gpt-6\.2-sol:/)
   expect(headers[4]).toBe(headers[3])
-  expect(headers[5]).toBe('large')
+  expect(headers[5]).toBe(headers[3])
   expect(deps.recent?.get('child')?.placement?.candidates[0].exact).toBe(true)
 })
 

@@ -19,6 +19,7 @@ export interface Review {
   cache: CacheFacts
   limit: number
   guarded: boolean
+  neighbour?: import('./codex-cache-header').BucketAudit['neighbour']
 }
 function describe(s: Review, at: number) {
   const { input, ...fixed } = s.body
@@ -36,6 +37,7 @@ function describe(s: Review, at: number) {
     model: s.body.model,
     arm: s.arm,
     bucket: s.bucket,
+    neighbour: s.neighbour ?? null,
     phase: s.cache.phase,
     reason: s.cache.risk.join(','),
     limit: s.limit,

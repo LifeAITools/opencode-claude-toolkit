@@ -522,7 +522,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const trunk = pinned?.trunk ?? lineage?.trunk
   const logDecision = (decision: 'blocked' | 'approved', reason: string, predictedTokens = cache.predictedFresh) => {
     const event = { sessionId, model: body.model, decision, predictedTokens, idleMs: cache.idleMs,
-      reason, phase: cache.phase, limit, match, cacheArm: cacheHeader.arm, headChanged, trunk, ...headHashes }
+      reason, phase: cache.phase, limit, match, cacheArm: cacheHeader.arm, bucket: cacheHeader.value, neighbour: placement?.neighbour, headChanged, trunk, ...headHashes }
     if (decision === 'blocked') emit({ level: 'warn', kind: EVENT.CODEX_COLD_BLOCKED, ...event })
     if (!deps.decisionPath) return
     try {
@@ -540,7 +540,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   if (surprise) cache.risk.push('previous_unexpected_large_fresh')
   const guarded = cache.predictedFresh >= limit || identityLost || !!surprise
   const review = !identityLost && !surprise && deps.decisions
-    ? deps.decisions.check({sid:sessionId,account:auth.accountId,bucket:cacheHeader.value,arm:cacheHeader.arm,body:translation.body,cache,limit,guarded})
+    ? deps.decisions.check({sid:sessionId,account:auth.accountId,bucket:cacheHeader.value,arm:cacheHeader.arm,body:translation.body,cache,limit,guarded,neighbour:placement?.neighbour})
     : undefined
   if (guarded || review) {
     approved = review?.approved === true || (!review?.hold && !review?.mismatch && !identityLost && !!deps.consentPath && !!sessionId &&

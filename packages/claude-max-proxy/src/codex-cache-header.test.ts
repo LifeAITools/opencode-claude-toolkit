@@ -41,8 +41,12 @@ describe('chooseCacheSessionHeader', () => {
   test('a session born before the comparison is never touched, whatever its bucket', () => {
     expect(chooseCacheSessionHeader({ ...base, bornAfterEnable: false, percent: 100 })).toEqual({ value: 'ses_1', arm: 'off' })
   })
-  test('a big request never joins the shared group (founder: no experiment on big sessions)', () => {
-    expect(chooseCacheSessionHeader({ ...base, approxTokens: 30_001, percent: 100 })).toEqual({ value: 'ses_1', arm: 'off' })
+  test('new large sessions use the same selector; unknown size stays isolated', () => {
+    for (const approxTokens of [30_001, 79_515, 900_000]) {
+      const large = { ...base, approxTokens, percent: 100, toolsHash: 'tools', buckets: 3, pickBucket: () => 2 }
+      expect(chooseCacheSessionHeader(large)).toEqual({ value: 'shared:gpt-6.2-sol:tools:2', arm: 'shared' })
+      expect(chooseCacheSessionHeader({ ...large, bornAfterEnable: false }).arm).toBe('off')
+    }
     expect(chooseCacheSessionHeader({ ...base, approxTokens: 30_000, percent: 100 }).arm).toBe('shared')
     expect(chooseCacheSessionHeader({ ...base, approxTokens: null, percent: 100 }).arm).toBe('off')
   })

@@ -14,8 +14,8 @@ import type { ByteRef, ByteMatch } from './codex-bytes.js'
  *     ~13k токенов (замер 797 новых сессий: coding agent / reviewer / без метки читают одно и то же 13 056), поэтому делить их
  *     по ролям значило бы отнять у профессий шанс читать общее. Две разные головы под одним именем друг друга не затирают (опыт 14.12).
  *   - Внутренний номер сессии (сторож рождений, журнал, учёт) НЕ меняется: подменяется только строка, уходящая поставщику.
- *   - ТОЛЬКО новая сессия (рождена после включения) и только пока запрос мал (≤ SHARED_MAX_INPUT_TOKENS): живые и большие не трогаем.
- *     Размер смотрим ТОЛЬКО при рождении: группа решается один раз (реестр рождений хранит её на диске) и до конца жизни сессии
+ *   - ТОЛЬКО новая сессия (рождена после включения) с известным размером. Стоимость проверяет отдельный страж перед отправкой.
+ *     Группа решается один раз (реестр рождений хранит её на диске) и до конца жизни сессии
  *     не меняется — смена заголовка посреди разговора стоила бы холодной записи всего контекста.
  *   - ВЁДРА (слово фаундера 14.12 «добавляй», договорено с владельцем dsh): общее имя = `shared:<модель>:<хэш ВСЕГО тела tools>:<ведро>`.
  *     Предел поставщика ~15 запросов в минуту на одно имя (документация обычного API; для подписки не проверен), поэтому поток модели
@@ -73,6 +73,7 @@ type Recent = { accountHash?: string; snapshot?: ByteRef; trunk?: string; at: nu
 // One sample per completed session. Only hashes and lengths leave the selector.
 export type BucketAudit = {
   at: number; cap: number; loads: number[]; selected: number
+  neighbour?: Pick<ByteMatch, 'instructionPrefixBytes' | 'inputPrefixBytes' | 'wirePrefixBytes' | 'sameInstructions'>
   candidates: Array<{ bucket: number; id: string; prefixBytes: number; inputPrefixBytes?: number; wirePrefixBytes?: number; exact: boolean; affinity: number; at: number }>
 }
 
@@ -129,6 +130,7 @@ export class SharedNameLoad {
     const now = this.now()
     let best = loads.findIndex(load => load < cap || (min >= cap && load === min))
     const candidates: BucketAudit['candidates'] = []
+    let neighbour: BucketAudit['neighbour']
     let longest = -1, nearest = -1, latest = -1
     for (const [id, r] of this.recent) {
       if (now < r.at || now - r.at >= RECENT_MS || (accountHash && r.accountHash !== accountHash)) continue
@@ -155,13 +157,19 @@ export class SharedNameLoad {
       if (excluded) continue
       length += inputPrefixBytes ?? 0
       if (length > longest || (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))) {
+        neighbour = match && {
+          instructionPrefixBytes: match.instructionPrefixBytes,
+          sameInstructions: match.sameInstructions,
+          inputPrefixBytes: match.sameInstructions ? match.inputPrefixBytes : 0,
+          wirePrefixBytes: match.wirePrefixBytes,
+        }
         nearest = affinity
         best = i
         longest = length
         latest = r.at
       }
     }
-    audit?.({ at: now, loads, cap, selected: Math.max(0, best), candidates })
+    audit?.({ at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
     return Math.max(0, best)
   }
   private trim(a: number[], t: number): number[] {
@@ -170,9 +178,6 @@ export class SharedNameLoad {
     return i ? a.slice(i) : a
   }
 }
-
-/** Выше этого размера запроса сессию в общую группу не берём: ради опыта нельзя рисковать большим кэшем (слово фаундера 14.12, TG 108080). */
-export const SHARED_MAX_INPUT_TOKENS = 30_000
 
 export function chooseCacheSessionHeader(opts: {
   sessionId: string
@@ -194,9 +199,9 @@ export function chooseCacheSessionHeader(opts: {
   const { sessionId, model } = opts
   const percent = Number.isFinite(opts.percent) ? Math.max(0, Math.min(100, Math.floor(opts.percent))) : 0
   if (!sessionId || percent <= 0) return { value: sessionId, arm: 'off' }
-  // Старая живая сессия и большой запрос: заголовок не трогаем и в сравнение не берём (ни shared, ни control).
+  // Старая живая сессия или неизвестный размер: заголовок не трогаем и в сравнение не берём (ни shared, ни control).
   if (!opts.bornAfterEnable) return { value: sessionId, arm: 'off' }
-  if (opts.approxTokens === null || opts.approxTokens > SHARED_MAX_INPUT_TOKENS) return { value: sessionId, arm: 'off' }
+  if (opts.approxTokens === null || !Number.isSafeInteger(opts.approxTokens) || opts.approxTokens < 0) return { value: sessionId, arm: 'off' }
   if (bucketOf(sessionId) < percent) {
     const th = opts.toolsHash ? `:${opts.toolsHash}` : ''
     const prefix = `shared:${model}${th}`

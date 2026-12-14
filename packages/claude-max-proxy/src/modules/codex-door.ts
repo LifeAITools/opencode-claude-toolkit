@@ -26,6 +26,7 @@ import { dirname, join } from 'node:path'
 import type { ModuleContext, ProxyModule, RouteDefinition } from '../module.js'
 import type { ProxyConfig } from '../config.js'
 import { EVENT } from '../event-bus.js'
+import { ActiveBytes } from '../codex-active-bytes.js'
 import { matchCapture, sha256Bytes } from '../codex-bytes.js'
 import { captureBody } from '../body-capture.js'
 import { CLAUDE_LOCAL } from '../quota-paths.js'
@@ -343,6 +344,7 @@ export interface CodexDeps {
   recent?: Map<string, CodexUsageRow>
   decisionPath?: string
   consentPath?: string
+  activeBytes?: ActiveBytes
   bucketPath?: string
   fetchImpl?: typeof fetch
   now?: () => number
@@ -483,7 +485,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   // The byte comparison, capture and actual POST use one serialization.
   const wireBody = JSON.stringify(translation.body)
   const raw = Buffer.from(wireBody)
-  const match = matchCapture(previous?.cache?.snapshot, raw, translation.body)
+  const match = matchCapture(previous?.cache?.snapshot, raw, translation.body, deps.activeBytes)
   let placement: CodexUsageRow['placement']
   const cacheHeader = (() => {
     const fixed = deps.births.armOf(sessionId)
@@ -497,7 +499,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       toolsHash: headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
       pickBucket: (prefix) => {
         return load.pickBucket(prefix, buckets, cap, instructions, lineage, view => { placement = view },
-          ref => matchCapture(ref, raw, translation.body))
+          ref => matchCapture(ref, raw, translation.body, deps.activeBytes))
       },
     })
     return choice
@@ -649,6 +651,10 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       droppedReasoning,
       ...(rate ? { windows: rate.windows.map(w => `${w.name}:${Math.round((w.usedFraction ?? 0) * 1000) / 10}%`) } : {}),
     })
+    if (final && sessionId && cache.snapshot && deps.activeBytes && usage.input_tokens + usage.cached_tokens > 0) {
+      try { cache.snapshot.active = deps.activeBytes.confirm(sessionId, raw) }
+      catch { emit({ level: 'warn', kind: EVENT.CODEX_ERROR, sessionId, msg: 'confirmed snapshot unavailable' }) }
+    }
     if (cacheHeader.arm === 'shared' && !headChanged && final && usage.input_tokens + usage.cached_tokens > 0
         && cacheHeader.value.startsWith('shared:' + body.model + ':' + headHashes.toolsHash + ':')) {
       load.complete(sessionId, cacheHeader.value, instructions, trunk, cache.snapshot)
@@ -698,6 +704,7 @@ let ctx: ModuleContext
 
 export function createCodexDoorModule(): ProxyModule {
   let deps: CodexDeps | null = null
+  const activeBytes = new ActiveBytes(join(CLAUDE_LOCAL, 'codex-active-bytes'))
 
   const ensureDeps = (): CodexDeps => {
     if (deps) return deps
@@ -729,6 +736,7 @@ export function createCodexDoorModule(): ProxyModule {
       lineageDir: join(homedir(), '.dsh', 'head-prints', 'packer', 'lineage-v1'),
       decisionPath: join(CLAUDE_LOCAL, 'codex-cold-decisions.jsonl'),
       consentPath: loadKeepaliveConfig().rewriteGuard.consentGrantPath,
+      activeBytes,
       bucketPath: join(CLAUDE_LOCAL, 'codex-buckets-v1.json'),
       quotaPath: join(CLAUDE_LOCAL, 'codex-quota.json'),
       usageLedgerDir: join(CLAUDE_LOCAL, 'codex-usage'),
@@ -769,6 +777,10 @@ export function createCodexDoorModule(): ProxyModule {
   return {
     name: 'codex-door',
     routes,
-    init(c) { ctx = c },
+    init(c) {
+      ctx = c
+      activeBytes.sweep()
+      setInterval(() => activeBytes.sweep(), 60_000).unref()
+    },
   }
 }

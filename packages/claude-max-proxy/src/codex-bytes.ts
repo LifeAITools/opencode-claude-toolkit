@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { readCodexCapture } from './body-capture.js'
 import type { ResponsesRequest } from './spark-translate.js'
 
-export interface ByteRef { file: string; sha256: string }
+import type { ActiveBytes } from './codex-active-bytes.js'
+export interface ByteRef { active?: string; file: string; sha256: string }
 export interface ByteMatch {
   wirePrefixBytes: number; oldWireBytes: number; wireBytes: number
   inputPrefixBytes: number; oldInputBytes: number; inputBytes: number
@@ -39,9 +40,10 @@ export function compareBytes(old: Buffer, raw: Buffer, body: ResponsesRequest): 
   }
 }
 
-export function matchCapture(ref: ByteRef | undefined, raw: Buffer, body: ResponsesRequest): ByteMatch | undefined {
+export function matchCapture(ref: ByteRef | undefined, raw: Buffer, body: ResponsesRequest, active?: ActiveBytes): ByteMatch | undefined {
   if (!ref) return
-  const old = readCodexCapture(ref.file)
+  let old = ref.active ? active?.read(ref.active) : undefined
+  if (!old || sha256Bytes(old) !== ref.sha256) old = readCodexCapture(ref.file)
   if (!old || sha256Bytes(old) !== ref.sha256) return
   try { return compareBytes(old, raw, body) } catch { return }
 }

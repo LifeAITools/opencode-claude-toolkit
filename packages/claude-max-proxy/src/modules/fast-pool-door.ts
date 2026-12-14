@@ -26,6 +26,7 @@ import type { ProxyModule, RouteDefinition } from '../module.js'
 import { firstInputGuard } from '../codex-cold-guard.js'
 import { applyPolicy, handoverPolicy } from '../handover-policy.js'
 import { handoverThresholds, withInputLimit } from '../../../../src/model-facts.js'
+import { isCodexEffort, type CodexEffort } from '../codex-effort.js'
 import { combinedCatalog, mediatorRoutes } from '../mediator-facts.js'
 import { resolveProviderForModel } from '../provider-for-model.js'
 import { chooseProvider, FastPoolPins, membersFromUnified, ratesByProviderFromSamples, type PoolConfigEntry } from '../fast-pool.js'
@@ -38,7 +39,7 @@ let PINS_PATH = process.env.ROLE_POOL_PINS ?? join(CLAUDE_LOCAL, 'role-pool-pins
 /** Прежнее хранилище (ключ = сессия, единственная роль lat-fast) — читается один раз для переноса. */
 const LEGACY_PINS_PATH = process.env.FAST_POOL_PINS ?? join(CLAUDE_LOCAL, 'fast-pool-pins.json')
 
-interface FixedModel { provider: string; model: string }
+interface FixedModel { provider: string; model: string; effort?: CodexEffort }
 interface Grandfather extends FixedModel { sessions: string[] }
 export interface RolePoolConfig {
   members: PoolConfigEntry[]
@@ -62,6 +63,7 @@ export function parseRoleConfig(raw: any): RolePoolConfig {
   const model = (o: any): FixedModel | undefined =>
     o && typeof o.provider === 'string' && o.provider && typeof o.model === 'string' && o.model ? { provider: o.provider, model: o.model } : undefined
   const fixed = model(raw?.fixed)
+  if (fixed?.provider === 'codex' && isCodexEffort(raw.fixed.effort)) fixed.effort = raw.fixed.effort
   const gf = model(raw?.grandfather)
   const grandfather = gf && Array.isArray(raw.grandfather.sessions)
     ? { ...gf, sessions: raw.grandfather.sessions.filter((x: any) => typeof x === 'string' && x) } : undefined
@@ -161,7 +163,9 @@ function decideRole(role: string, session: string | null): Record<string, unknow
     : chooseProvider(membersFromUnified(doc ?? {}, rc.members), { nowMs: now, seed: session ?? '', ratesByProvider: poolRates(rc.members.map(m => m.provider), now) })
   const r = pins.resolve(session ? pinKey(role, session) : null, choose, now, rc.pinTtlMs)
   if (!r) return ({ enabled: true, role, provider: null, reason: 'ни один провайдер пула не годен (исчерпан, не измерен или у стены)' })
-  return ({ enabled: true, role, provider: r.provider, model: r.model, pinned: r.pinned, why: r.why })
+  // The LiteLLM hook must not pass a new role's reasoning settings to an older pinned backend.
+  const effort = rc.fixed?.provider === r.provider && rc.fixed?.model === r.model ? rc.fixed?.effort : undefined
+  return ({ enabled: true, role, provider: r.provider, model: r.model, ...(effort ? { effort } : {}), pinned: r.pinned, why: r.why })
 }
 
 export function createFastPoolDoorModule(): ProxyModule {

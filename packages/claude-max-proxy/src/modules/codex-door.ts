@@ -39,7 +39,7 @@ import { consumeConsent, loadKeepaliveConfig } from '@life-ai-tools/claude-code-
 import { assessCodexInput, COLD_LIMIT, recentCodexTurns } from '../codex-cold-guard.js'
 import { appendCodexUsage, roleFromInstructions, type CodexUsageRow } from '../codex-usage-ledger.js'
 import { chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
-import { resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
+import { isCodexEffort, resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
   translateToResponsesBody,
   translateFromResponsesObject,
@@ -355,6 +355,7 @@ export interface CodexDeps {
 }
 
 export interface CodexWire {
+  roleEffort?: string | null
   attempt?: string | null
   sessionId: string
   signal?: AbortSignal | null
@@ -430,7 +431,9 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     return resp
   }
 
-  const effort = resolveCodexEffort(body, cfg.codexDefaultEffort)
+  // LiteLLM fast_pool supplies a default outside prompt bytes. An explicit
+  // choice in the request, including disabled thinking, still wins.
+  const effort = resolveCodexEffort(body, isCodexEffort(wire.roleEffort) ? wire.roleEffort : cfg.codexDefaultEffort)
   let translation
   try {
     translation = translateToResponsesBody(body, {
@@ -826,7 +829,7 @@ export function createCodexDoorModule(): ProxyModule {
             return 'codex-' + (server.requestIP(req)?.address ?? 'unknown')
           },
         })
-        return serveCodexRequest(body, { sessionId: identity.sessionId ?? '', attempt: req.headers.get('x-dsh-attempt'), signal: req.signal }, ensureDeps())
+        return serveCodexRequest(body, { sessionId: identity.sessionId ?? '', attempt: req.headers.get('x-dsh-attempt'), roleEffort: req.headers.get('x-codex-role-effort'), signal: req.signal }, ensureDeps())
       },
     },
   ]

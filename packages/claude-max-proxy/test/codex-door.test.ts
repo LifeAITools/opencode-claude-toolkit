@@ -346,6 +346,16 @@ describe('codex door: request path', () => {
     expect(reborn.armOf('ses_persist')).toBe('shared')
   })
 
+  test('role defaults stay outside prompt bytes and explicit choices win', async () => {
+    for (const [roleEffort, chosen, expected] of [['high', undefined, 'high'], ['bad', undefined, 'medium'], ['high', 'low', 'low']] as const) {
+      const { d, seen } = deps()
+      await serveCodexRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'ping' }],
+        ...(chosen ? { output_config: { effort: chosen } } : {}) }, { sessionId: 'ses_role', roleEffort }, d)
+      expect(seen[0].body.reasoning).toEqual({ effort: expected })
+      expect(JSON.stringify(seen[0].body.input)).not.toContain('x-codex-role-effort')
+    }
+  })
+
   test('nobody chose an effort → the role default goes upstream and says so', async () => {
     const { d, seen, events } = deps()
     await serveCodexRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_b' }, d)

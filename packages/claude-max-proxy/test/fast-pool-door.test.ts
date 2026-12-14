@@ -118,3 +118,14 @@ test('read-only model facts never seed or create a pin and respect old sessions'
   expect(await read('name=kiberos-go-spark/muse-spark-1.3-contributor')).toMatchObject({ cacheLifetime: { minutes: 30 } })
   expect(await read('name=kiberos-go-kimi/kimi-k3.1-pro-go')).toMatchObject({ cacheLifetime: null })
 })
+
+test('role effort follows the chosen Codex backend, including retries, never the previous pin', async () => {
+  const pins = join(dir, 'effort.json')
+  const cfg = cfgFile({enabled:true, roles:{'lat-guru':{
+    fixed:{provider:'codex',model:'gpt-6.3-astra',effort:'high'},
+    grandfather:{provider:'anthropic',model:'previous',sessions:['old']}
+  }}})
+  _setPoolPathsForTest(cfg, pins)
+  expect((await get(pins, 'role=lat-guru&session=old')).effort).toBeUndefined()
+  for (let i=0;i<2;i++) expect((await get(pins, 'role=lat-guru&session=new')).effort).toBe('high')
+})

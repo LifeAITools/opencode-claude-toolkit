@@ -68,6 +68,12 @@ function fingerprint(text: string) {
 export type Lineage = { trunk: string; parent: string | null }
 type Recent = { trunk?: string; at: number; name: string; head: ReturnType<typeof fingerprint> }
 
+// One sample per completed session. Only hashes and lengths leave the selector.
+export type BucketAudit = {
+  at: number; cap: number; loads: number[]; selected: number
+  candidates: Array<{ bucket: number; id: string; prefixBytes: number; exact: boolean; affinity: number; at: number }>
+}
+
 export class SharedNameLoad {
   private readonly hits = new Map<string, number[]>()
   private readonly recent = new Map<string, Recent>()
@@ -113,19 +119,21 @@ export class SharedNameLoad {
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
   }
 
-  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage): number {
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
     const loads = Array.from({ length: n }, (_, i) => this.perMinute(namePrefix + ':' + i))
     const min = Math.min(...loads)
     const head = fingerprint(instructions)
     const now = this.now()
     let best = loads.findIndex(load => load < cap || (min >= cap && load === min))
+    const candidates: BucketAudit['candidates'] = []
     let longest = -1, nearest = -1, latest = -1
     for (const [id, r] of this.recent) {
       if (now - r.at >= RECENT_MS) continue
       const i = Number(r.name.split(':').pop())
       if (r.name !== namePrefix + ':' + i || loads[i] === undefined) continue
-      if (loads[i]! >= cap && loads[i] !== min) continue
+      const excluded = loads[i]! >= cap && loads[i] !== min
+      if (excluded && !audit) continue
       let length = 0
       if (head.exact === r.head.exact) length = head.length + 1
       else {
@@ -136,6 +144,9 @@ export class SharedNameLoad {
       }
       // Translated bytes take precedence. Break ties by direct reference, family, then recency.
       const affinity = lineage?.parent === id ? 2 : lineage && lineage.trunk === r.trunk ? 1 : 0
+      if (audit) candidates.push({ bucket: i, id, prefixBytes: Math.min(length, head.length),
+        exact: head.exact === r.head.exact, affinity, at: r.at })
+      if (excluded) continue
       if (length > longest || (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))) {
         nearest = affinity
         best = i
@@ -143,6 +154,7 @@ export class SharedNameLoad {
         latest = r.at
       }
     }
+    audit?.({ at: now, loads, cap, selected: Math.max(0, best), candidates })
     return Math.max(0, best)
   }
   private trim(a: number[], t: number): number[] {

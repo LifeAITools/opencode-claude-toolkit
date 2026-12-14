@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path'
 
 export interface CodexUsageRow {
   cache?: import('./codex-cold-guard').CacheFacts
+  placement?: import('./codex-cache-header').BucketAudit
   headChanged?: boolean
   approved?: boolean
   trunk?: string

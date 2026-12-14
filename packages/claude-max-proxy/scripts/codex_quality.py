@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict, deque
 from datetime import datetime
 import json
+from hashlib import sha256
 
 from codex_attribution import store
 
@@ -13,9 +14,79 @@ def stamp(value):
     return datetime.fromisoformat(value).timestamp()
 
 
+def bucket_check(view, name, by_hash):
+    """Independently rank all admissible neighbors, including equal scores."""
+    if not view:
+        return dict(result='missing_snapshot')
+    loads, cap, selected = view['loads'], view['cap'], view['selected']
+    if not name or not name.endswith(':' + str(selected)) or not 0 <= selected < len(loads):
+        return dict(result='binding_mismatch')
+    def admissible(i):
+        return loads[i] < cap or loads[i] == min(loads)
+    def score(c):
+        return (c['prefixBytes'] + int(c['exact']), c['affinity'], c['at'])
+    all_recent = [c for c in view['candidates'] if 0 <= view['at'] - c['at'] < HORIZON * 1000]
+    eligible = [c for c in all_recent if admissible(c['bucket'])]
+    best = max(eligible, key=score, default=None)
+    any_best = max(all_recent, key=score, default=None)
+    chosen = max((c for c in eligible if c['bucket'] == selected), key=score, default=None)
+    if not admissible(selected):
+        result = 'load_violation'
+    elif best and (not chosen or score(chosen) < score(best)):
+        result = 'better_available'
+    elif any_best and (not best or score(any_best) > score(best)):
+        result = 'better_at_capacity'
+    elif best:
+        result = 'best_available'
+    else:
+        result = 'no_recent_bucket'
+    def detail(c):
+        if not c:
+            return None
+        return dict(bucket=c['bucket'], prefixBytes=c['prefixBytes'], exact=c['exact'],
+                    neighbor=by_hash.get(c['id']), affinity=c['affinity'],
+                    ageMs=view['at'] - c['at'])
+    return dict(result=result, selected=selected, loads=loads, cap=cap,
+                chosen=detail(chosen), bestAllowed=detail(best), bestOverall=detail(any_best))
+
+
+def packer_checks(root, report, births, owners):
+    first = {b['sessionId']: b for b in report['firstTurns']}
+    folder = root.parent / '.dsh' / 'head-prints' / 'packer'
+    for path in sorted(folder.glob('packer-decisions-*.jsonl')):
+        if path.stat().st_mtime < min((stamp(b['at']) for b in first.values()), default=0) - WINDOW:
+            continue
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    r = json.loads(line)
+                    sid = r.get('session')
+                    if sid not in first or r.get('mode') != 'apply' or r.get('kind') != 'decision':
+                        continue
+                    b = first[sid]
+                    if r['time'] > births['sessions'][sid] or 'packer' in b:
+                        continue
+                    pick = r.get('best') or {}
+                    candidates = r.get('candidates') or []
+                    other = pick.get('session')
+                    selected = pick.get('sharedBytes', 0)
+                    maximum = max((c['sharedBytes'] for c in candidates), default=None)
+                    outcome = 'no_comparison'
+                    if maximum is not None and other:
+                        outcome = 'best_logged' if selected >= maximum else 'longer_logged'
+                    b['packer'] = dict(result=outcome, outcome=r['outcome'], neighbor=other,
+                        neighborKind=owners.get(other, {}).get('kind', 'unknown'),
+                        neighborBucket=births.get('names', {}).get(other), sharedBytes=selected,
+                        headBytes=pick.get('headBytes'), maxLoggedBytes=maximum, candidates=len(candidates))
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    continue
+    report['packerResults'] = Counter(b.get('packer', {}).get('result', 'missing') for b in first.values())
+
+
 def quality(rows, births, owners, end):
     names = births.get('names', {})
     sessions = births.get('sessions', {})
+    by_hash = {sha256(sid.encode()).hexdigest()[:32]: sid for sid in sessions}
     groups = defaultdict(Counter)
     causes = Counter()
     timeline = []
@@ -45,6 +116,8 @@ def quality(rows, births, owners, end):
             timeline.append((at, 1, head, sid, base))
         if at >= end - WINDOW:
             if is_first:
+                if arm == 'shared':
+                    base['bucketCheck'] = bucket_check(r.get('placement'), base['bucket'], by_hash)
                 timeline.append((born, 0, head, sid, base))
             if cache:
                 phase = 'first' if is_first else 'continuation'
@@ -100,7 +173,10 @@ def quality(rows, births, owners, end):
                         sameTrunk=bool(base['trunk'] and neighbor['trunk'] == base['trunk']),
                         secondsSinceNeighbor=round(when - t, 1))
         first.append(dict(base, result=result, recentSimilarSessions=len({x[1] for x in candidates})))
-    return dict(windowHours=24, checkedAt=datetime.fromtimestamp(end).astimezone().isoformat(),
+    for group in groups.values():
+        group['readPct'] = round(100 * group['cached'] / (group['cached'] + group['fresh']), 2)
+    bucket_results = Counter(b['bucketCheck']['result'] for b in first if 'bucketCheck' in b)
+    return dict(bucketResults=bucket_results, windowHours=24, checkedAt=datetime.fromtimestamp(end).astimezone().isoformat(),
                 groups=groups, firstTurns=first, firstResults=Counter(x['result'] for x in first),
                 continuationSignals=causes, review=sorted(alerts, key=lambda a: -a['fresh']))
 
@@ -119,5 +195,6 @@ def update_quality(root, births, owners, end):
                 except (ValueError, KeyError, TypeError):
                     continue
     report = quality(rows, births, owners, end)
+    packer_checks(root, report, births, owners)
     store(root / 'codex-cache-quality.json', report)
-    return dict(firstResults=report['firstResults'], continuationSignals=report['continuationSignals'])
+    return dict(bucketResults=report['bucketResults'], packerResults=report['packerResults'], firstResults=report['firstResults'], continuationSignals=report['continuationSignals'])

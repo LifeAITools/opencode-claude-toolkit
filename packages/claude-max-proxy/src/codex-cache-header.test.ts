@@ -150,3 +150,19 @@ test('bucket history survives restart without retaining text or extending warmth
   stale.restore(JSON.parse(data))
   expect(stale.snapshot()).toEqual({ hits: [], recent: [] })
 })
+
+test('birth audit retains capped neighbors and prefix lengths without affecting the choice', () => {
+  const load = new SharedNameLoad(() => 123456)
+  const prefix = 'shared:sol:tools'
+  const head = 'я'.repeat(128) + 'private'
+  load.complete('private-session', prefix + ':0', head)
+  load.complete('sibling', prefix + ':1', head + 'x')
+  load.record(prefix + ':0')
+  let audit: any
+  const chosen = load.pickBucket(prefix, 3, 1, head, undefined, v => { audit = v })
+  expect(chosen).toBe(load.pickBucket(prefix, 3, 1, head))
+  expect(audit).toMatchObject({ loads: [1, 0, 0], cap: 1, selected: 1 })
+  expect(audit.candidates[0]).toMatchObject({ bucket: 0, exact: true, prefixBytes: 263 })
+  expect(audit.candidates[1]).toMatchObject({ bucket: 1, exact: false, prefixBytes: 256 })
+  expect(JSON.stringify(audit)).not.toContain('private')
+})

@@ -477,6 +477,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const headDigest = () => digest ??= createHash('sha256')
     .update(JSON.stringify([body.model, (translation.body as any).tools ?? [], instructions])).digest('hex')
   const lineage = !knownBefore ? readLineage(deps.lineageDir, sessionId) : undefined
+  let placement: CodexUsageRow['placement']
   const cacheHeader = (() => {
     const fixed = deps.births.armOf(sessionId)
     // Сессия уже имеет группу и имя — они не меняются до конца её жизни, какую бы долю или число вёдер ни выставили потом.
@@ -488,7 +489,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       bornAfterEnable: !knownBefore, approxTokens: approxTokens(body),
       toolsHash: headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
       pickBucket: (prefix) => {
-        return load.pickBucket(prefix, buckets, cap, instructions, lineage)
+        return load.pickBucket(prefix, buckets, cap, instructions, lineage, view => { placement = view })
       },
     })
     return choice
@@ -638,7 +639,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     // The same turn next to the weekly meter reading, so a model can be priced by the span between two meter steps.
     const week = rate?.windows.find(w => w.name === 'week')
     const row: CodexUsageRow = {
-      cache, headChanged, approved, trunk,
+      cache, headChanged, approved, trunk, placement,
       at: new Date((deps.now ?? Date.now)()).toISOString(), model: body.model, sessionId: sessionId ?? null,
       freshIn: usage.input_tokens, cachedIn: usage.cached_tokens, out: usage.output_tokens,
       reasoning: final?.usage?.output_tokens_details?.reasoning_tokens ?? null,

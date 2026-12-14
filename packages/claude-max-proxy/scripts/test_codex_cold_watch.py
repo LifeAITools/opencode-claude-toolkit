@@ -8,6 +8,37 @@ import codex_cold_watch as watch
 
 
 class WatchTest(unittest.TestCase):
+    def test_bucket_load_and_maximum(self):
+        from codex_quality import bucket_check
+        def c(bucket, length, at=999999, affinity=0):
+            return dict(bucket=bucket, id='id', prefixBytes=length, exact=False, affinity=affinity, at=at)
+        def check(loads, candidates, name='shared:sol:head:1'):
+            view = dict(at=1000000, cap=10, selected=1, loads=loads, candidates=candidates)
+            return bucket_check(view, name, {'id': 'neighbor'})['result']
+        pair = [c(0, 512), c(1, 256)]
+        self.assertEqual(check([0, 0], pair), 'better_available')
+        self.assertEqual(check([10, 0], pair), 'better_at_capacity')
+        self.assertEqual(check([0, 10], pair), 'load_violation')
+        self.assertEqual(check([11, 10], pair), 'better_at_capacity')
+        self.assertEqual(check([0, 0], [c(0, 512, 700000)]), 'no_recent_bucket')
+        self.assertEqual(check([2, 1], [c(0, 256), c(1, 256, affinity=2)]), 'best_available')
+        self.assertEqual(check([2, 1], pair, 'shared:sol:head:0'), 'binding_mismatch')
+
+    def test_packer_checks_only_birth_and_no_text(self):
+        from codex_quality import packer_checks
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / '.claude-local'
+            folder = root.parent / '.dsh' / 'head-prints' / 'packer'
+            folder.mkdir(parents=True)
+            row = dict(kind='decision', mode='apply', time=90, session='s', outcome='followed-best-print',
+                       best=dict(session='n', sharedBytes=123), candidates=[dict(sharedBytes=234, text='private')])
+            (folder / 'packer-decisions-day.jsonl').write_text(json.dumps(row))
+            report = dict(firstTurns=[dict(sessionId='s', at='2020-01-01T00:00:00Z')])
+            packer_checks(root, report, {'sessions': {'s': 100}}, {'n': {'kind': 'root'}})
+            self.assertEqual(report['packerResults'], {'longer_logged': 1})
+            self.assertEqual(report['firstTurns'][0]['packer']['neighborKind'], 'root')
+            self.assertNotIn('private', json.dumps(report))
+
     def test_quality_at_birth_and_continuation(self):
         from codex_quality import quality, stamp
         def row(sid, seconds, cached, first=False, account='a'):

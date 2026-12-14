@@ -105,6 +105,7 @@ test('read-only model facts never seed or create a pin and respect old sessions'
   _setPoolPathsForTest(cfg, path)
   const route = createFastPoolDoorModule().routes.find(r => r.path === '/model-facts')!
   const read = async (q: string) => (await route.handler(new Request('http://x/model-facts?' + q), {} as any)).json() as Promise<any>
+  expect(await read('inputLimit=920000')).toMatchObject({ checkpointAt: 855600, handoverAt: 874000 })
   expect((await read('')).models.length).toBeGreaterThan(20)
   expect(await read('name=lat-fast&session=old')).toMatchObject({ provider: 'anthropic', pinned: false })
   expect(await read('name=lat-fast&session=new')).toMatchObject({ provider: 'open-design', pinned: false })

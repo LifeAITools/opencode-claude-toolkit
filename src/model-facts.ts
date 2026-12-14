@@ -68,19 +68,24 @@ for (const model of DEFAULT_CODEX_MODELS) {
 // One input budget for all routed models. Leave at least 5% or the
 // checkpoint + handover allowance, whichever is larger. Zero signals
 // that even an empty session cannot offer the requested allowance.
-export const HANDOVER_POLICY = { percent: 95, minimumReserve: 20_000, reminderPercent: 1, maxReminderLead: 10_000 } as const
+export interface HandoverPolicy { percent: number; minimumReserve: number; reminderPercent: number }
+export const HANDOVER_POLICY: Readonly<HandoverPolicy> = Object.freeze({ percent: 95, minimumReserve: 20_000, reminderPercent: 2 })
 
-export function withInputLimit(facts: ModelFacts, routeMaxInput: number | null): ModelFacts {
+export function withInputLimit(facts: ModelFacts, routeMaxInput: number | null, policy: HandoverPolicy = HANDOVER_POLICY): ModelFacts {
   const limits = [facts.contextWindow, facts.context?.maxInputTokens, routeMaxInput]
     .filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0)
   const contextWindow = limits.length ? Math.min(...limits) : null
+  return { ...facts, contextWindow, routeMaxInput, ...handoverThresholds(contextWindow, policy) }
+}
+
+export function handoverThresholds(contextWindow: number | null, policy: HandoverPolicy) {
   const handoverAt = contextWindow === null ? undefined : Math.max(0, Math.min(
-    Math.floor(contextWindow * HANDOVER_POLICY.percent / 100),
-    contextWindow - HANDOVER_POLICY.minimumReserve))
+    Math.floor(contextWindow * policy.percent / 100),
+    contextWindow - policy.minimumReserve))
   const handoverReserve = contextWindow !== null && handoverAt !== undefined ? contextWindow - handoverAt : undefined
   const checkpointAt = contextWindow && handoverAt !== undefined ? Math.max(0, handoverAt -
-    Math.min(HANDOVER_POLICY.maxReminderLead, Math.ceil(contextWindow * HANDOVER_POLICY.reminderPercent / 100))) : undefined
-  return { ...facts, contextWindow, routeMaxInput, checkpointAt, handoverAt, handoverReserve }
+    Math.ceil(contextWindow * policy.reminderPercent / 100)) : undefined
+  return { checkpointAt, handoverAt, handoverReserve }
 }
 
 // Input windows from the DSH route catalog. Keep the eco variant distinct.

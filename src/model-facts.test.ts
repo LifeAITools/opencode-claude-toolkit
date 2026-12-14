@@ -32,11 +32,11 @@ test('every SDK model is represented once and responses cannot corrupt the regis
 test('route ceilings and handover reserves never conflate total context with input', () => {
   const astra = modelFactsFor('codex','gpt-6.3-astra')!
   expect(astra.context).toMatchObject({totalTokens:1050000,maxInputTokens:922000,maxOutputTokens:128000,measuredMaxInput:920281})
-  expect(withInputLimit(astra,920000)).toMatchObject({contextWindow:920000,checkpointAt:864800,handoverAt:874000,handoverReserve:46000})
+  expect(withInputLimit(astra,920000)).toMatchObject({contextWindow:920000,checkpointAt:855600,handoverAt:874000,handoverReserve:46000})
   expect(withInputLimit(astra,1000000)).toMatchObject({contextWindow:922000,handoverAt:875900})
-  expect(withInputLimit(modelFactsFor('codex','gpt-6.2-sol')!,800000)).toMatchObject({contextWindow:800000,checkpointAt:752000,handoverAt:760000})
+  expect(withInputLimit(modelFactsFor('codex','gpt-6.2-sol')!,800000)).toMatchObject({contextWindow:800000,checkpointAt:744000,handoverAt:760000})
   expect(withInputLimit(modelFactsFor('anthropic','claude-opus-5-5')!,1000000).handoverAt).toBe(950000)
-  expect(modelFactsFor('zai','glm-5.3')).toMatchObject({checkpointAt:182752,handoverAt:184800,handoverReserve:20000})
+  expect(modelFactsFor('zai','glm-5.3')).toMatchObject({checkpointAt:180704,handoverAt:184800,handoverReserve:20000})
   expect(withInputLimit(astra, 16384).handoverAt).toBe(0)
   for (const row of listModelFacts()) {
     if (row.contextWindow === null) continue

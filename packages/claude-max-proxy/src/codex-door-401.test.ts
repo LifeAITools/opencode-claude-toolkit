@@ -28,7 +28,7 @@ function setup(responses: Array<() => Response>, forceRefresh: (failed: string) 
     models: ['gpt-6.2-sol'],
     emit: (e) => events.push(e),
     tokens: { get: async () => auth('old-token'), forceRefresh } as any,
-    births: { has: () => true, add: () => {} },
+    births: { has: () => true, add: () => {}, armOf: () => 'off' as const, setArm: () => {} },
     quotaPath: join(mkdtempSync(join(tmpdir(), 'cq-')), 'q.json'),
     usageLedgerDir: mkdtempSync(join(tmpdir(), 'cu-')),
     fetchImpl: (async (_u: any, init: any) => { seenAuth.push(init.headers.authorization); seenAccount.push(init.headers['chatgpt-account-id']); return responses[Math.min(call++, responses.length - 1)]!() }) as any,

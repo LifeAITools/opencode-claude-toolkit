@@ -260,8 +260,13 @@ EnvironmentFile=-$HOME/.claude-local/open-design-keys.env
 Environment=OD_QUEUE_MAX_WAIT_MS=90000
 # Сравнение на настоящем трафике (слово фаундера 14.12.2026, TG 108035/108040): половина НОВЫХ сессий Codex отдаёт поставщику общий
 # session_id по МОДЕЛИ (без роли, TG 108052) (кэш ChatGPT привязан к этому заголовку), половина как раньше. Доля решается хэшем номера сессии.
-# Откат: 0 здесь и перезапуск. Разбор через сутки: поле cacheArm в журнале расхода ~/.claude-local/codex-usage/.
-Environment=CODEX_SHARED_SESSION_PERCENT=50
+# 14.12 08:05: снижено с 50 до 10 по слову фаундера (TG 108056: осторожно, чтобы не было много записей туда-сюда); поднимать после опыта «общее начало + короткие хвосты». Откат: 0 здесь и перезапуск. Разбор через сутки: поле cacheArm в журнале расхода ~/.claude-local/codex-usage/.
+Environment=CODEX_SHARED_SESSION_PERCENT=10
+# Вёдра общего имени (слово фаундера 14.12 «добавляй»; договорено с владельцем dsh): имя = shared:<модель>:<хэш всего tools>:<ведро>.
+# Предел поставщика ~15 запросов в минуту на имя (документация обычного API; для подписки не проверен). Замер нагрузки с 13.12 вечера:
+# Sol 24 запроса в плохую минуту (пик 37), Astra 11 (пик 17) — для ≤10–12 на ведро нужно Sol 3, Astra 2. Настройка одна на обе модели.
+# Ведро решается при рождении сессии и не меняется. 1 = одно ведро (как до вёдер).
+Environment=CODEX_SHARED_BUCKETS=3
 # 🔴 Registry path is EXPLICIT: the compiled binary resolves import.meta.dir to bin/, so a
 # relative ../../config lands outside the install (measured 06.11: door answered 503
 # "provider registry is not readable" while the file was present and parsed).

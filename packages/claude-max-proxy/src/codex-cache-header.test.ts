@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test'
-import { bucketOf, chooseCacheSessionHeader } from './codex-cache-header'
+import { bucketOf, cacheBucketOf, chooseCacheSessionHeader } from './codex-cache-header'
 
 const base = { sessionId: 'ses_1', model: 'gpt-6.2-sol', role: 'coding agent', bornAfterEnable: true, approxTokens: 5000 as number | null }
 
@@ -49,5 +49,37 @@ describe('chooseCacheSessionHeader', () => {
     expect(chooseCacheSessionHeader({ ...base, percent: 250 }).arm).toBe('shared')
     expect(chooseCacheSessionHeader({ ...base, percent: -5 }).arm).toBe('off')
     expect(chooseCacheSessionHeader({ ...base, percent: NaN }).arm).toBe('off')
+  })
+
+  test('without a tools hash the shared name is one per model (as before the buckets)', () => {
+    expect(chooseCacheSessionHeader({ ...base, percent: 100 }).value).toBe('shared:gpt-6.2-sol')
+  })
+  test('with a tools hash the name carries it and a bucket; another tool set gets its own name', () => {
+    const a = chooseCacheSessionHeader({ ...base, percent: 100, toolsHash: 'aaaaaaaa', buckets: 1 })
+    const b = chooseCacheSessionHeader({ ...base, percent: 100, toolsHash: 'bbbbbbbb', buckets: 1 })
+    expect(a.value).toBe('shared:gpt-6.2-sol:aaaaaaaa:0')
+    expect(b.value).toBe('shared:gpt-6.2-sol:bbbbbbbb:0')
+  })
+})
+
+describe('cacheBucketOf', () => {
+  test('one bucket means bucket 0 whatever the session; the number is stable', () => {
+    expect(cacheBucketOf('x', 1)).toBe(0)
+    expect(cacheBucketOf('ses_1', 3)).toBe(cacheBucketOf('ses_1', 3))
+  })
+  test('sessions spread over the buckets roughly evenly and stay in range', () => {
+    const n = 3, c = [0, 0, 0]
+    for (let i = 0; i < 3000; i++) { const b = cacheBucketOf('session-' + i, n); expect(b).toBeGreaterThanOrEqual(0); expect(b).toBeLessThan(n); c[b]!++ }
+    for (const x of c) { expect(x).toBeGreaterThan(800); expect(x).toBeLessThan(1200) }
+  })
+  test('bucket does not follow the group: inside the shared 10% every bucket still gets sessions', () => {
+    const n = 3, c = [0, 0, 0]
+    for (let i = 0; i < 20000; i++) { const id = 'session-' + i; if (bucketOf(id) < 10) c[cacheBucketOf(id, n)]!++ }
+    for (const x of c) expect(x).toBeGreaterThan(450)
+  })
+  test('garbage bucket counts mean one bucket; a huge count is capped at 64', () => {
+    expect(cacheBucketOf('ses_1', NaN)).toBe(0)
+    expect(cacheBucketOf('ses_1', 0)).toBe(0)
+    expect(cacheBucketOf('ses_1', 100000)).toBeLessThan(64)
   })
 })

@@ -260,7 +260,7 @@ describe('codex door: request path', () => {
     await serveCodexRequest(
       { model: 'gpt-6.2-sol', system: 'You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent.\n\nWork.', messages: [{ role: 'user', content: 'ping' }] },
       { sessionId: 'ses_shared' }, d)
-    expect(seen[0].headers['session_id']).toBe('shared:gpt-6.2-sol')
+    expect(seen[0].headers['session_id']).toMatch(/^shared:gpt-6\.2-sol:[0-9a-f]{8}:0$/)
     expect(seen[0].body.prompt_cache_key).toBe('ses_shared')
     expect(events.find(e => e.kind === 'CODEX_REQUEST')).toMatchObject({ sessionId: 'ses_shared', cacheArm: 'shared' })
   })
@@ -272,7 +272,7 @@ describe('codex door: request path', () => {
     const unknown = deps()
     unknown.d.config.codexSharedSessionPercent = 100
     await serveCodexRequest({ model: 'gpt-6.2-sol', system: 'Be terse.', messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_unk' }, unknown.d)
-    expect(unknown.seen[0].headers['session_id']).toBe('shared:gpt-6.2-sol')
+    expect(unknown.seen[0].headers['session_id']).toMatch(/^shared:gpt-6\.2-sol:[0-9a-f]{8}:0$/)
   })
 
   test('the ledger row carries 8-char hashes of the tools and the instructions that go upstream', async () => {
@@ -303,10 +303,38 @@ describe('codex door: request path', () => {
     const born = deps()
     born.d.config.codexSharedSessionPercent = 100
     await serveCodexRequest({ model: 'gpt-6.2-sol', system: SYS, messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_new' }, born.d)
-    expect(born.seen[0].headers['session_id']).toBe('shared:gpt-6.2-sol')
+    expect(born.seen[0].headers['session_id']).toMatch(/^shared:gpt-6\.2-sol:[0-9a-f]{8}:0$/)
     born.d.config.codexSharedSessionPercent = 0   // долю выключили — живая сессия не переезжает
     await serveCodexRequest({ model: 'gpt-6.2-sol', system: SYS, messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }] }, { sessionId: 'ses_new' }, born.d)
-    expect(born.seen[1].headers['session_id']).toBe('shared:gpt-6.2-sol')
+    expect(born.seen[1].headers['session_id']).toMatch(/^shared:gpt-6\.2-sol:[0-9a-f]{8}:0$/)
+  })
+
+  test('buckets: the issued name carries the model, the tools hash and a bucket, and a live session keeps it when the bucket count changes', async () => {
+    const SYS = 'You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent.\n\nWork.'
+    const TOOLS = [{ name: 't1', description: 'd', input_schema: { type: 'object', properties: {} } }]
+    const a = deps()
+    a.d.config.codexSharedSessionPercent = 100
+    a.d.config.codexSharedBuckets = 3
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: SYS, tools: TOOLS, messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_bucket' }, a.d)
+    const name = a.seen[0].headers['session_id']
+    expect(name).toMatch(/^shared:gpt-6\.2-sol:[0-9a-f]{8}:[0-2]$/)
+    a.d.config.codexSharedBuckets = 1                                   // число вёдер сменили — живая сессия не переезжает
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: SYS, tools: TOOLS, messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }] }, { sessionId: 'ses_bucket' }, a.d)
+    expect(a.seen[1].headers['session_id']).toBe(name)
+    const other = deps()                                                // другой набор инструментов — другое имя
+    other.d.config.codexSharedSessionPercent = 100
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: SYS, tools: [...TOOLS, { name: 't2', description: 'd', input_schema: { type: 'object', properties: {} } }], messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_bucket2' }, other.d)
+    expect(other.seen[0].headers['session_id'].split(':')[2]).not.toBe(name.split(':')[2])
+  })
+
+  test('the issued name survives a proxy restart', async () => {
+    const a = deps()
+    a.d.config.codexSharedSessionPercent = 100
+    a.d.config.codexSharedBuckets = 3
+    await serveCodexRequest({ model: 'gpt-6.2-sol', system: 'You are a coding agent.', tools: [{ name: 't1', description: 'd', input_schema: { type: 'object', properties: {} } }], messages: [{ role: 'user', content: 'ping' }] }, { sessionId: 'ses_name_persist' }, a.d)
+    const issued = a.seen[0].headers['session_id']
+    const reborn = new CodexBirthRegistry(join(dir, 'births.json'), () => now)
+    expect(reborn.nameOf('ses_name_persist')).toBe(issued)
   })
 
   test('the group survives a proxy restart (registry on disk)', async () => {

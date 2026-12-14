@@ -41,7 +41,6 @@
 
 ## 5. Модели Codex
 - Через прокси доступны ChatGPT-модели `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna` (дверь `/codex/v1/messages`, вход подписки `berezovskaya.life@gmail.com`, план pro max, недельная шкала в `/home/relishev/.claude-local/codex-quota.json`).
-- Пределы входа по журналу (14.12): Astra принимает до ~920 тыс. токенов, Sol — не менее 808 тыс. Сессию, выросшую до этого, продолжать нельзя: новая сессия по записи или сжатие.
 - **Проверено 14.12 ~09:00:** `codex` CLI на этой машине (`~/.npm-global/bin/codex`, версия 0.177.3) вошёл на БЕСПЛАТНЫЙ аккаунт `relishev@gmail.com` (план free; `~/.codex/config.toml`: модель `gpt-6-luna`); Sol и Astra открыты только подписке `berezovskaya.life@gmail.com` (pro max, недельная шкала 2%), вход которой сейчас держит ТОЛЬКО прокси (`~/.secrets/litellm-chatgpt/auth.json`).
 - **Нельзя копировать `auth.json` прокси в `~/.codex/`:** ключ обновления одноразовый, два писателя ломают друг другу вход.
 - **Как войти:** `~/.npm-global/bin/codex login --device-auth` печатает код и адрес; код вводит ЧЕЛОВЕК под `berezovskaya.life@gmail.com` (агент не может). После входа `codex login status` и `~/.codex/models_cache.json` должны показать Sol и Astra; затем `model = "gpt-6.2-sol"` или `gpt-6.3-astra` в `~/.codex/config.toml`. **Не выполнено на 14.12**, ждёт фаундера.

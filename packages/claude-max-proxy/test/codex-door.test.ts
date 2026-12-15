@@ -231,6 +231,20 @@ function deps(overrides: Partial<CodexDeps> & { upstream?: Response | (() => Res
 }
 
 describe('codex door: request path', () => {
+  for (const stream of [true, false]) {
+    for (const [value, expected] of [['0','reported'],['100','reported'],['','missing'],['-1','invalid']]) {
+      test(`cache evidence ${expected} (${value}) stream=${stream}`, async () => {
+        const fixture = sse('medium').replace('"cached_tokens":100', value ? '"cached_tokens":'+value : '')
+        const {d,events} = deps({upstream:new Response(fixture,{headers:RATE_HEADERS})})
+        const res=await serveCodexRequest({model:'gpt-6.2-sol',messages:[{role:'user',content:'ping'}],max_tokens:64,stream},
+          {sessionId:'cache-test'},d)
+        await res.text()
+        expect(events.find(e=>e.kind==='CODEX_COMPLETE')).toMatchObject({
+          cacheCounter:expected,cachedTokens:value==='100'?100:0,inTokens:120,
+        })
+      })
+    }
+  }
   test('newborn turn: signed with the subscription login, stateless upstream, effort from the caller, metered answer', async () => {
     const { d, seen, events } = deps()
     const res = await serveCodexRequest(

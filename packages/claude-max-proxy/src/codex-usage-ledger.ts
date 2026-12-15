@@ -22,6 +22,8 @@ export interface CodexUsageRow {
   /** Input the provider had to read fresh (total input minus cache reads). */
   freshIn: number
   cachedIn: number
+  /** Absent on legacy rows. Only reported + zero proves an explicit upstream miss. */
+  cacheCounter?: 'reported' | 'missing' | 'invalid'
   out: number
   reasoning: number | null
   /** Weekly meter reading right after this turn, percent 0..100 (whole numbers as the provider sends them). */

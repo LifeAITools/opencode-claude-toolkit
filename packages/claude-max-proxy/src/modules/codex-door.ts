@@ -701,8 +701,14 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
 
   let final: ResponsesObject | null = null
   const meter = (usage: { input_tokens: number; output_tokens: number; cached_tokens: number }, durationMs: number, droppedReasoning = 0) => {
+    // toAnthropicUsage deliberately bills a missing cache counter as fresh.
+    // Keep that conservative accounting separate from evidence of a zero hit.
+    const rawCached = final?.usage?.input_tokens_details?.cached_tokens
+    const cacheCounter: 'reported' | 'missing' | 'invalid' = rawCached === undefined ? 'missing'
+      : Number.isSafeInteger(rawCached) && rawCached >= 0 && rawCached <= (final?.usage?.input_tokens ?? -1)
+        && rawCached === usage.cached_tokens ? 'reported' : 'invalid'
     emit({
-      level: 'info', kind: EVENT.CODEX_COMPLETE, sessionId, model: body.model,
+      level: 'info', kind: EVENT.CODEX_COMPLETE, cacheCounter, sessionId, model: body.model,
       stream: body.stream === true, durationMs, effort: effort.effort,
       // The client usage is Anthropic-shaped (fresh input + cache reads apart); the journal keeps the TOTAL input.
       inTokens: usage.input_tokens + usage.cached_tokens, outTokens: usage.output_tokens, cachedTokens: usage.cached_tokens,
@@ -725,7 +731,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     const row: CodexUsageRow = {
       cache, headChanged, approved, trunk, placement,
       at: new Date((deps.now ?? Date.now)()).toISOString(), model: body.model, sessionId: sessionId ?? null,
-      freshIn: usage.input_tokens, cachedIn: usage.cached_tokens, out: usage.output_tokens,
+      freshIn: usage.input_tokens, cachedIn: usage.cached_tokens, cacheCounter, out: usage.output_tokens,
       reasoning: final?.usage?.output_tokens_details?.reasoning_tokens ?? null,
       weekPct: week && week.usedFraction !== null ? Math.round(week.usedFraction * 100) : null,
       weekResetAt: week?.resetAt ?? null,

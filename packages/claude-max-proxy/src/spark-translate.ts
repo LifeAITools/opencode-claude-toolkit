@@ -442,11 +442,33 @@ export interface SparkSSEOpts {
 
 /** Anthropic error `type` for a provider failure code: what a client decides to retry on. */
 export function sparkFailureType(code: string | null, message: string): string {
+  if (code === 'tool_argument_loop') return 'invalid_request_error'
   const hay = `${code ?? ''} ${message}`.toLowerCase()
   if (/rate.?limit|too many requests|quota|usage_limit/.test(hay)) return 'rate_limit_error'
   if (/context.?length|too long|maximum context|input items|invalid_request|invalid_prompt/.test(hay)) return 'invalid_request_error'
   if (/overload|server_is_overloaded|capacity/.test(hay)) return 'overloaded_error'
   return 'api_error'
+}
+
+// Discovery takes identifiers, never file contents. A repeated identifier can
+// run for minutes before output_item.done, so a tool timeout cannot help.
+// Sample overlapping windows per item, independent of SSE/token boundaries.
+// Do not apply this to tools accepting arbitrary code, binary or document data.
+class DiscoveryLoop {
+  private suffix = ''
+  push(delta: string) {
+    for (const ch of delta) {
+      this.suffix += ch
+      if (this.suffix.length < 640) continue
+      const window = this.suffix.slice(-512)
+      this.suffix = window
+      if (!/^[a-zA-Z0-9_.-]+$/.test(window)) continue
+      for (let period = 1; period <= 16; period++) {
+        if (window.slice(period) === window.slice(0, -period)) return true
+      }
+    }
+    return false
+  }
 }
 
 export async function transformResponsesSSEToAnthropic(
@@ -460,8 +482,8 @@ export async function transformResponsesSSEToAnthropic(
   const decoder = new TextDecoder()
   let buf = ''
   let blockIndex = -1
-  // item_id → { index, kind: 'text' | 'tool', name, argBuf }
-  const items = new Map<string, { index: number; kind: 'text' | 'tool'; name: string; argBuf: string }>()
+  // item_id → { index, kind: 'text' | 'tool', loop }
+  const items = new Map<string, { index: number; kind: 'text' | 'tool'; loop?: DiscoveryLoop }>()
   let started = false
   let sawToolBlock = false
   let usage = { input_tokens: 0, output_tokens: 0, cached_tokens: 0 }
@@ -520,7 +542,7 @@ export async function transformResponsesSSEToAnthropic(
         send({ type: 'content_block_stop', index })
       }
       try {
-        for (;;) {
+        readLoop: for (;;) {
           const { done, value } = await reader.read()
           if (done) break
           buf += decoder.decode(value, { stream: true })
@@ -548,7 +570,7 @@ export async function transformResponsesSSEToAnthropic(
                 let st = items.get(ev.item_id)
                 if (!st) {
                   blockIndex++
-                  st = { index: blockIndex, kind: 'text', name: '', argBuf: '' }
+                  st = { index: blockIndex, kind: 'text' }
                   items.set(ev.item_id, st)
                   send({ type: 'content_block_start', index: st.index, content_block: { type: 'text', text: '' } })
                 }
@@ -557,7 +579,11 @@ export async function transformResponsesSSEToAnthropic(
                 ensureStart()
                 const st = items.get(ev.item_id)
                 if (!st) continue // name arrives via output_item.added; unknown item → skip loudly below
-                st.argBuf += ev.delta ?? ''
+                if (typeof ev.delta === 'string' && st.loop?.push(ev.delta)) {
+                  failure = { code: 'tool_argument_loop', message: 'Repeated discovery identifier during argument generation. Tool not executed. Check adapter and command names before retrying.' }
+                  void reader.cancel(failure.code).catch(() => {})
+                  break readLoop
+                }
                 send({ type: 'content_block_delta', index: st.index, delta: { type: 'input_json_delta', partial_json: ev.delta ?? '' } })
               } else if (t === 'response.output_item.added') {
                 ensureStart()
@@ -565,7 +591,7 @@ export async function transformResponsesSSEToAnthropic(
                 if (item.type === 'function_call') {
                   blockIndex++
                   sawToolBlock = true
-                  const st = { index: blockIndex, kind: 'tool' as const, name: item.name ?? '', argBuf: '' }
+                  const st = { index: blockIndex, kind: 'tool' as const, loop: item.name === 'wire_lookaround' ? new DiscoveryLoop() : undefined }
                   items.set(item.id, st)
                   send({ type: 'content_block_start', index: st.index, content_block: { type: 'tool_use', id: item.call_id ?? item.id, name: item.name ?? '', input: {} } })
                 }
@@ -581,8 +607,13 @@ export async function transformResponsesSSEToAnthropic(
             }
           }
         }
+      } catch {
+        failure ??= { code: 'stream_read_error', message: 'Provider stream interrupted' }
       } finally {
-        for (const st of items.values()) closeBlock(st.index)
+        // A stop on incomplete input can dispatch a partial tool call downstream.
+        if (!failure && [...items.values()].some(st => st.kind === 'tool'))
+          failure = { code: 'unfinished_tool', message: 'Provider stream ended before tool completion' }
+        if (!failure) for (const st of items.values()) closeBlock(st.index)
         items.clear()
         if (!failure && !sawAnyEvent) failure = { code: 'empty_stream', message: 'provider stream ended without any event' }
         if (failure) {

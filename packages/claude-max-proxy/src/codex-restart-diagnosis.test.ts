@@ -32,7 +32,7 @@ const winnerBucket = (r: ReturnType<typeof runCodexSelection>) => r.references.w
 
 const link = (o: Partial<RestartLinkInput> = {}): RestartLinkInput => ({
   kind: 'fresh', choiceAt: NOW, confirmedAt: NOW - 10_000, source: 'synqtask+dsh', requestId: 'req-1',
-  envelopeId: 'req-1', envelopeKind: 'request', memberId: 'm-1', binding: 'b-1',
+  envelopeId: 'req-1', envelopeKind: 'request', memberId: 'm-1', binding: 'b-1', linkTiming: 'before-first-step',
   origin: { version: 1, requestedVia: 'self_restart', actorId: 'm-1', targetId: 'm-1', finishedSessionId: 'old-1' },
   currentSessionId: 'new-1', newSessionId: 'new-1', previous: null, ...o,
 })
@@ -54,6 +54,40 @@ describe('связка самоперезапуска v1: подтвержден
     expect(verifyRestartLink(link({ confirmedAt: 1.5 })).status).toBe('refused')
     expect(verifyRestartLink(link({ confirmedAt: -1 })).status).toBe('refused')
     expect(verifyRestartLink(link({ choiceAt: Number.NaN })).status).toBe('refused')
+  })
+
+  test('своевременность: только фиксация до первого шага и подтверждение до выбора', () => {
+    expect(verifyRestartLink(link()).timeliness).toBe('timely')
+    expect(verifyRestartLink(link({ linkTiming: 'after-first-step' })).status).toBe('late')
+    expect(verifyRestartLink(link({ linkTiming: null })).status).toBe('unknown')
+    expect(verifyRestartLink(link({ linkTiming: 'unknown' })).status).toBe('unknown')
+    // Одинаковые миллисекунды — не доказательство своевременности без причинного свидетельства.
+    expect(verifyRestartLink(link({ confirmedAt: NOW, linkTiming: 'before-first-step' })).status).toBe('confirmed')
+    expect(verifyRestartLink(link({ confirmedAt: NOW, linkTiming: null })).status).toBe('unknown')
+    expect(verifyRestartLink(link({ confirmedAt: NOW + 1, linkTiming: 'before-first-step' })).status).toBe('late')
+  })
+
+  test('повтор сохраняет исходный порядок и не улучшает его новыми часами', () => {
+    const base = { requestId: 'req-1', memberId: 'm-1', binding: 'b-1', finishedSessionId: 'old-1', newSessionId: 'new-1' }
+    const lateFirst = verifyRestartLink(link({ previous: { ...base, order: 'late' }, linkTiming: 'before-first-step' }))
+    expect(lateFirst.status).toBe('repeat')
+    expect(lateFirst.timeliness).toBe('late')
+    const unknownFirst = verifyRestartLink(link({ previous: { ...base, order: 'unknown' }, linkTiming: 'before-first-step' }))
+    expect(unknownFirst.timeliness).toBe('unknown')
+    const timelyFirst = verifyRestartLink(link({ previous: { ...base, order: 'timely' }, linkTiming: 'after-first-step' }))
+    expect(timelyFirst.timeliness).toBe('timely')
+  })
+
+  test('пустой или пробельный binding при прочих совпадениях — отказ без пары', () => {
+    expect(verifyRestartLink(link({ binding: ' ' })).status).toBe('refused')
+    expect(verifyRestartLink(link({ binding: ' ' })).pair).toBeNull()
+    expect(verifyRestartLink(link({ binding: '' })).status).toBe('refused')
+  })
+
+  test('eventId при совпавшем ID — отказ, а не подтверждение', () => {
+    const e = verifyRestartLink(link({ envelopeKind: 'event', envelopeId: 'req-1' }))
+    expect(e.status).toBe('refused')
+    expect(e.pair).toBeNull()
   })
 
   test('объект в теле без удостоверенного источника — отказ, а не доказательство', () => {
@@ -84,7 +118,7 @@ describe('связка самоперезапуска v1: подтвержден
     expect(verifyRestartLink(link({ confirmedAt: NOW })).status).toBe('confirmed')
     expect(verifyRestartLink(link({ confirmedAt: NOW + 1 })).status).toBe('late')
     expect(verifyRestartLink(link({ confirmedAt: NOW - 1 })).status).toBe('confirmed')
-    const prev = { requestId: 'req-1', memberId: 'm-1', binding: 'b-1', finishedSessionId: 'old-1', newSessionId: 'new-1' }
+    const prev = { requestId: 'req-1', memberId: 'm-1', binding: 'b-1', finishedSessionId: 'old-1', newSessionId: 'new-1', order: 'timely' as const }
     expect(verifyRestartLink(link({ previous: prev })).status).toBe('repeat')
     expect(verifyRestartLink(link({ previous: { ...prev, newSessionId: 'new-2' } })).status).toBe('conflict')
     expect(verifyRestartLink(link({ previous: { ...prev, binding: 'b-2' } })).status).toBe('conflict')

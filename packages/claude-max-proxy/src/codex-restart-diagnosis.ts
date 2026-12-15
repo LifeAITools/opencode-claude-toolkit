@@ -68,14 +68,25 @@ export interface RestartLinkInput {
   currentSessionId: string | null
   /** Новый номер сессии из квитанции DSH. */
   newSessionId: string | null
+  /**
+   * Момент фиксации пары по квитанции DSH: только 'before-first-step' от удостоверенного источника делает
+   * связку своевременной. Отсутствует/неизвестно — unknown; 'after-first-step' — поздно.
+   */
+  linkTiming: 'before-first-step' | 'after-first-step' | 'unknown' | null
   /** Ранее подтверждённая заявка с тем же requestId — для различения повтора и конфликта по ЛЮБОМУ полю связки. */
-  previous: { requestId: string; memberId: string; binding: string; finishedSessionId: string; newSessionId: string } | null
+  previous: {
+    requestId: string; memberId: string; binding: string; finishedSessionId: string; newSessionId: string
+    /** Исходный порядок первой фиксации: повтор его сохраняет и НЕ улучшает. */
+    order: 'timely' | 'late' | 'unknown'
+  } | null
 }
 
-export type LinkStatus = 'confirmed' | 'absent' | 'late' | 'repeat' | 'conflict' | 'refused' | 'not-applicable'
+export type LinkStatus = 'confirmed' | 'absent' | 'late' | 'unknown' | 'repeat' | 'conflict' | 'refused' | 'not-applicable'
 
 export interface LinkEvidence {
   status: LinkStatus
+  /** Своевременность: timely — фиксация до первого шага и подтверждение до выбора; late; unknown — нет свидетельства. */
+  timeliness: 'timely' | 'late' | 'unknown' | null
   /** Почему так: это и есть «проверенная причина», а не догадка по parent/времени/профессии. */
   reason: string
   at: number | null
@@ -92,38 +103,45 @@ export interface LinkEvidence {
  * Повтор — та же заявка с той же связкой по ВСЕМ полям; расхождение любого поля связки — конфликт.
  */
 export function verifyRestartLink(i: RestartLinkInput): LinkEvidence {
-  if (i.kind === 'resume') return { status: 'not-applicable', reason: 'resume: признак самоперезапуска не ставится', at: null, pair: null }
-  if (!i.origin) return { status: 'absent', reason: 'нет restartOrigin: обычный fresh, преемство не заявляется', at: null, pair: null }
-  if (i.source !== 'synqtask+dsh') return { status: 'refused', reason: 'источник не SynqTask+DSH: наличие объекта в теле не доказательство', at: i.confirmedAt, pair: null }
+  const base = (status: LinkStatus, reason: string, at: number | null, pair: LinkEvidence['pair'] = null,
+    timeliness: LinkEvidence['timeliness'] = null): LinkEvidence => ({ status, reason, at, pair, timeliness })
+  if (i.kind === 'resume') return base('not-applicable', 'resume: признак самоперезапуска не ставится', null)
+  if (!i.origin) return base('absent', 'нет restartOrigin: обычный fresh, преемство не заявляется', null)
+  if (i.source !== 'synqtask+dsh') return base('refused', 'источник не SynqTask+DSH: наличие объекта в теле не доказательство', i.confirmedAt)
   const o = i.origin
-  if (o.version !== 1 || o.requestedVia !== 'self_restart') return { status: 'refused', reason: 'неизвестная версия/вид restartOrigin', at: i.confirmedAt, pair: null }
+  if (o.version !== 1 || o.requestedVia !== 'self_restart') return base('refused', 'неизвестная версия/вид restartOrigin', i.confirmedAt)
   const timeOk = (t: number | null): boolean => t === null || (Number.isInteger(t) && t >= 0)
   if (!timeOk(i.confirmedAt) || !Number.isInteger(i.choiceAt) || i.choiceAt < 0)
-    return { status: 'refused', reason: 'время связки недостоверно: ждём целые неотрицательные мс Unix', at: null, pair: null }
-  if (!i.requestId || !o.finishedSessionId || !i.memberId || !i.binding || !i.newSessionId)
-    return { status: 'refused', reason: 'неполная связка: нужны requestId, binding, memberId, finishedSessionId и newSessionId', at: i.confirmedAt, pair: null }
+    return base('refused', 'время связки недостоверно: ждём целые неотрицательные мс Unix', null)
+  const filled = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0
+  if (!filled(i.requestId) || !filled(o.finishedSessionId) || !filled(i.memberId) || !filled(i.binding) || !filled(i.newSessionId))
+    return base('refused', 'неполная связка: нужны requestId, binding, memberId, finishedSessionId и newSessionId (пустые и пробельные не считаются)', i.confirmedAt)
   if (i.envelopeKind === 'event')
-    return { status: 'refused', reason: 'id конверта — eventId: подстановка вместо requestId запрещена', at: i.confirmedAt, pair: null }
+    return base('refused', 'id конверта — eventId: подстановка вместо requestId запрещена', i.confirmedAt)
   if (i.envelopeId !== i.requestId)
-    return { status: 'refused', reason: 'id конверта не совпадает с requestId: это не заявка этой связки', at: i.confirmedAt, pair: null }
+    return base('refused', 'id конверта не совпадает с requestId: это не заявка этой связки', i.confirmedAt)
   if (o.actorId !== o.targetId || o.targetId !== i.memberId)
-    return { status: 'refused', reason: 'actorId ≠ targetId ≠ memberId: заявка не про этого участника', at: i.confirmedAt, pair: null }
-  if (i.newSessionId === o.finishedSessionId) return { status: 'refused', reason: 'новый и прежний номер совпали: смены сессии не было', at: i.confirmedAt, pair: null }
-  if (i.currentSessionId !== i.newSessionId) return { status: 'refused', reason: 'newSessionId не равен текущей сессии в момент подтверждения', at: i.confirmedAt, pair: null }
+    return base('refused', 'actorId ≠ targetId ≠ memberId: заявка не про этого участника', i.confirmedAt)
+  if (i.newSessionId === o.finishedSessionId) return base('refused', 'новый и прежний номер совпали: смены сессии не было', i.confirmedAt)
+  if (i.currentSessionId !== i.newSessionId) return base('refused', 'newSessionId не равен текущей сессии в момент подтверждения', i.confirmedAt)
   if (i.previous && i.previous.requestId === i.requestId) {
     const samePair = i.previous.memberId === i.memberId && i.previous.binding === i.binding
       && i.previous.finishedSessionId === o.finishedSessionId && i.previous.newSessionId === i.newSessionId
-    if (!samePair) return { status: 'conflict', reason: 'та же заявка с другой связкой (участник, binding, прежняя или новая сессия)', at: i.confirmedAt, pair: null }
-    return { status: 'repeat', reason: 'повтор той же заявки с той же связкой: сохранённый результат, нового запуска нет', at: i.confirmedAt, pair: null }
+    if (!samePair) return base('conflict', 'та же заявка с другой связкой (участник, binding, прежняя или новая сессия)', i.confirmedAt)
+    // Повтор сохраняет ИСХОДНЫЙ порядок и не улучшает его по новым часам.
+    return base('repeat', `повтор той же заявки: сохранённый результат, порядок прежний (${i.previous.order})`, i.confirmedAt,
+      { requestId: i.requestId, memberId: i.memberId, binding: i.binding, finishedSessionId: o.finishedSessionId, newSessionId: i.newSessionId },
+      i.previous.order)
   }
-  if (i.confirmedAt === null) return { status: 'absent', reason: 'связка не подтверждена к моменту выбора', at: null, pair: null }
-  if (i.confirmedAt > i.choiceAt) return { status: 'late', reason: 'подтверждение позже выбора: исходный выбор не переписывается', at: i.confirmedAt, pair: null }
-  return {
-    status: 'confirmed',
-    reason: 'связка подтверждена до выбора, пара полная',
-    at: i.confirmedAt,
-    pair: { requestId: i.requestId, memberId: i.memberId, binding: i.binding, finishedSessionId: o.finishedSessionId, newSessionId: i.newSessionId },
-  }
+  if (i.confirmedAt === null) return base('absent', 'связка не подтверждена к моменту выбора', null)
+  if (i.linkTiming !== 'before-first-step' && i.linkTiming !== 'after-first-step')
+    return base('unknown', 'момент фиксации пары неизвестен: одинаковая миллисекунда без причинного свидетельства не доказательство', i.confirmedAt)
+  if (i.linkTiming === 'after-first-step')
+    return base('late', 'фиксация после первого шага: своевременной не считается', i.confirmedAt)
+  if (i.confirmedAt > i.choiceAt) return base('late', 'подтверждение позже выбора: исходный выбор не переписывается', i.confirmedAt)
+  return base('confirmed', 'связка подтверждена до выбора, фиксация до первого шага, пара полная', i.confirmedAt, {
+    requestId: i.requestId, memberId: i.memberId, binding: i.binding, finishedSessionId: o.finishedSessionId, newSessionId: i.newSessionId,
+  }, 'timely')
 }
 
 // ─── Выбор: снимки в памяти и квитанция по кандидатам ───────────────
@@ -320,9 +338,8 @@ export function forecastFromSynthetic(
 export function accountAttempt(forecast: Forecast | undefined, a: AttemptAccount): AttemptAccounting {
   const sameAttempt = a.forecastAttemptId !== null && a.forecastAttemptId === a.reportedAttemptId
   const accounting = reconcile(forecast, a.counter, a.actual ?? 0)
-  const outcome = accounting?.outcome ?? 'unknown'
   return {
-    outcome,
+    outcome: accounting?.outcome ?? 'unknown',
     zeroOrUnknown: a.counter === 'missing' || a.actual === null ? 'unknown' : a.actual === 0 ? 'zero' : 'nonzero',
     delta: accounting?.delta ?? null,
     sameAttempt,

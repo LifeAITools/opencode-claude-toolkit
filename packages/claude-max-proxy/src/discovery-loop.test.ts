@@ -38,3 +38,18 @@ test('unrelated data and normal discovery survive, truncated tools fail closed',
   }
   expect((await replay('wire_lookaround',['{'],false)).failures).toEqual(['unfinished_tool'])
 })
+test('client cancellation releases upstream and records exactly one terminal event', async () => {
+  let stopped = 0
+  const events: string[] = []
+  const upstream = new Response(new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode('data: {"type":"response.created"}\n\n')) },
+    cancel() { stopped++ }
+  }))
+  const out = await transformResponsesSSEToAnthropic(upstream, {
+    messageId:'test', model:'test', onFailure:f=>events.push(f.code!), onComplete:()=>events.push('complete')
+  })
+  await out.body!.cancel()
+  await Bun.sleep(5)
+  expect(stopped).toBe(1)
+  expect(events).toEqual(['client_aborted'])
+})

@@ -764,6 +764,11 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     onComplete: (...args) => { started(); meter(...args) },
     onFailure: (f, durationMs) => {
       finishDecision(false)
+      if (f.code === 'client_aborted') {
+        emit({level:'info',kind:EVENT.CODEX_ABORTED,sessionId,model:body.model,durationMs,msg:'client aborted stream'})
+        early.resolve(null)
+        return
+      }
       emit({ level: 'error', kind: EVENT.CODEX_ERROR, sessionId, model: body.model, durationMs, code: f.code, errorType: f.type, msg: `provider stream failure: ${f.message}`.slice(0, 300) })
       const overflow = f.code === 'context_length_exceeded' || /input exceeds the context window/i.test(f.message)
       early.resolve(overflow ? sparkErrorResponse(400, 'context_length_exceeded: ' + f.message, 'invalid_request_error') : null)

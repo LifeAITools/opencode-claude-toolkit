@@ -492,7 +492,15 @@ export async function transformResponsesSSEToAnthropic(
   let sawAnyEvent = false
   const t0 = Date.now()
 
+  // The HTTP consumer may disappear after headers. Without a terminal
+  // callback codex_pending.py waits for a stream that no longer exists.
+  let cancelled = false
   const out = new ReadableStream<Uint8Array>({
+    cancel() {
+      cancelled = true
+      try { opts.onFailure?.({code:'client_aborted',type:'api_error',message:'client aborted stream'}, Date.now() - t0) } catch { /* telemetry only */ }
+      return reader.cancel().catch(() => {})
+    },
     async start(controller) {
       // Anthropic SSE framing: bare `data:` lines, no `event:` prefix, no [DONE].
       const send = (obj: any) => {
@@ -544,7 +552,7 @@ export async function transformResponsesSSEToAnthropic(
       try {
         readLoop: for (;;) {
           const { done, value } = await reader.read()
-          if (done) break
+          if (done || cancelled) break
           buf += decoder.decode(value, { stream: true })
           let idx: number
           while ((idx = buf.indexOf('\n\n')) !== -1) {
@@ -610,6 +618,7 @@ export async function transformResponsesSSEToAnthropic(
       } catch {
         failure ??= { code: 'stream_read_error', message: 'Provider stream interrupted' }
       } finally {
+        if (cancelled) return
         // A stop on incomplete input can dispatch a partial tool call downstream.
         if (!failure && [...items.values()].some(st => st.kind === 'tool'))
           failure = { code: 'unfinished_tool', message: 'Provider stream ended before tool completion' }

@@ -38,6 +38,7 @@ import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.
 import { consumeConsent, loadKeepaliveConfig } from '@life-ai-tools/claude-code-sdk'
 import { assessCodexInput, COLD_LIMIT, recentCodexTurns } from '../codex-cold-guard.js'
 import { appendCodexUsage, roleFromInstructions, type CodexUsageRow } from '../codex-usage-ledger.js'
+import { layoutForBucket, splitFamily } from '../codex-dsh-layout.js'
 import { commonBucket, commonFamily, chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
 import { isCodexEffort, resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
@@ -491,7 +492,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const headDigest = () => digest ??= createHash('sha256')
     .update(JSON.stringify([body.model, (translation.body as any).tools ?? [], instructions])).digest('hex')
   const lineage = !knownBefore ? readLineage(deps.lineageDir, sessionId) : undefined
-  const family = lineage?.commonLayout ? commonFamily(auth.accountId!, translation.body.tools ?? [],
+  const family = lineage?.commonLayout ? splitFamily(auth.accountId!, translation.body) ?? commonFamily(auth.accountId!, translation.body.tools ?? [],
     instructions, translation.body.tool_choice) : undefined
   // Score the actual bytes for each candidate key. The winner's serialization
   // is then used unchanged for the guard, dump and POST. Never change the
@@ -501,7 +502,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     const key = commonBucket(name) ? name : sessionId
     let row = variants.get(key)
     if (!row) {
-      const body = key === sessionId ? translation.body : {...translation.body,prompt_cache_key:key}
+      const body = key === sessionId ? translation.body : layoutForBucket(translation.body,key)
       const wireBody = JSON.stringify(body)
       row = {body,wireBody,raw:Buffer.from(wireBody)}
       variants.set(key,row)
@@ -531,6 +532,9 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     return choice
   })()
   const selected = variant(cacheHeader.arm === 'shared' ? cacheHeader.value : '')
+  // Hash exactly what the guard, receipts, and upstream POST see after v3 ordering.
+  if (selected.body.tools !== translation.body.tools)
+    headHashes.toolsHash = shortHash(JSON.stringify(selected.body.tools ?? []))
   translation.body = selected.body
   const {wireBody,raw} = selected
   variants.clear()

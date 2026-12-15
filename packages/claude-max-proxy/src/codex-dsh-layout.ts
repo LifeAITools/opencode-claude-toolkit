@@ -1,0 +1,58 @@
+import { createHash } from 'node:crypto'
+import type { ResponsesRequest } from './spark-translate.js'
+
+// v3 is a wire contract. CodexBirthRegistry persists the selected name, so
+// restarts and retries reproduce the split even without a DSH lineage file.
+// Never infer this layout from the text of an arbitrary API client's prompt.
+export const splitBucket = (name: string) =>
+  /^shared:gpt-6\.(?:3-astra|2-sol):v3-[a-f0-9]{24}:\d+$/.test(name)
+
+export function splitOrganisation(input: unknown[]): unknown[] {
+  const first = input[0] as {type?:string;role?:string;content?:unknown[]} | undefined
+  if (first?.type !== 'message' || first.role !== 'user' || Object.keys(first).length !== 3 ||
+      !Array.isArray(first.content) || first.content.length !== 1) return input
+  const block = first.content[0] as {type?:string;text?:string} | undefined
+  const text = block?.text
+  const open = '<system-reminder>\n', close = '\n</system-reminder>'
+  if (block?.type !== 'input_text' || Object.keys(block).length !== 2 ||
+      typeof text !== 'string' || !text.startsWith(open + 'Знания организации.') ||
+      !text.endsWith(close) || text.indexOf('</system-reminder>') !== text.length - close.length + 1 ||
+      text.indexOf('<system-reminder>',1) !== -1) return input
+  const at = text.indexOf('\n- **project:')
+  const org = text.indexOf('\n- **org:')
+  if (org < 0 || at <= org) return input
+  // Only message boundaries qualify for implicit reuse. Preserve both user
+  // roles, every rule and its order. Never elevate injected text to developer.
+  const part = (value:string) => ({...first,content:[{...block,text:value}]})
+  return [part(text.slice(0,at) + close),part(open + text.slice(at+1)),...input.slice(1)]
+}
+
+// DSH votes on order using recent inventories. Two equivalent inventories
+// arriving on different hosts can therefore differ only by a permutation.
+// Canonicalise plain, uniquely named functions only, preserving every schema.
+function orderedTools(tools: unknown[] | undefined) {
+  if (!tools?.length) return tools
+  const byName = new Map<string,unknown>()
+  for (const t of tools) {
+    const item = t as {type?:string;name?:string} | undefined
+    if (item?.type !== 'function' || typeof item.name !== 'string' || !item.name || byName.has(item.name)) return tools
+    byName.set(item.name,t)
+  }
+  return [...byName.keys()].sort((a,b)=>Number(a.startsWith('mcp__')) - Number(b.startsWith('mcp__'))
+    || (a<b ? -1 : a>b ? 1 : 0)).map(name=>byName.get(name))
+}
+
+export function splitFamily(account: string, body: ResponsesRequest) {
+  if (!/^gpt-6\.(?:3-astra|2-sol)$/.test(body.model) || splitOrganisation(body.input) === body.input) return
+  // On these models top-level instructions follow input. Different roles can
+  // reuse the initial messages, but a different tool schema or order cannot.
+  return 'v3-' + createHash('sha256').update(JSON.stringify([
+    account,body.model,orderedTools(body.tools),body.tool_choice,body.reasoning,
+  ])).digest('hex').slice(0,24)
+}
+
+export function layoutForBucket(body: ResponsesRequest, key: string): ResponsesRequest {
+  if (!splitBucket(key)) return {...body,prompt_cache_key:key}
+  return {...body,...(body.tools && {tools:orderedTools(body.tools)!}),
+    input:splitOrganisation(body.input),prompt_cache_key:key}
+}

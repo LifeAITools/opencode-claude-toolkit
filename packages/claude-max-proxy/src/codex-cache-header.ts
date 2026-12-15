@@ -82,7 +82,8 @@ export function commonFamily(account: string, tools: unknown[], instructions: st
   return 'v2-' + createHash('sha256').update(JSON.stringify([account,choice ?? null]))
     .update(t.subarray(0,4096)).update(i.subarray(0,1024)).digest('hex').slice(0,24)
 }
-export const commonBucket = (name:string) => /^shared:[^:]+:v2-[0-9a-f]{24}:[0-9]+$/.test(name)
+import { splitBucket } from './codex-dsh-layout.js'
+export const commonBucket = (name:string) => splitBucket(name) || /^shared:[^:]+:v2-[0-9a-f]{24}:[0-9]+$/.test(name)
 type Recent = { accountHash?: string; snapshot?: ByteRef; trunk?: string; at: number; name: string; head: ReturnType<typeof fingerprint> }
 
 // One sample per completed session. Only hashes and lengths leave the selector.
@@ -158,7 +159,9 @@ export class SharedNameLoad {
       const common = commonBucket(r.name)
       // No credit from metadata alone across toolsets. Require a verified
       // capture and the exact prefix bytes used to derive this family.
-      if (common && (!match || !match.sameKey || !match.sameChoice ||
+      const split = splitBucket(r.name)
+      if (split && (!match?.sameTools || !match.sameKey || !match.sameChoice || !match.sameReasoning)) continue
+      if (common && !split && (!match || !match.sameKey || !match.sameChoice ||
           (match.toolPrefixBytes ?? 0)<4096 || match.instructionPrefixBytes<1024)) continue
       if (!common && match && (!match.sameTools || !match.sameChoice)) continue
       const tools = common && match ? (match.sameTools ? Number.MAX_SAFE_INTEGER : match.toolPrefixBytes!) : 0
@@ -173,7 +176,10 @@ export class SharedNameLoad {
       }
       // Translated bytes take precedence. Break ties by direct reference, family, then recency.
       const affinity = lineage?.parent === id ? 2 : lineage && lineage.trunk === r.trunk ? 1 : 0
-      const inputPrefixBytes = match?.sameTools && match.sameInstructions ? match.inputPrefixBytes : undefined
+      const inputPrefixBytes = split ? match?.sharedMessageBytes :
+        match?.sameTools && match.sameInstructions ? match.inputPrefixBytes : undefined
+      // The instructions tail is outside the cacheable input on Astra/Sol.
+      if (split) length = 0
       if (audit) candidates.push({ ...(common && {toolPrefixBytes: match?.toolPrefixBytes, sameTools:match?.sameTools}), inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
         exact: (!common || match?.sameTools === true) && head.exact === r.head.exact, affinity, at: r.at })
       if (excluded) continue

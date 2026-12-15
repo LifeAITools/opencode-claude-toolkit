@@ -1,45 +1,47 @@
 /**
- * Стенд независимого счёта линий на входе (A) и сверки с отчётом прокси (B) и реестром (C) — 15.12.2026.
+ * Стенд независимого счёта линий на входе (A), отчёта отправителя (B) и квитанций приёмника (C) — 15.12.2026.
  *
  * 🔴 ЗАЧЕМ: перед переходом на «греем только по флагу реестра» надо доказать, что полноту линий МОЖНО проверить,
- * а не просто поверить отчёту. Договор: SynqTask bcfa4533/1c6c7fea, принят в bcfa4533/2149a0f9 (владелец реестра);
- * работа — 4ed17629, комментарий 8183b739. Требование договора дословно: «Показать, что контроль может заметить
- * линию, не дошедшую до реестра, а не сопоставляет отчёт с его копией».
+ * а не поверить отчёту. Договор: SynqTask bcfa4533/1c6c7fea, принят владельцем реестра в bcfa4533/2149a0f9; работа —
+ * 4ed17629. Модель C уточнена владельцем реестра в bcfa4533/336499d3: C — отдельная КВИТАНЦИЯ приёмника НА КАЖДЫЙ
+ * ОТЧЁТ ДО ОБЪЕДИНЕНИЯ, включая пустой; ключ (cutId, sourceId, author, reportId), где sourceId — заранее согласованный
+ * узел и вход, author — удостоверенный приёмником отправитель (не поле из тела).
  *
- * ТРИ СЧЁТА, ТРИ РАЗНЫЕ ТОЧКИ (договор §2):
+ * ТРИ СЧЁТА, ТРИ РАЗНЫЕ ТОЧКИ:
  *   A — независимый счёт на ВХОДЕ, до фильтров регистрации и `listPrefixLines`, НЕ из отправленного отчёта.
  *       Настоящие ходы отдельно от технического прогрева; отказы до отправки, незавершённые попытки, входы без
  *       номера сессии, без линии и без происхождения — отдельными числами. Повторный запрос одной линии — не дубль
  *       строки, а повторное обращение.
  *   B — фактические строки отчёта, КАК его формирует отправитель на той же границе: тот же фильтр держимых
  *       сессий, тот же `buildLines` (переиспользуется, а не переписывается).
- *   C — принятые и читаемые строки реестра по автору и cutId ДО объединения: кратности, повторы внутри автора,
- *       пересечения авторов, конфликт владельца или флага, возраст отчёта.
+ *   C — квитанции приёмника до объединения: время ИЗМЕРЕНИЯ отдельно от времени ПУБЛИКАЦИИ и ПРИЁМА, кратности
+ *       submitted/accepted/dropped с причинами, строки до объединения. Пустой отчёт подтверждается ТОЛЬКО явной
+ *       полной квитанцией `lines: []` с тремя нулями и подтверждённой чтением доступностью — не именем в списке.
+ *       Отдельно проверяется контроль ПОСЛЕ объединения (`mergedRows`).
  *
  * РАЗНОСТИ (§3): A−B (потеря до отчёта), B−C (доставка/приём), A−C (сквозная), C без A (вне счёта), повторы,
  * пересечения, конфликты. Процент — только при известном ненулевом знаменателе и только когда срез признан
  * известным; при неизвестном — `null`, а не 0 и не «100 из того, что видно».
  *
  * 🔴 ОБЯЗАТЕЛЬНЫЕ СВИДЕТЕЛЬСТВА (без них приёмки нет, и это `unknown`, а не «сойдёт»): согласованные до среза
- * границы окна, список обязанных отчитаться источников, предельный возраст отчёта, допуск часов и журнал фронта
- * по номерам попыток. Предельный возраст или журнал не названы — полнота не доказана. Согласованные параметры
- * принимаются только КОНЕЧНЫМИ и НЕОТРИЦАТЕЛЬНЫМИ: `NaN`, `Infinity` и минус — негодное свидетельство, а не «огромный
- * допуск». Возраст отчёта сверяется в миллисекундах, без округления: на границе 0 с лишний миллисекунд уже просрочка.
- * Отчёт «из будущего» дальше допуска часов — недостоверный возраст, а не нулевой.
+ * границы окна, список источников, предельный возраст отчёта, допуск часов, срок доставки и журнал фронта по
+ * номерам попыток. Согласованные параметры принимаются только КОНЕЧНЫМИ и НЕОТРИЦАТЕЛЬНЫМИ: `NaN`, `Infinity` и
+ * минус — негодное свидетельство, а не «огромный допуск». Возраст считается по времени ИЗМЕРЕНИЯ в миллисекундах,
+ * без округления: ровно в пределе свежо, на миллисекунд больше — просрочка; отчёт «из будущего» дальше допуска
+ * часов — недостоверный возраст, а не нулевой. Время приёма время измерения НЕ заменяет.
  *
- * 🔴 ПРОПУСК ИДЕНТИЧНОСТИ И ПРОИСХОЖДЕНИЯ — тоже `unknown`, а не «считать отдельно и идти дальше»: обращение без
- * номера сессии или без линии нельзя приписать паре, строку без источника нельзя сверять по пути (§1: «пропущенный
- * источник, разрыв … неопределённые часы → неизвестно, не ноль»). Строки, ушедшие в реестр разными путями или
- * пришедшие не тем путём, каким их видит вход, не дают приёмки: смешение путей и расхождение пути — блокирующие
- * доводы, даже когда сама пара на месте.
- *
- * Неизвестное (разный cutId, негодные границы времени, неотчитавшийся источник, неогласованный допуск часов,
- * устаревший или безвозрастный отчёт, расхождение с журналом фронта по номеру попытки) — `unknown`, а не ноль.
- * Тишина не списывает жизнь: линия убирается из ожидаемых только подтверждённым завершением, не отсутствием трафика.
+ * 🔴 ПРОПУСК ИДЕНТИЧНОСТИ И ПРОИСХОЖДЕНИЯ — тоже `unknown`: обращение без номера сессии или без линии нельзя
+ * приписать паре, квитанцию без пути нельзя сверять по пути. Смешение путей у входа и два входа одного автора
+ * проверяются по отдельности: два входа одного автора — не повод слить квитанции молча, а линия, пришедшая двумя
+ * путями, не даёт приёмки. Опоздавшая квитанция закрытый срез не переписывает: она отделяется ДО всех проверок и
+ * идёт только в учёт опозданий — её собственные конфликт, просрочка и нарушение срока доставки вердикт, кратности и
+ * подтверждения закрытого среза не меняют. Идентичный повтор возраст не обновляет и строки не умножает; противоречивый
+ * повтор (тот же ключ, другое содержимое) блокирует приёмку — пока срез не закрыт. Ключ квитанции кодируется
+ * однозначным кортежем, а пустой компонент ключа (в том числе пустой reportId) ключом не является.
  *
  * 🔴 ГРАНИЦА: это стенд на ИСКУССТВЕННЫХ данных в памяти. Ни сети, ни файлов, ни часов, ни вызовов поставщика,
- * ни прогрева, ни правки политики: время, данные и ключ сверки приходят параметрами. Рабочая интеграция —
- * отдельная задача; здесь её нет намеренно.
+ * ни прогрева, ни правки политики, ни рабочего приёмника: время, данные и ключ сверки приходят параметрами.
+ * Рабочая интеграция, приём C в SynqTask и переход — отдельные задачи; здесь их нет намеренно.
  */
 import { createHmac } from 'node:crypto'
 import { buildLines, type HeldLine, type LineRow } from './proxy-lines-report.js'
@@ -104,7 +106,7 @@ export interface EntryAccounting {
   outsideWindow: number
   sources: string[]
   attempts: string[]
-  /** Путь каждой линии: источник передаётся отдельно, чтобы сверять по пути, а не только по метке (§3). */
+  /** Путь каждой линии: источник передаётся отдельно, чтобы видеть смешение путей, а не только метку. */
   labelSources: Record<string, string[]>
   /** Метки, пришедшие разными путями: считать их одной линией молча нельзя. */
   pathMixed: string[]
@@ -162,7 +164,7 @@ export interface ReportForming {
   /** Сколько строк в отчёте: отдельное число, чтобы его не путали с самим списком. */
   rowCount: number
   labels: string[]
-  /** Линия живого держимого счёта отброшена фильтром «сессия не держится» — это и есть потеря до отчёта. */
+  /** Линия держимого счёта отброшена фильтром «сессия не держится» — это и есть потеря до отчёта. */
   droppedUnheld: number
   /** Ключ без разделителя: `buildLines` его отбрасывает сам, считаем до вызова. */
   droppedMalformed: number
@@ -198,7 +200,209 @@ export function formReport(lines: HeldLine[], opts: {
   }
 }
 
-// ─── C: принятые строки реестра (искусственный вход стенда) ──────────
+// ─── C: квитанции приёмника ДО объединения (искусственный вход стенда) ─
+
+/** Строка отчёта как её отдал отправитель: до объединения. */
+export interface ReceiptLine { sessionId: string; lineage: string }
+
+/**
+ * Квитанция приёмника на один отчёт. Ключ — (cutId, sourceId, author, reportId):
+ * sourceId — заранее согласованный узел и вход; author — удостоверенный приёмником отправитель
+ * (не поле из тела — поле `claimedAuthor` только сверяется с ним).
+ */
+export interface Receipt {
+  cutId: string
+  sourceId: string
+  reportId: string
+  author: string
+  /** Как назвался отправитель в теле. Не подменяет author: расхождение — пропуск удостоверения. */
+  claimedAuthor: string
+  /** Время ИЗМЕРЕНИЯ отправителя, мс Unix. Возраст считается по нему, а не по приёму. */
+  measuredAt: number
+  /** Время ПУБЛИКАЦИИ отправителем, мс Unix. */
+  publishedAt: number
+  /** Время ПЕРВОГО получения приёмником, мс Unix. Повтор его не обновляет. */
+  receivedAt: number
+  /** Доступность строк подтверждена чтением на приёмнике. */
+  readable: boolean
+  /** Полнота отчёта: false — отчёт явно неполный. */
+  complete: boolean
+  /** Кратности до объединения: сколько строк отдано, принято, отброшено и почему. */
+  submitted: number
+  accepted: number
+  dropped: number
+  dropReasons: string[]
+  /** Строки отчёта. Пустой список допустим только у явной полной квитанции с нулевыми кратностями. */
+  lines: ReceiptLine[]
+}
+
+/** Согласованные до среза пределы. `null` — свидетельство не согласовано, проверка не выдумывается. */
+export interface ReceiptLimits {
+  clockSkewSec: number | null
+  maxReportAgeSec: number | null
+  deliveryDeadlineSec: number | null
+  /** Момент закрытия среза: квитанции позже него срез не переписывают. */
+  cutClosedAt?: number
+}
+
+export interface ReceiptFinding { code: string; receipt: string }
+
+export interface ReceiptsReading {
+  cutId: string
+  receipts: number
+  /** Ключи sourceId|author|reportId, принятые в счёт (без опоздавших и отбракованных). */
+  keys: string[]
+  sources: string[]
+  authors: string[]
+  /** Авторы, у которых больше одного входа: проверять каждый вход по отдельности. */
+  authorMultiEntry: string[]
+  /** Строки принятых квитанций до объединения. */
+  labels: string[]
+  rowsSubmitted: number
+  rowsAccepted: number
+  rowsDropped: number
+  dropReasons: Record<string, number>
+  /** Ключи явных полных пустых квитанций: этим подтверждается источник, а не именем в списке. */
+  emptyConfirmed: string[]
+  /** Источники, подтверждённые в срок: явной пустой квитанцией или принятыми строками. */
+  confirmedSources: string[]
+  duplicatesIdentical: number
+  /** Ключи с противоречивым повтором: тот же ключ, другое содержимое. */
+  conflicts: string[]
+  /** Ключи квитанций, полученных после закрытия среза: срез ими не переписывается. */
+  late: string[]
+  findings: ReceiptFinding[]
+}
+
+/**
+ * Ключ квитанции: (cutId, sourceId, author, reportId). Кодировка однозначная (JSON-кортеж): разделитель внутри
+ * поля не склеивает разные кортежи в один.
+ */
+const receiptKey = (r: Receipt): string =>
+  JSON.stringify([r.cutId.trim(), r.sourceId.trim(), r.author.trim(), r.reportId.trim()])
+
+/** Все компоненты ключа названы: пустой компонент ключом не является и источник не подтверждает. */
+const keyNamed = (r: Receipt): boolean =>
+  [r.cutId, r.sourceId, r.author, r.reportId].every((p) => typeof p === 'string' && p.trim().length > 0)
+
+/** Подпись содержимого квитанции без времени приёма: по ней видно, повтор это или противоречие. */
+const receiptSignature = (r: Receipt): string => JSON.stringify([
+  r.cutId, r.sourceId.trim(), r.author.trim(), r.reportId.trim(), r.claimedAuthor.trim(),
+  r.measuredAt, r.publishedAt, r.readable, r.complete, r.submitted, r.accepted, r.dropped,
+  r.dropReasons, r.lines.map((l) => [l.sessionId, l.lineage]),
+])
+
+export function readReceipts(
+  receipts: Receipt[], cut: Cut, labelOf: LabelOf, limits: ReceiptLimits,
+): ReceiptsReading {
+  // Опоздавшие отделяются ПЕРВЫМИ: они идут только в учёт опозданий и не меняют ни вердикт, ни кратности,
+  // ни подтверждения, ни конфликты уже закрытого среза — в том числе своим собственным содержимым.
+  const timely: Receipt[] = []
+  const lateKeys: string[] = []
+  for (const r of receipts) {
+    if (limits.cutClosedAt !== undefined && Number.isInteger(r.receivedAt) && r.receivedAt > limits.cutClosedAt) {
+      lateKeys.push(receiptKey(r))
+      continue
+    }
+    timely.push(r)
+  }
+  const groups = new Map<string, Receipt[]>()
+  for (const r of timely) {
+    const k = receiptKey(r)
+    const g = groups.get(k) ?? []
+    g.push(r)
+    groups.set(k, g)
+  }
+  const out: ReceiptsReading = {
+    cutId: cut.cutId, receipts: receipts.length, keys: [], sources: [], authors: [], authorMultiEntry: [],
+    labels: [], rowsSubmitted: 0, rowsAccepted: 0, rowsDropped: 0, dropReasons: {}, emptyConfirmed: [],
+    confirmedSources: [], duplicatesIdentical: 0, conflicts: [], late: [], findings: [],
+  }
+  const labels = new Set<string>()
+  const sources = new Set<string>()
+  const authors = new Set<string>()
+  const confirmedSources = new Set<string>()
+  const sourcesByAuthor = new Map<string, Set<string>>()
+  const keyOrder: string[] = []
+
+  const finding = (code: string, key: string) => out.findings.push({ code, receipt: key })
+
+  for (const [key, group] of groups) {
+    // Идентичный повтор не обновляет ни возраст, ни строки; противоречивый — блокирует приёмку.
+    let r = group[0]
+    if (group.length > 1) {
+      if (new Set(group.map(receiptSignature)).size > 1) {
+        out.conflicts.push(key)
+        finding('receipt-conflict', key)
+        continue
+      }
+      out.duplicatesIdentical += group.length - 1
+      r = { ...group[0], receivedAt: Math.min(...group.map((x) => x.receivedAt)) }
+    }
+
+    const sourceId = r.sourceId.trim()
+    const author = r.author.trim()
+    // Пустой компонент ключа (в том числе пустой reportId) источник не подтверждает: это не ключ, а дыра.
+    if (!keyNamed(r)) { finding('receipt-key-invalid', key); continue }
+    if (r.cutId.trim() !== cut.cutId) { finding('cut-mismatch', key); continue }
+
+    out.rowsSubmitted += Number.isFinite(r.submitted) ? r.submitted : 0
+    out.rowsAccepted += Number.isFinite(r.accepted) ? r.accepted : 0
+    out.rowsDropped += Number.isFinite(r.dropped) ? r.dropped : 0
+    for (const reason of r.dropReasons) out.dropReasons[reason] = (out.dropReasons[reason] ?? 0) + 1
+
+    // Времена — целые миллисекунды Unix; измерение раньше публикации, публикация раньше приёма.
+    if (!Number.isInteger(r.measuredAt) || !Number.isInteger(r.publishedAt) || !Number.isInteger(r.receivedAt)) {
+      finding('receipt-time-invalid', key); continue
+    }
+    if (r.measuredAt > r.publishedAt || r.publishedAt > r.receivedAt) { finding('receipt-time-order', key); continue }
+    if (!author || r.claimedAuthor.trim() !== author) { finding('author-unauthenticated', key); continue }
+    if (!r.readable) { finding('receipt-unreadable', key); continue }
+    if (!r.complete) { finding('report-incomplete', key); continue }
+    if (!Number.isInteger(r.submitted) || !Number.isInteger(r.accepted) || !Number.isInteger(r.dropped)
+      || r.submitted < 0 || r.accepted < 0 || r.dropped < 0
+      || r.accepted + r.dropped !== r.submitted || r.lines.length !== r.submitted) {
+      finding('receipt-counts-inconsistent', key); continue
+    }
+    if (r.dropped > 0) { finding('rows-dropped', key); continue }
+
+    // Возраст — по времени ИЗМЕРЕНИЯ, в миллисекундах, без округления и обрезки: будущее видно как минус.
+    if (limits.maxReportAgeSec !== null && cut.t1 - r.measuredAt > limits.maxReportAgeSec * 1000) {
+      finding('stale-report', key); continue
+    }
+    if (limits.clockSkewSec !== null && r.measuredAt > cut.t1 + limits.clockSkewSec * 1000) {
+      finding('report-time-future', key); continue
+    }
+    if (limits.deliveryDeadlineSec !== null && r.receivedAt - r.publishedAt > limits.deliveryDeadlineSec * 1000) {
+      finding('delivery-late', key); continue
+    }
+
+    keyOrder.push(key)
+    sources.add(sourceId)
+    authors.add(author)
+    confirmedSources.add(sourceId)
+    const sba = sourcesByAuthor.get(author) ?? new Set<string>()
+    sba.add(sourceId)
+    sourcesByAuthor.set(author, sba)
+    if (r.submitted === 0) {
+      out.emptyConfirmed.push(key)
+    } else {
+      for (const line of r.lines) labels.add(labelOf(line.sessionId, line.lineage))
+    }
+  }
+
+  out.keys = keyOrder.sort()
+  out.sources = [...sources].sort()
+  out.authors = [...authors].sort()
+  out.authorMultiEntry = [...sourcesByAuthor.entries()].filter(([, s]) => s.size > 1).map(([a]) => a).sort()
+  out.labels = [...labels].sort()
+  out.confirmedSources = [...confirmedSources].sort()
+  out.conflicts = out.conflicts.sort()
+  out.late = lateKeys.sort()
+  return out
+}
+
+// ─── Контроль ПОСЛЕ объединения (отдельно от квитанций) ──────────────
 
 export interface RegistryRow {
   author: string
@@ -208,9 +412,8 @@ export interface RegistryRow {
   source?: string | null
   owner?: string | null
   warm?: 'on' | 'off' | 'auto' | null
-  /** Кратность строки в отчёте автора: 2 значит, что строка записана дважды. */
+  /** Кратность строки после объединения: 2 значит, что строка записана дважды. */
   multiplicity?: number
-  reportedAt?: number
 }
 
 export interface RegistryReading {
@@ -227,17 +430,10 @@ export interface RegistryReading {
   authorIntersections: string[]
   /** Метки с расходящимся владельцем или флагом: выбирать строку произвольно нельзя. */
   conflicts: string[]
-  /** Самый старый отчёт: возраст по минимальному reportedAt на границе t1. */
-  oldestReportAgeSec: number | null
-  /** То же в миллисекундах и БЕЗ обрезки снизу: отрицательное значение — отчёт «из будущего», и это видно. */
-  oldestReportAgeMs: number | null
-  rowsWithoutAge: number
   rowsWithoutOwner: number
   rowsWithoutDecision: number
-  /** Строки без пути: сверять их по пути нечем — это пропуск происхождения, а не «просто нет поля». */
+  /** Строки без пути: сверять их по пути нечем — пропуск происхождения, а не «просто нет поля». */
   rowsWithoutSource: number
-  /** Путь каждой линии по данным реестра: для сверки «та ли линия тем ли путём». */
-  labelSources: Record<string, string[]>
 }
 
 export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): RegistryReading {
@@ -249,10 +445,7 @@ export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): R
   const labelAuthors = new Map<string, Set<string>>()
   const labelOwner = new Map<string, string>()
   const labelWarm = new Map<string, string>()
-  const labelSources = new Map<string, Set<string>>()
   const conflicts = new Set<string>()
-  let oldest: number | null = null
-  let rowsWithoutAge = 0
   let rowsWithoutOwner = 0
   let rowsWithoutDecision = 0
   let rowsWithoutSource = 0
@@ -262,12 +455,7 @@ export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): R
     authors.add(r.author)
     cutIds.add(r.cutId)
     const src = r.source?.trim() ?? ''
-    if (src) {
-      sources.add(src)
-      const ls = labelSources.get(label) ?? new Set<string>()
-      ls.add(src)
-      labelSources.set(label, ls)
-    } else rowsWithoutSource++
+    if (src) sources.add(src); else rowsWithoutSource++
     const copies = Math.max(1, Math.trunc(r.multiplicity ?? 1))
     const key = `${r.author}\n${label}`
     byAuthor.set(key, (byAuthor.get(key) ?? 0) + copies)
@@ -285,9 +473,6 @@ export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): R
       if (prev === undefined) labelWarm.set(label, r.warm)
       else if (prev !== r.warm) conflicts.add(label)
     } else rowsWithoutDecision++
-    if (typeof r.reportedAt === 'number' && Number.isFinite(r.reportedAt)) {
-      oldest = oldest === null ? r.reportedAt : Math.min(oldest, r.reportedAt)
-    } else rowsWithoutAge++
   }
   const byAuthorOut: Record<string, number> = {}
   let repeatsWithinAuthor = 0
@@ -309,14 +494,9 @@ export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): R
     repeatsWithinAuthorByAuthor: byAuthorOut,
     authorIntersections,
     conflicts: [...conflicts].sort(),
-    oldestReportAgeSec: oldest === null ? null : Math.max(0, Math.round((cut.t1 - oldest) / 1000)),
-    // Без Math.max: отчёт «из будущего» должен остаться отрицательным, иначе его не отличить от свежего.
-    oldestReportAgeMs: oldest === null ? null : cut.t1 - oldest,
-    rowsWithoutAge,
     rowsWithoutOwner,
     rowsWithoutDecision,
     rowsWithoutSource,
-    labelSources: Object.fromEntries([...labelSources.entries()].map(([l, s]) => [l, [...s].sort()])),
   }
 }
 
@@ -325,20 +505,25 @@ export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): R
 export interface StandDiff {
   /** A−B: линия была на входе, до отчёта не дошла. */
   aMinusB: string[]
-  /** B−C: отчёт сформирован, в реестр не дошёл. */
+  /** B−C: отчёт сформирован, в квитанциях не подтверждён. */
   bMinusC: string[]
   /** A−C: сквозная потеря. */
   aMinusC: string[]
   /** C без A: строки, которых счёт не видал (вне окна, тишина, чужой источник). */
   cBeyondA: string[]
-  /** Линии, чья единственная активность — технический прогрев, а в отчёте/реестре они есть. */
+  /** Линии, чья единственная активность — технический прогрев, а в квитанциях они есть. */
   technicalOnlyInReport: string[]
-  /** Одна и та же линия пришла из нескольких путей: считать её одной молча нельзя (§3). */
+  /** Одна и та же линия пришла из нескольких путей у входа: считать её одной молча нельзя. */
   pathMixed: string[]
-  /** Путь линии у входа и в реестре разный: пара на месте, а происхождение расходится. */
-  pathMismatch: string[]
+  /** Авторы с двумя входами: каждый вход проверяется по отдельности. */
+  authorMultiEntry: string[]
+  /** Ключи квитанций с противоречивым повтором. */
+  receiptConflicts: string[]
+  /** Метки, где объединённые строки расходятся с принятыми квитанциями. */
+  mergeMismatch: string[]
+  /** Конфликт владельца или флага в объединённых строках. */
+  mergedConflicts: string[]
   authorIntersections: string[]
-  conflicts: string[]
 }
 
 export type StandVerdict =
@@ -359,30 +544,26 @@ export interface StandInput {
   lines: HeldLine[]
   heldSessions: ReadonlySet<string>
   cacheTtlSec: number
-  registry: RegistryRow[]
-  /** Кто обязан отчитаться до среза: список согласуется ДО, иначе пустой срез ничего не подтверждает. */
-  expectedAuthors: string[]
-  /**
-   * Авторы, которые отчитались ПУСТЫМ отчётом: у них нет ни одной строки, и по строкам их не видно.
-   * Пустой срез подтверждается этим полем, а не отсутствием строк.
-   */
-  reportedAuthors?: string[]
+  /** Квитанции приёмника до объединения: по одной на отчёт, включая пустой. */
+  receipts: Receipt[]
+  /** Заранее согласованные источники (узел и вход): каждый обязан подтвердиться в срок. */
+  expectedSources: string[]
+  /** Контроль ПОСЛЕ объединения: те же строки, как их читает реестр. Не задан — контроля не было. */
+  mergedRows?: RegistryRow[]
   /** Метки живых линий на T0 (уже под тем же ключом). Без них — только покрытие наблюдавшегося трафика. */
   initialRemainder?: string[]
   /** Подтверждённые завершения: единственное, что убирает линию из ожидаемых. Тишина — не основание. */
   confirmedEnded?: string[]
-  /** Допуск часов, согласованный до среза: конечное неотрицательное число. Не задан или негодный — числа неизвестны. */
+  /** Допуск часов: конечное неотрицательное число. Не задан или негодный — числа неизвестны. */
   clockSkewSec?: number
-  /**
-   * Предельный возраст отчёта — обязательное свидетельство, согласуемое до среза: конечное неотрицательное число.
-   * Не задан — возраст не с чем сверять, значит полнота не доказана (`unknown`), а не «возраст не проверяем».
-   */
+  /** Предельный возраст отчёта: конечное неотрицательное число. Не задан — возраст не с чем сверять. */
   maxReportAgeSec?: number
-  /**
-   * Номера попыток из журнала фронта — обязательное свидетельство: по договору §2 счёт входов сверяется с ним.
-   * Не задан — счёт не доказан (`unknown`), даже если все пары на месте.
-   */
+  /** Срок доставки: конечное неотрицательное число. Не задан — срок не с чем сверять. */
+  deliveryDeadlineSec?: number
+  /** Номера попыток из журнала фронта — обязательное свидетельство (договор §2). */
   frontJournalAttempts?: string[]
+  /** Момент закрытия среза: опоздавшие квитанции закрытый срез не переписывают. */
+  cutClosedAt?: number
 }
 
 export interface StandReport {
@@ -392,15 +573,16 @@ export interface StandReport {
   unknownReasons: string[]
   a: EntryAccounting
   b: ReportForming
-  c: RegistryReading
+  c: ReceiptsReading
+  merged?: RegistryReading
   /** Ожидаемые на t1 метки: остаток на T0 плюс появившиеся минус подтверждённые завершения. */
   expected: string[]
   diff: StandDiff
   /**
-   * Доля ожидаемых меток, дошедших до реестра. Считается только когда срез признан известным (`known`);
+   * Доля ожидаемых меток, дошедших до квитанций. Считается только когда срез признан известным (`known`);
    * при неизвестном — `null`, даже если часть строк видна: число читалось бы как «покрыто столько-то».
    * Считается по меткам и отвечает только на вопрос «сколько линий дошло», а не на вопрос приёмки:
-   * блокирующие доводы (пути, конфликты) число не отменяют, но `acceptance` остаётся `blocked`.
+   * блокирующие доводы (пути, объединение) число не отменяют, но `acceptance` остаётся `blocked`.
    */
   coveredPercent: number | null
   verdict: StandVerdict
@@ -416,6 +598,9 @@ export function coveredPercent(expected: string[], present: ReadonlySet<string>)
   return Math.round((1000 * n) / expected.length) / 10
 }
 
+const finiteNonNegative = (v: number | undefined): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0
+
 export function runStand(input: StandInput): StandReport {
   const cut = input.cut
   const labelOf: LabelOf = (s, l) => pairLabel(cut.cutId, s, l, input.labelKey)
@@ -423,7 +608,21 @@ export function runStand(input: StandInput): StandReport {
   const b = formReport(input.lines, {
     cutId: cut.cutId, heldSessions: input.heldSessions, nowMs: cut.t1, cacheTtlSec: input.cacheTtlSec, labelOf,
   })
-  const c = readRegistry(input.registry, cut, labelOf)
+
+  // Согласованные числа принимаются только конечными и неотрицательными: NaN/Infinity/минус — негодное свидетельство.
+  const clock = input.clockSkewSec
+  const age = input.maxReportAgeSec
+  const delivery = input.deliveryDeadlineSec
+  const clockSkewSec = finiteNonNegative(clock) ? clock : null
+  const maxReportAgeSec = finiteNonNegative(age) ? age : null
+  const deliveryDeadlineSec = finiteNonNegative(delivery) ? delivery : null
+  const c = readReceipts(input.receipts, cut, labelOf, {
+    clockSkewSec,
+    maxReportAgeSec,
+    deliveryDeadlineSec,
+    cutClosedAt: input.cutClosedAt,
+  })
+  const merged = input.mergedRows === undefined ? undefined : readRegistry(input.mergedRows, cut, labelOf)
 
   const scope: StandReport['scope'] = input.initialRemainder ? 'active-lines' : 'observed-traffic'
   const ended = new Set((input.confirmedEnded ?? []).map((l) => l.trim()).filter(Boolean))
@@ -436,12 +635,11 @@ export function runStand(input: StandInput): StandReport {
   const bSet = new Set(b.labels)
   const cSet = new Set(c.labels)
   const technical = new Set(a.technicalOnly)
-  const pathMismatch = expected.filter((l) => {
-    const as = a.labelSources[l]
-    const cs = c.labelSources[l]
-    if (!as || !cs) return false
-    return as.length !== cs.length || as.some((x) => !cs.includes(x))
-  })
+  const mergedSet = new Set(merged?.labels ?? [])
+  const mergeMismatch = merged === undefined ? [] : [...new Set([
+    ...merged.labels.filter((l) => !cSet.has(l)),
+    ...c.labels.filter((l) => !mergedSet.has(l)),
+  ])].sort()
   const diff: StandDiff = {
     aMinusB: expected.filter((l) => !bSet.has(l)),
     bMinusC: b.labels.filter((l) => !cSet.has(l)),
@@ -450,43 +648,39 @@ export function runStand(input: StandInput): StandReport {
     // Подмена — когда прогрев ЕДИНСТВЕННОЕ основание видеть линию; линия из остатка на T0 оправдана остатком, не прогревом.
     technicalOnlyInReport: c.labels.filter((l) => technical.has(l) && !expectedSet.has(l)),
     pathMixed: a.pathMixed,
-    pathMismatch,
-    authorIntersections: c.authorIntersections,
-    conflicts: c.conflicts,
+    authorMultiEntry: c.authorMultiEntry,
+    receiptConflicts: c.conflicts,
+    mergeMismatch,
+    mergedConflicts: merged?.conflicts ?? [],
+    authorIntersections: merged?.authorIntersections ?? [],
   }
 
   const unknownReasons: string[] = []
-  if (!Number.isFinite(cut.t0) || !Number.isFinite(cut.t1) || cut.t0 >= cut.t1) unknownReasons.push('cut-bounds')
-  if (c.cutIds.some((id) => id !== cut.cutId)) unknownReasons.push('cut-mismatch')
-  const reported = new Set([...c.authors, ...(input.reportedAuthors ?? [])])
-  if (input.expectedAuthors.length === 0) unknownReasons.push('sources-unagreed')
-  else if (input.expectedAuthors.some((x) => !reported.has(x))) unknownReasons.push('source-missing')
-  // Согласованные числа принимаются только конечными и неотрицательными: NaN/Infinity/минус — негодное свидетельство.
-  const clock = input.clockSkewSec
-  const clockOk = typeof clock === 'number' && Number.isFinite(clock) && clock >= 0
-  if (clock === undefined) unknownReasons.push('clock-undefined')
-  else if (!clockOk) unknownReasons.push('clock-invalid')
-  if (a.unknownClock > 0) unknownReasons.push('entry-clock-undefined')
-  if (!input.frontJournalAttempts) unknownReasons.push('attempts-unverified')
+  const addReason = (code: string) => { if (!unknownReasons.includes(code)) unknownReasons.push(code) }
+  if (!Number.isFinite(cut.t0) || !Number.isFinite(cut.t1) || cut.t0 >= cut.t1) addReason('cut-bounds')
+  if (input.clockSkewSec === undefined) addReason('clock-undefined')
+  else if (clockSkewSec === null) addReason('clock-invalid')
+  if (input.maxReportAgeSec === undefined) addReason('report-age-not-agreed')
+  else if (maxReportAgeSec === null) addReason('report-age-invalid')
+  if (input.deliveryDeadlineSec === undefined) addReason('delivery-deadline-not-agreed')
+  else if (deliveryDeadlineSec === null) addReason('delivery-deadline-invalid')
+  if (a.unknownClock > 0) addReason('entry-clock-undefined')
+  if (!input.frontJournalAttempts) addReason('attempts-unverified')
   else {
     const journal = new Set(input.frontJournalAttempts)
     const seen = new Set(a.attempts)
-    if (journal.size !== seen.size || [...journal].some((x) => !seen.has(x))) unknownReasons.push('attempt-mismatch')
+    if (journal.size !== seen.size || [...journal].some((x) => !seen.has(x))) addReason('attempt-mismatch')
   }
-  const ageLimit = input.maxReportAgeSec
-  const ageLimitOk = typeof ageLimit === 'number' && Number.isFinite(ageLimit) && ageLimit >= 0
-  if (ageLimit === undefined) unknownReasons.push('report-age-not-agreed')
-  else if (!ageLimitOk) unknownReasons.push('report-age-invalid')
-  else if (c.rowsWithoutAge > 0) unknownReasons.push('report-age-unknown')
-  else if (c.oldestReportAgeMs !== null) {
-    // Граница возраста — миллисекунды: ровно в пределе ещё свежо, на миллисекунд больше — просрочка.
-    if (clockOk && c.oldestReportAgeMs < -(clock * 1000)) unknownReasons.push('report-time-future')
-    else if (c.oldestReportAgeMs > ageLimit * 1000) unknownReasons.push('stale-report')
-  }
+  // Каждая находка приёмника — отдельный довод «неизвестно», а не «мелочь, пропустим».
+  for (const f of c.findings) addReason(f.code)
+  if (c.conflicts.length) addReason('receipt-conflict')
+  if (input.expectedSources.length === 0) addReason('sources-unagreed')
+  else if (input.expectedSources.some((s) => !c.confirmedSources.includes(s.trim()))) addReason('source-unconfirmed')
   // Пропуск идентичности: обращение без номера сессии или без линии нельзя приписать паре — полнота неизвестна.
-  if (a.missingSession > 0 || a.missingLineage > 0) unknownReasons.push('identity-gap')
+  if (a.missingSession > 0 || a.missingLineage > 0) addReason('identity-gap')
   // Пропуск происхождения: линию не сверять по пути — §1 прямо называет это неизвестностью, а не нулём.
-  if (a.missingSource > 0 || c.rowsWithoutSource > 0) unknownReasons.push('provenance-gap')
+  if (a.missingSource > 0) addReason('provenance-gap')
+  if (merged !== undefined && merged.cutIds.some((id) => id !== cut.cutId)) addReason('cut-mismatch')
   const known = unknownReasons.length === 0
 
   let verdict: StandVerdict
@@ -494,7 +688,8 @@ export function runStand(input: StandInput): StandReport {
   else if (expected.length === 0) verdict = b.rowCount === 0 && c.labels.length === 0 ? 'empty-confirmed' : 'insufficient-scope'
   else if (diff.aMinusB.length) verdict = 'gap-before-report'
   else if (diff.bMinusC.length || diff.aMinusC.length) verdict = 'gap-in-delivery'
-  else if ((scope === 'active-lines' && diff.cBeyondA.length) || diff.authorIntersections.length || diff.conflicts.length) verdict = 'unexplained'
+  else if ((scope === 'active-lines' && diff.cBeyondA.length) || diff.mergeMismatch.length
+    || diff.mergedConflicts.length || diff.authorIntersections.length) verdict = 'unexplained'
   else verdict = 'complete'
 
   const blockers: string[] = []
@@ -507,10 +702,15 @@ export function runStand(input: StandInput): StandReport {
   if (scope === 'observed-traffic') blockers.push('no-initial-remainder')
   if (diff.technicalOnlyInReport.length) blockers.push('technical-substitution')
   if (diff.pathMixed.length) blockers.push('path-mixed')
-  if (diff.pathMismatch.length) blockers.push('path-mismatch')
-  if (diff.authorIntersections.length) blockers.push('author-intersection')
-  if (diff.conflicts.length) blockers.push('owner-or-flag-conflict')
-  if (c.rowsWithoutOwner > 0 || c.rowsWithoutDecision > 0) blockers.push('owner-or-decision-missing')
+  if (merged === undefined) blockers.push('merged-view-missing')
+  else {
+    if (diff.mergeMismatch.length) blockers.push('merge-mismatch')
+    if (merged.rows > merged.labels.length) blockers.push('merge-duplicates')
+    if (merged.rowsWithoutOwner > 0 || merged.rowsWithoutDecision > 0) blockers.push('owner-or-decision-missing')
+    if (merged.rowsWithoutSource > 0) blockers.push('merge-provenance-gap')
+    if (diff.mergedConflicts.length) blockers.push('owner-or-flag-conflict')
+    if (diff.authorIntersections.length) blockers.push('author-intersection')
+  }
 
   return {
     cut,
@@ -520,6 +720,7 @@ export function runStand(input: StandInput): StandReport {
     a,
     b,
     c,
+    merged,
     expected,
     diff,
     // Неизвестная полнота не сопровождается числом: число здесь читалось бы как «покрыто столько-то».

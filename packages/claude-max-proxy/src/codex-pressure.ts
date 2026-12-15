@@ -44,3 +44,17 @@ export function startupDemand(starts:Start[],now:number,family:string,cohort:str
   const expected=sample.length>=5?Math.min(cap,sample[Math.floor(sample.length/2)]!):Math.ceil(cap*0.75)
   return {expected,samples:sample.length,scope:sample.length<5?'prior':local.length>=5?'instructions':'family'}
 }
+
+// Completed, active UTC minutes only. This is the minimum width under
+// perfect balancing. Birth pins can make the actual width larger.
+export function capacityDemand(times: number[], now:number, cap:number, since:number){
+  const minutes=new Map<number,number>()
+  for(const t of times){
+    const minute=Math.floor(t/60000)
+    if(minute<Math.ceil(since/60000) || minute>=Math.floor(now/60000))continue
+    minutes.set(minute,(minutes.get(minute)??0)+1)
+  }
+  const counts=[...minutes.values()].sort((a,b)=>a-b)
+  const slots=(q:number)=>Math.ceil((counts[Math.ceil(counts.length*q)-1]??0)/Math.max(1,cap))
+  return {activeMinutes:counts.length,p50Slots:slots(.5),p90Slots:slots(.9),peakSlots:slots(1),peakRpm:counts.at(-1)??0}
+}

@@ -39,7 +39,7 @@ import { consumeConsent, loadKeepaliveConfig } from '@life-ai-tools/claude-code-
 import { assessCodexInput, COLD_LIMIT, recentCodexTurns } from '../codex-cold-guard.js'
 import { appendCodexUsage, roleFromInstructions, type CodexUsageRow } from '../codex-usage-ledger.js'
 import { forecastBirth, reconcile, compareLive } from '../codex-forecast'
-import { layoutForBucket, splitFamily } from '../codex-dsh-layout.js'
+import { layoutForBucket, splitFamily, splitBucket } from '../codex-dsh-layout.js'
 import { commonBucket, commonFamily, chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
 import { isCodexEffort, resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
@@ -329,6 +329,7 @@ export interface CodexDoorConfig {
   codexSharedSessionPercent?: number
   /** Число вёдер общего имени на модель и набор инструментов (1 — одно ведро); предел поставщика ~15 запросов в минуту на имя. */
   codexSharedBuckets?: number
+  codexSharedBucketMax?: number
   /** Сколько запросов в минуту на ведро считается «полным» (предел поставщика ~15 на имя; запас на рост уже выданных сессий). */
   codexSharedBucketRpmCap?: number
   goRewriteGuardMarker: string
@@ -484,6 +485,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     } catch { emit({ level: 'warn', kind: EVENT.CODEX_ERROR, msg: 'failed to persist bucket history' }) }
   }
   const buckets = cfg.codexSharedBuckets ?? 1
+  const ceiling = Math.max(buckets, cfg.codexSharedBucketMax ?? 0)
   const cap = cfg.codexSharedBucketRpmCap ?? 10
   const headHashes = {
     toolsHash: shortHash(JSON.stringify((translation.body as any).tools ?? [])),
@@ -522,13 +524,13 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       bornAfterEnable: !knownBefore && !previous && isFirstTurn(body), approxTokens: approxTokens(body),
       toolsHash: family ?? headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
       pickBucket: (prefix) => {
-        const approved = deps.decisions?.armedBucket(sessionId, prefix, buckets)
+        const approved = deps.decisions?.armedBucket(sessionId, prefix, splitBucket(prefix + ":0") ? ceiling : buckets)
         return load.pickBucket(prefix, buckets, cap, instructions, lineage, view => { placement = view },
           (ref,name) => {
             const v = variant(name)
             return matchCapture(ref, v.raw, v.body, deps.activeBytes)
           },
-          createHash('sha256').update(auth.accountId!).digest('hex'), approved)
+          createHash('sha256').update(auth.accountId!).digest('hex'), approved, ceiling)
       },
     })
     return choice
@@ -832,6 +834,7 @@ export function createCodexDoorModule(): ProxyModule {
         codexMaxConcurrent: cfg.codexMaxConcurrent,
         codexSharedSessionPercent: cfg.codexSharedSessionPercent,
         codexSharedBuckets: cfg.codexSharedBuckets,
+        codexSharedBucketMax: cfg.codexSharedBucketMax,
         codexSharedBucketRpmCap: cfg.codexSharedBucketRpmCap,
         goRewriteGuardMarker: cfg.goRewriteGuardMarker,
       },

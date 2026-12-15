@@ -262,11 +262,11 @@ Environment=OD_QUEUE_MAX_WAIT_MS=90000
 # All eligible new Codex sessions use shared placement. Existing arms and headers
 # stay pinned. Set to 0 and redeploy to stop new admissions without moving live sessions.
 Environment=CODEX_SHARED_SESSION_PERCENT=100
-# Вёдра общего имени (слово фаундера 14.12 «добавляй»; договорено с владельцем dsh): имя = shared:<модель>:<хэш всего tools>:<ведро>.
-# Предел поставщика ~15 запросов в минуту на имя (документация обычного API; для подписки не проверен). Замер нагрузки с 13.12 вечера:
-# Sol 24 запроса в плохую минуту (пик 37), Astra 11 (пик 17) — для ≤10–12 на ведро нужно Sol 3, Astra 2. Настройка одна на обе модели.
-# Ведро решается при рождении сессии и не меняется. 1 = одно ведро (как до вёдер).
+# SharedNameLoad.pickBucket расширяет только v3 по одному при перегрузке.
+# База 3, потолок 12. Порядок подбора и замеры в docs/codex-bucket-capacity.md.
+# Уменьшение ширины не переносит работающие сессии.
 Environment=CODEX_SHARED_BUCKETS=3
+Environment=CODEX_SHARED_BUCKET_MAX=12
 # 🔴 Registry path is EXPLICIT: the compiled binary resolves import.meta.dir to bin/, so a
 # relative ../../config lands outside the install (measured 06.11: door answered 503
 # "provider registry is not readable" while the file was present and parsed).

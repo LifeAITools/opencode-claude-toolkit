@@ -1,4 +1,4 @@
-import { pressure, HISTORY_MS, startupDemand, type Start } from './codex-pressure'
+import { capacityDemand, pressure, HISTORY_MS, startupDemand, type Start } from './codex-pressure'
 import { COLD_IDLE_MS } from './codex-cold-guard.js'
 import type { ByteRef, ByteMatch } from './codex-bytes.js'
 /**
@@ -89,6 +89,7 @@ type Recent = { accountHash?: string; snapshot?: ByteRef; trunk?: string; at: nu
 
 // One sample per completed session. Only hashes and lengths leave the selector.
 export type BucketAudit = {
+  capacity?: {base:number; ceiling:number; width:number; expanded:boolean; saturated:boolean; demand:ReturnType<typeof capacityDemand>}
   warmOverflow?: boolean // old persisted receipts only
   pressure?: ReturnType<typeof pressure>[]
   startup?: ReturnType<typeof startupDemand>
@@ -167,15 +168,38 @@ export class SharedNameLoad {
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
   }
 
-  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string, approved?: number): number {
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string, approved?: number, maxBuckets=buckets): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
     const now = this.now()
     const startup=splitBucket(namePrefix+':0')?startupDemand(this.starts,now,namePrefix,digest(instructions),cap):undefined
-    const pressures = Array.from({length:n}, (_,i)=>{
+    const ceiling=startup && Number.isFinite(maxBuckets) ? Math.max(n,Math.min(64,Math.floor(maxBuckets))) : n
+    // A guard preview is read-only. Only record() and complete() keep extra
+    // slots open after restart. Never retire a still-warm neighbour or drop
+    // an armedBucket while its confirmation is travelling back through DSH.
+    const pinned=approved!==undefined && Number.isInteger(approved) && approved>=0 && approved<ceiling
+    let width=pinned?Math.max(n,approved+1):n
+    const times:number[]=[]
+    for(const r of this.recent.values()){
+      if(r.at>now || now-r.at>=RECENT_MS || !r.name.startsWith(namePrefix+':'))continue
+      const slot=Number(r.name.slice(namePrefix.length+1))
+      if(Number.isInteger(slot) && slot<ceiling)width=Math.max(width,slot+1)
+    }
+    const all = Array.from({length:ceiling}, (_,i)=>{
       const key=namePrefix+':'+i
       const pending=this.starts.reduce((n,s)=>n+(s.name===key && s.at<=now && now-s.at<60_000?s.left:0),0)
-      return pressure(this.hits.get(key)??[],now,cap,splitBucket(key),pending)
+      const hits=this.trim(this.hits.get(key)??[],now)
+      if(hits.length || pending)width=Math.max(width,i+1)
+      for(const t of hits)times.push(t)
+      return pressure(hits,now,cap,splitBucket(key),pending)
     })
+    const pressures=all.slice(0,width)
+    // Try all compatible warm slots first. At the hard ceiling the existing
+    // least-pressure fallback still admits work without moving live sessions.
+    const saturated=pressures.every(p=>p.projected>cap)
+    const expanded=!pinned && saturated && width<ceiling
+    if(expanded)pressures.push(all[width]!)
+    const capacity=startup && audit ? {base:n,ceiling,width:pressures.length,expanded,saturated,
+      demand:capacityDemand(times,now,cap,now-HISTORY_MS)} : undefined
     const loads = pressures.map(p=>p.rpm)
     const projected = pressures.map(p=>p.projected)
     const min = Math.min(...projected)
@@ -254,7 +278,7 @@ export class SharedNameLoad {
         latest = r.at
       }
     }
-    audit?.({ startup, pressure:pressures, ...(winner && {winner}), ...(reserved!==undefined && {reserved:true}), at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
+    audit?.({ capacity, startup, pressure:pressures, ...(winner && {winner}), ...(reserved!==undefined && {reserved:true}), at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
     return Math.max(0, best)
   }
   private trim(a: number[], t: number): number[] {

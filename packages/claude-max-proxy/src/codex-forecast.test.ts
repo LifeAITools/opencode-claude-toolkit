@@ -175,3 +175,46 @@ test('replay keeps simulated pins, rejects foreign routes and never borrows a re
   expect(result.placements.map(v=>v.bytes)).toEqual([0,0,match.sharedMessageBytes!])
   expect(replay(rows as any,prefix.replace('3-astra','2-sol')).summary.starts).toBe(0)
 })
+
+test('v3 grows only on saturation, honours grants, restores real load and retires idle overflow',()=>{
+  let t=60000
+  let load=new SharedNameLoad(()=>t)
+  let view!:BucketAudit
+  const pick=(approved?:number,max=5,key=prefix)=>load.pickBucket(key,3,10,'',undefined,
+    v=>view=v,()=>match,'account',approved,max)
+  const burst=(i:number,key=prefix)=>{for(let j=0;j<8;j++)load.record(key+':'+i)}
+  burst(0); burst(1)
+  expect(pick()).toBe(2)
+  burst(2)
+  expect(pick(undefined,3)).toBeLessThan(3)
+  const snapshot=load.snapshot()
+  expect(pick()).toBe(3)
+  expect(view.capacity?.expanded).toBe(true)
+  expect(pick()).toBe(3)
+  expect(load.snapshot()).toEqual(snapshot)
+  burst(3)
+  load.complete('extra',prefix+':3','',undefined,{file:'a',sha256:'b'},'account')
+  const copy=new SharedNameLoad(()=>t)
+  copy.restore(load.snapshot())
+  load=copy
+  expect(pick()).toBe(4)
+  expect(pick(3)).toBe(3)
+  expect(view.capacity?.expanded).toBe(false)
+  burst(4)
+  expect(pick()).toBeLessThan(5)
+  expect(view.capacity?.saturated).toBe(true)
+  t+=60000
+  pick()
+  expect(view.capacity?.demand).toEqual({activeMinutes:1,p50Slots:4,p90Slots:4,peakSlots:4,peakRpm:40})
+  t+=16*60000
+  expect(pick()).toBe(3)
+  expect(view.capacity?.width).toBe(4)
+  t+=COLD_IDLE_MS
+  expect(pick()).toBe(0)
+  expect(view.capacity?.width).toBe(3)
+  expect(pick(4)).toBe(4)
+  expect(pick()).toBe(0)
+  const legacy=prefix.replace('v3-','v2-')
+  for(let i=0;i<3;i++){burst(i,legacy);burst(i,legacy)}
+  expect(pick(undefined,5,legacy)).toBeLessThan(3)
+})

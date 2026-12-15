@@ -16,7 +16,7 @@ export function forecastBirth(name:string, placement:BucketAudit|undefined, inpu
   const ageMs=winner ? p.at-winner.at : null
   const messageBytes=winner ? p.neighbour?.inputPrefixBytes ?? 0 : 0
   const reason=winner?'match':p.candidates.some(c=>c.excluded)?'limit':'none'
-  const base={reason,pressure:p.pressure?.[p.selected], ...(p.warmOverflow && {warmOverflow:true}), reserved:!!p.reserved, load:p.loads[p.selected]??0,cap:p.cap,candidates:p.candidates.length,
+  const base={reason,capacity:p.capacity,pressure:p.pressure?.[p.selected], ...(p.warmOverflow && {warmOverflow:true}), reserved:!!p.reserved, load:p.loads[p.selected]??0,cap:p.cap,candidates:p.candidates.length,
     ageMs,remainingMs:ageMs===null?null:Math.max(0,COLD_IDLE_MS-ageMs),messageBytes}
   if (!messageBytes || messageBytes>bytes || ageMs===null || ageMs<0 || ageMs>=COLD_IDLE_MS)
     return {...base,read:null,group:null}

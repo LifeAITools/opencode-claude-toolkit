@@ -19,6 +19,8 @@ export interface Review {
   cache: CacheFacts
   limit: number
   guarded: boolean
+  comparison?: import('./codex-forecast').Comparison
+  forecast?: import('./codex-forecast').Forecast
   neighbour?: import('./codex-cache-header').BucketAudit['neighbour']
 }
 function describe(s: Review, at: number) {
@@ -37,6 +39,7 @@ function describe(s: Review, at: number) {
     model: s.body.model,
     arm: s.arm,
     bucket: s.bucket,
+    forecast: s.forecast, comparison: s.comparison,
     neighbour: s.neighbour ?? null,
     phase: s.cache.phase,
     reason: s.cache.risk.join(','),

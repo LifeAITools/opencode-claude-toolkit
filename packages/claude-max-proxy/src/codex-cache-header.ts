@@ -88,12 +88,20 @@ type Recent = { accountHash?: string; snapshot?: ByteRef; trunk?: string; at: nu
 
 // One sample per completed session. Only hashes and lengths leave the selector.
 export type BucketAudit = {
+  winner?: {id:string; at:number; sha256:string}; reserved?:boolean
   at: number; cap: number; loads: number[]; selected: number
   neighbour?: {comparedInputBytes?:number} & Partial<Pick<ByteMatch,'toolPrefixBytes' | 'sameTools'>> & Pick<ByteMatch, 'instructionPrefixBytes' | 'inputPrefixBytes' | 'wirePrefixBytes' | 'sameInstructions'>
-  candidates: Array<{ bucket: number; id: string; toolPrefixBytes?: number; sameTools?: boolean; prefixBytes: number; inputPrefixBytes?: number; wirePrefixBytes?: number; exact: boolean; affinity: number; at: number }>
+  candidates: Array<{ excluded?:boolean; bucket: number; id: string; toolPrefixBytes?: number; sameTools?: boolean; prefixBytes: number; inputPrefixBytes?: number; wirePrefixBytes?: number; exact: boolean; affinity: number; at: number }>
 }
 
 export class SharedNameLoad {
+  // Keep the measurements independent of recent: subsequent turns replace the
+  // session snapshot but must not overwrite the observed first-turn counter.
+  private samples: import('./codex-forecast').Sample[]=[]
+  readings(){return this.samples}
+  observe(group:string,read:number){
+    this.samples=[...this.samples.slice(-511),{at:this.now(),group,read}]
+  }
   private readonly hits = new Map<string, number[]>()
   private readonly recent = new Map<string, Recent>()
   constructor(private readonly now: () => number = () => Date.now()) {}
@@ -101,6 +109,7 @@ export class SharedNameLoad {
   snapshot() {
     const now = this.now()
     return {
+      ...(this.samples.length && {samples:this.samples.filter(s=>now-s.at<RECENT_MS)}),
       hits: Array.from(this.hits, ([key, times]) => [key, this.trim(times, now)] as const).filter(([, times]) => times.length),
       recent: [...this.recent].filter(([, r]) => now - r.at < RECENT_MS),
     }
@@ -108,6 +117,7 @@ export class SharedNameLoad {
 
   restore(data: ReturnType<SharedNameLoad['snapshot']>) {
     const now = this.now()
+    this.samples=Array.isArray(data.samples)?data.samples.slice(-512).filter(s=>s && s.at<=now && now-s.at<RECENT_MS):[]
     for (const [name, times] of data.hits) {
       const live = times.filter(t => t <= now && now - t < 60_000)
       if (live.length) this.hits.set(name, live)
@@ -150,6 +160,7 @@ export class SharedNameLoad {
     const now = this.now()
     let best = reserved ?? loads.findIndex(load => load < cap || (min >= cap && load === min))
     const candidates: BucketAudit['candidates'] = []
+    let winner: BucketAudit['winner']
     let neighbour: BucketAudit['neighbour']
     let longestTools = -1
     let longest = -1, nearest = -1, latest = -1
@@ -184,12 +195,13 @@ export class SharedNameLoad {
         match?.sameTools && match.sameInstructions ? match.inputPrefixBytes : undefined
       // The instructions tail is outside the cacheable input on Astra/Sol.
       if (split) length = 0
-      if (audit) candidates.push({ ...(common && {toolPrefixBytes: match?.toolPrefixBytes, sameTools:match?.sameTools}), inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
+      if (audit) candidates.push({ ...(excluded && {excluded}), ...(common && {toolPrefixBytes: match?.toolPrefixBytes, sameTools:match?.sameTools}), inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
         exact: (!common || match?.sameTools === true) && head.exact === r.head.exact, affinity, at: r.at })
       if (excluded) continue
       length += inputPrefixBytes ?? 0
       if (tools > longestTools || (tools === longestTools && (length > longest ||
           (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))))) {
+        winner = match && r.snapshot ? {id,at:r.at,sha256:r.snapshot.sha256} : undefined
         longestTools = tools
         neighbour = match && {
           ...(common && {sameTools:match.sameTools, toolPrefixBytes:match.toolPrefixBytes, comparedInputBytes:match.inputPrefixBytes}),
@@ -204,7 +216,7 @@ export class SharedNameLoad {
         latest = r.at
       }
     }
-    audit?.({ at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
+    audit?.({ ...(winner && {winner}), ...(reserved!==undefined && {reserved:true}), at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
     return Math.max(0, best)
   }
   private trim(a: number[], t: number): number[] {

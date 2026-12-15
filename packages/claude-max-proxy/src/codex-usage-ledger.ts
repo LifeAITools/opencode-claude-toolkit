@@ -11,6 +11,10 @@ import { appendFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 export interface CodexUsageRow {
+  inventory?: ReturnType<typeof import('./codex-forecast').compareLive>
+  forecast?: import('./codex-forecast').Forecast
+  reconciliation?: {outcome:string;delta?:number|null}
+  requestSha256?: string
   cache?: import('./codex-cold-guard').CacheFacts
   placement?: import('./codex-cache-header').BucketAudit
   headChanged?: boolean

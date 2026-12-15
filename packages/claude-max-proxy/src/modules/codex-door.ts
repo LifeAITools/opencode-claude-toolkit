@@ -38,6 +38,7 @@ import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.
 import { consumeConsent, loadKeepaliveConfig } from '@life-ai-tools/claude-code-sdk'
 import { assessCodexInput, COLD_LIMIT, recentCodexTurns } from '../codex-cold-guard.js'
 import { appendCodexUsage, roleFromInstructions, type CodexUsageRow } from '../codex-usage-ledger.js'
+import { forecastBirth, reconcile, compareLive } from '../codex-forecast'
 import { layoutForBucket, splitFamily } from '../codex-dsh-layout.js'
 import { commonBucket, commonFamily, chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
 import { isCodexEffort, resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
@@ -546,6 +547,12 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     ...headHashes, headDigest: headDigest(), input: translation.body.input,
     headBytes: Buffer.byteLength(JSON.stringify([translation.body.tools ?? [], instructions])), now: now(),
   }, previous)
+  const forecast = cache.phase==='first' ? forecastBirth(cacheHeader.value,placement,translation.body.input,raw.length,cache.estimatedTotal,load.readings()) : undefined
+  // Compare only the actual selected serialization. In particular do not
+  // accidentally serialize as v2 when checking an older v2 neighbour.
+  const inventory = cache.phase==='first' ? compareLive(deps.recent.values(),body.model,cache.accountHash,now(),
+    ref=>matchCapture(ref,raw,translation.body,deps.activeBytes)) : undefined
+  const requestSha256 = sha256Bytes(raw)
   const limit = cache.limit ?? COLD_LIMIT
   const pinned = deps.births.headOf?.(sessionId)
   const headChanged = pinned ? pinned.digest !== headDigest()
@@ -553,11 +560,11 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const trunk = pinned?.trunk ?? lineage?.trunk
   const logDecision = (decision: 'blocked' | 'approved', reason: string, predictedTokens = cache.predictedFresh) => {
     const event = { sessionId, model: body.model, decision, predictedTokens, idleMs: cache.idleMs,
-      reason, phase: cache.phase, limit, match, cacheArm: cacheHeader.arm, bucket: cacheHeader.value, neighbour: placement?.neighbour, headChanged, trunk, ...headHashes }
+      reason, forecast, requestSha256, phase: cache.phase, limit, match, cacheArm: cacheHeader.arm, bucket: cacheHeader.value, neighbour: placement?.neighbour, headChanged, trunk, ...headHashes }
     if (decision === 'blocked') emit({ level: 'warn', kind: EVENT.CODEX_COLD_BLOCKED, ...event })
     if (!deps.decisionPath) return
     try {
-      appendFileSync(deps.decisionPath, JSON.stringify({ at: new Date(now()).toISOString(), ...event }) + '\n', { mode: 0o600 })
+      appendFileSync(deps.decisionPath, JSON.stringify({ at: new Date(now()).toISOString(), placement, inventory, ...event }) + '\n', { mode: 0o600 })
     } catch { emit({ level: 'error', kind: EVENT.CODEX_ERROR, msg: 'failed to log cache decision' }) }
   }
   let approved = false
@@ -571,7 +578,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   if (surprise) cache.risk.push('previous_unexpected_large_fresh')
   const guarded = cache.predictedFresh >= limit || identityLost || !!surprise
   const review = !identityLost && !surprise && deps.decisions
-    ? deps.decisions.check({sid:sessionId,account:auth.accountId,bucket:cacheHeader.value,arm:cacheHeader.arm,body:translation.body,cache,limit,guarded,neighbour:placement?.neighbour})
+    ? deps.decisions.check({sid:sessionId,account:auth.accountId,bucket:cacheHeader.value,arm:cacheHeader.arm,body:translation.body,cache,limit,guarded,forecast,comparison:inventory?.summary,neighbour:placement?.neighbour})
     : undefined
   if (guarded || review) {
     approved = review?.approved === true || (!review?.hold && !review?.mismatch && !identityLost && !!deps.consentPath && !!sessionId &&
@@ -623,7 +630,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   }
   try {
     const file = captureBody(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength), upstreamHeaders, { sessionId, sourcePid: null, srcPort: null })
-    if (file) cache.snapshot = { file, sha256: sha256Bytes(raw) }
+    if (file) cache.snapshot = { file, sha256: requestSha256 }
   } catch { /* the recorder never breaks a turn */ }
 
   const fetchImpl = deps.fetchImpl ?? fetch
@@ -728,13 +735,14 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     }
     if (cacheHeader.arm === 'shared' && !headChanged && final && usage.input_tokens + usage.cached_tokens > 0
         && (commonBucket(cacheHeader.value) || cacheHeader.value.startsWith('shared:' + body.model + ':' + headHashes.toolsHash + ':'))) {
+      if (forecast?.group && cacheCounter==='reported') load.observe(forecast.group,usage.cached_tokens)
       load.complete(sessionId, cacheHeader.value, instructions, trunk, cache.snapshot, cache.accountHash)
       saveBuckets()
     }
     // The same turn next to the weekly meter reading, so a model can be priced by the span between two meter steps.
     const week = rate?.windows.find(w => w.name === 'week')
     const row: CodexUsageRow = {
-      cache, headChanged, approved, trunk, placement,
+      cache, headChanged, approved, trunk, placement, inventory, requestSha256, forecast, reconciliation:reconcile(forecast,cacheCounter,usage.cached_tokens),
       at: new Date((deps.now ?? Date.now)()).toISOString(), model: body.model, sessionId: sessionId ?? null,
       freshIn: usage.input_tokens, cachedIn: usage.cached_tokens, cacheCounter, out: usage.output_tokens,
       reasoning: final?.usage?.output_tokens_details?.reasoning_tokens ?? null,

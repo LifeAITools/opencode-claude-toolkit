@@ -29,6 +29,14 @@ describe('quota account identity', () => {
     expect(accountForPid({ ...snapshot, accounts: { A: B } }, 42)).toBeNull()
     expect(accountForPid({ ...snapshot, accounts: { B, A } }, 42)).toBe(A)
   })
+  it('keeps session identity when the shared process has moved or expired', () => {
+    const sessions = { ses_a: { org: 'A', lastSeenAt: 1 }, ses_b: { org: 'B', lastSeenAt: 2 } }
+    const status = { ...snapshot, sessions }
+    expect(accountForPid({ ...status, pids: {} }, 42, 'ses_a')).toBeNull()
+    expect(accountForPid(status, 42, 'ses_b')).toBe(B)
+    expect(accountForPid({ ...status, accounts: { A, B } }, 42, 'ses_a')).toBe(A)
+    expect(accountForPid({ ...status, pids: {} }, 42, 'unknown')).toBeNull()
+  })
   it('accepts only unambiguous legacy membership', () => {
     expect(accountForPid({ ...snapshot, pids: {}, accounts: { A, B } }, 42)).toBeNull()
     expect(accountForPid({ ...snapshot, pids: {} }, 42)).toBe(B)

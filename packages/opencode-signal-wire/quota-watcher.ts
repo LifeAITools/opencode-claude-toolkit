@@ -92,6 +92,7 @@ interface QuotaStatusFile {
   updatedAt: string
   accounts: Record<string, AccountState>
   pids: Record<string, PidState>
+  sessions?: Record<string, { org: string; lastSeenAt: number }>
 }
 
 export interface QuotaWatcherHandle {
@@ -121,7 +122,13 @@ export interface QuotaWatcherOptions {
   log: (msg: string) => void
 }
 
-export function accountForPid(status: QuotaStatusFile, pid: number): AccountState | null {
+export function accountForPid(status: QuotaStatusFile, pid: number, sessionId?: string | null): AccountState | null {
+  // Only legacy snapshots lack a session map. A shared PID is not evidence
+  // of a particular session's organisation, even if only one account remains.
+  if (status.sessions !== undefined) {
+    const org = sessionId && status.sessions?.[sessionId]?.org
+    return org && status.accounts[org]?.accountHint === org ? status.accounts[org]! : null
+  }
   const current = status.pids?.[String(pid)]
   if (current) {
     // Historical PID lists must never override a known binding, even after pruning.
@@ -167,7 +174,7 @@ export function startQuotaWatcher(opts: QuotaWatcherOptions): QuotaWatcherHandle
   }
 
   function findMyAccount(status: QuotaStatusFile): AccountState | null {
-    return accountForPid(status, myPid)
+    return accountForPid(status, myPid, resolveSessionId())
   }
 
   function synthesizeWakeEvent(

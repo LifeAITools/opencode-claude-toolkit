@@ -521,12 +521,13 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       bornAfterEnable: !knownBefore && !previous && isFirstTurn(body), approxTokens: approxTokens(body),
       toolsHash: family ?? headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
       pickBucket: (prefix) => {
+        const approved = deps.decisions?.armedBucket(sessionId, prefix, buckets)
         return load.pickBucket(prefix, buckets, cap, instructions, lineage, view => { placement = view },
           (ref,name) => {
             const v = variant(name)
             return matchCapture(ref, v.raw, v.body, deps.activeBytes)
           },
-          createHash('sha256').update(auth.accountId!).digest('hex'))
+          createHash('sha256').update(auth.accountId!).digest('hex'), approved)
       },
     })
     return choice

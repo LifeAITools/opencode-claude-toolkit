@@ -327,3 +327,35 @@ test('decision is operator-only, single-use and unresolved delivery survives res
   expect(seenAuth).toHaveLength(1)
   deps.decisions.close()
 })
+
+test('three siblings filling the reviewed bucket cannot redirect the approved fourth birth', async () => {
+  const { deps, seenAuth } = setup([ok], async () => auth('unused'))
+  const dir = join(deps.usageLedgerDir, 'control')
+  deps.births = new CodexBirthRegistry(join(dir,'births.json'))
+  deps.decisions = new CodexDecisions(dir)
+  deps.config.codexSharedSessionPercent = 100
+  deps.config.codexSharedBuckets = 3
+  deps.config.codexSharedBucketRpmCap = 3
+  const sessionId = 'fourth'
+  const send = () => serveCodexRequest({
+    ...body, stream:false, messages:[{role:'user',content:'я'.repeat(140000)}],
+  },{sessionId},deps)
+  const decisionId = /cache-decision-v1=([a-f0-9-]{36})/.exec(await (await send()).text())?.[1]
+  expect(decisionId).toBeDefined()
+  const control = (op:string,role:string) => deps.decisions!.control(new Request('http://localhost/v1/cache/control',{
+    method:'POST',headers:{authorization:'Bearer '+readFileSync(join(dir,role),'utf8'),'content-type':'application/json'},
+    body:JSON.stringify({version:1,sessionId,decisionId,op}),
+  }))
+  const {card} = await (await control('read','reader')).json() as any
+  expect(card.bucket).toMatch(/:0$/)
+  const prefix=card.bucket.slice(0,-2)
+  expect(deps.decisions.armedBucket(sessionId,prefix,3)).toBeUndefined()
+  expect((await control('approve','operator')).status).toBe(200)
+  expect(deps.decisions.armedBucket(sessionId,prefix+'changed',3)).toBeUndefined()
+  for(let i=0;i<3;i++) deps.sharedLoad!.record(card.bucket)
+  expect(deps.sharedLoad!.pickBucket(prefix,3,3)).toBe(1)
+  expect((await send()).status).toBe(200)
+  expect(deps.births.nameOf(sessionId)).toBe(card.bucket)
+  expect(deps.decisions.armedBucket(sessionId,prefix,3)).toBeUndefined()
+  expect(seenAuth).toHaveLength(1)
+})

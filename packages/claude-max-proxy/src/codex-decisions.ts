@@ -164,6 +164,19 @@ export class CodexDecisions {
     this.tickets.set(sid, { id: e.card.decisionId, until: Math.min(e.card.expiresAt, this.clock() + 15000) })
     return reply(200, { state: 'armed' })
   }
+  // An admission decision was already made before the card was shown. A
+  // concurrent sibling can fill that bucket during the 15 s retry window.
+  // This hint never authorises a POST: check() still consumes the ticket and
+  // verifies the account, exact body binding, growth and prefix hash.
+  armedBucket(sid: string, prefix: string, count: number): number | undefined {
+    const ticket = this.tickets.get(sid)
+    if (!ticket || ticket.until <= this.clock()) return
+    const event = this.last(sid)
+    if (event?.state !== 'armed' || event.card.decisionId !== ticket.id || event.card.arm !== 'shared') return
+    const index = Number(event.card.bucket.split(':').pop())
+    if (Number.isSafeInteger(index) && index >= 0 && index < Math.min(64,count) &&
+        event.card.bucket === prefix + ':' + index) return index
+  }
   check(s: Review) {
     if (!valid(s.sid)) return
     const old = this.last(s.sid)

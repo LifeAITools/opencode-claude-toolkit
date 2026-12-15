@@ -138,13 +138,17 @@ export class SharedNameLoad {
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
   }
 
-  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string): number {
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string, approved?: number): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
     const loads = Array.from({ length: n }, (_, i) => this.perMinute(namePrefix + ':' + i))
     const min = Math.min(...loads)
+    // The local RPM target only applies to new choices. Like an existing
+    // session, an already approved birth stays put. Still produce a fresh
+    // comparison against that bucket for the diagnostic receipt.
+    const reserved = approved !== undefined && loads[approved] !== undefined ? approved : undefined
     const head = fingerprint(instructions)
     const now = this.now()
-    let best = loads.findIndex(load => load < cap || (min >= cap && load === min))
+    let best = reserved ?? loads.findIndex(load => load < cap || (min >= cap && load === min))
     const candidates: BucketAudit['candidates'] = []
     let neighbour: BucketAudit['neighbour']
     let longestTools = -1
@@ -153,7 +157,7 @@ export class SharedNameLoad {
       if (now < r.at || now - r.at >= RECENT_MS || (accountHash && r.accountHash !== accountHash)) continue
       const i = Number(r.name.split(':').pop())
       if (r.name !== namePrefix + ':' + i || loads[i] === undefined) continue
-      const excluded = loads[i]! >= cap && loads[i] !== min
+      const excluded = reserved !== undefined ? i !== reserved : loads[i]! >= cap && loads[i] !== min
       if (excluded && !audit) continue
       const match = r.snapshot && compare?.(r.snapshot,r.name)
       const common = commonBucket(r.name)

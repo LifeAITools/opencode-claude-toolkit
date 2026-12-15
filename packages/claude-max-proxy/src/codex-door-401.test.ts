@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CodexDecisions } from './codex-decisions'
 import { CodexAuthError } from './codex-token'
-import { CodexBirthRegistry, serveCodexRequest, type CodexDeps } from './modules/codex-door'
+import { CodexBirthRegistry, serveCodexRequest, providerReceipt, type CodexDeps } from './modules/codex-door'
 
 const auth = (token: string) => ({ accessToken: token, refreshToken: 'r', idToken: 'i', expiresAt: 9e9, accountId: 'acc-1', email: 'a@x' }) as any
 const SSE_OK = [
@@ -145,6 +145,7 @@ test('cold risk is denied before fetch, no birth or bucket charge, one grant, ho
   expect((await send(large)).status).toBe(200)
   expect(deps.recent?.get(sessionId)?.freshIn).toBe(2812)
   expect(deps.recent?.get(sessionId)?.cachedIn).toBe(114506)
+  expect(deps.recent?.get(sessionId)?.provider).toMatchObject({http:200,input:117318,cached:114506,responseId:'resp_1'})
   expect(deps.births.headOf?.(sessionId)).toBeDefined()
   expect((await send(large)).status).toBe(200)
   expect((await send(large, 'different')).status).toBe(400)
@@ -358,4 +359,13 @@ test('three siblings filling the reviewed bucket cannot redirect the approved fo
   expect(deps.births.nameOf(sessionId)).toBe(card.bucket)
   expect(deps.decisions.armedBucket(sessionId,prefix,3)).toBeUndefined()
   expect(seenAuth).toHaveLength(1)
+})
+
+test('receipt retains an explicit zero and request identifier, never raw headers or model text',()=>{
+  const response=new Response('',{headers:{'x-request-id':'req_123','set-cookie':'private'}})
+  const receipt=providerReceipt(response,{id:'resp_1',model:'astra',status:'completed',output:[],
+    usage:{input_tokens:52953,output_tokens:34,input_tokens_details:{cached_tokens:0}}})
+  expect(receipt).toEqual({http:200,requestId:'req_123',responseId:'resp_1',model:'astra',
+    status:'completed',input:52953,cached:0,output:34})
+  expect(providerReceipt(response,null).cached).toBeNull()
 })

@@ -11,6 +11,7 @@ import { appendFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 export interface CodexUsageRow {
+  provider?: ReturnType<typeof import('./modules/codex-door').providerReceipt>
   inventory?: ReturnType<typeof import('./codex-forecast').compareLive>
   forecast?: import('./codex-forecast').Forecast
   reconciliation?: {outcome:string;delta?:number|null}

@@ -38,7 +38,7 @@ import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.
 import { consumeConsent, loadKeepaliveConfig } from '@life-ai-tools/claude-code-sdk'
 import { assessCodexInput, COLD_LIMIT, recentCodexTurns } from '../codex-cold-guard.js'
 import { appendCodexUsage, roleFromInstructions, type CodexUsageRow } from '../codex-usage-ledger.js'
-import { forecastBirth, reconcile, compareLive, prefixGroup } from '../codex-forecast'
+import { forecastBirth, reconcile, compareLive } from '../codex-forecast'
 import { layoutForBucket, splitFamily } from '../codex-dsh-layout.js'
 import { commonBucket, commonFamily, chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
 import { isCodexEffort, resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
@@ -528,8 +528,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
             const v = variant(name)
             return matchCapture(ref, v.raw, v.body, deps.activeBytes)
           },
-          createHash('sha256').update(auth.accountId!).digest('hex'), approved,
-          (key,bytes)=>prefixGroup(key,variant(key).body.input,bytes))
+          createHash('sha256').update(auth.accountId!).digest('hex'), approved)
       },
     })
     return choice
@@ -609,7 +608,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       { digest: headDigest(), trunk })
   }
   if (cacheHeader.arm === 'shared') {
-    load.record(cacheHeader.value)
+    load.record(cacheHeader.value,sessionId,placement?.pressure?.[placement.selected]?.reserve)
     saveBuckets()
   }
   emit({
@@ -743,6 +742,9 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     // The same turn next to the weekly meter reading, so a model can be priced by the span between two meter steps.
     const week = rate?.windows.find(w => w.name === 'week')
     const row: CodexUsageRow = {
+      // Pair the final provider fields with the exact request digest. Keep
+      // output, private reasoning and arbitrary response headers out of the ledger.
+      provider: providerReceipt(upstream, final),
       cache, headChanged, approved, trunk, placement, inventory, requestSha256, forecast, reconciliation:reconcile(forecast,cacheCounter,usage.cached_tokens),
       at: new Date((deps.now ?? Date.now)()).toISOString(), model: body.model, sessionId: sessionId ?? null,
       freshIn: usage.input_tokens, cachedIn: usage.cached_tokens, cacheCounter, out: usage.output_tokens,
@@ -889,5 +891,16 @@ export function createCodexDoorModule(): ProxyModule {
       activeBytes.sweep()
       setInterval(() => activeBytes.sweep(), 60_000).unref()
     },
+  }
+}
+
+export function providerReceipt(response:Response, final:ResponsesObject|null) {
+  const clean=(v:unknown)=>typeof v==='string' && /^[a-zA-Z0-9._:-]{1,160}$/.test(v)?v:undefined
+  const count=(v:unknown)=>typeof v==='number' && Number.isSafeInteger(v) && v>=0?v:null
+  return {
+    http:response.status, requestId:clean(response.headers.get('x-request-id')),
+    responseId:clean(final?.id),model:clean(final?.model),status:clean(final?.status),
+    input:count(final?.usage?.input_tokens),cached:count(final?.usage?.input_tokens_details?.cached_tokens),
+    output:count(final?.usage?.output_tokens),
   }
 }

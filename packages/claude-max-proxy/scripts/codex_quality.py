@@ -26,7 +26,15 @@ def bucket_check(view, name, by_hash):
     loads, cap, selected = view['loads'], view['cap'], view['selected']
     if not name or not name.endswith(':' + str(selected)) or not 0 <= selected < len(loads):
         return dict(result='binding_mismatch')
+    # Armed grants pin one route. New receipts include the full pool's
+    # projected load, old receipts only carry the trailing minute.
+    pressure = view.get('pressure') or []
+    projected = [p['projected'] for p in pressure] if len(pressure) == len(loads) else []
     def admissible(i):
+        if view.get('reserved'):
+            return i == selected
+        if projected:
+            return projected[i] <= cap or projected[i] == min(projected)
         return loads[i] < cap or loads[i] == min(loads)
     def score(c):
         return (c['prefixBytes'] + int(c['exact']) + c.get('inputPrefixBytes', 0), c['affinity'], c['at'])
@@ -52,6 +60,7 @@ def bucket_check(view, name, by_hash):
                     neighbor=by_hash.get(c['id']), affinity=c['affinity'],
                     ageMs=view['at'] - c['at'])
     return dict(result=result, selected=selected, loads=loads, cap=cap,
+                pressure=pressure, reserved=bool(view.get('reserved')),
                 chosen=detail(chosen), bestAllowed=detail(best), bestOverall=detail(any_best))
 
 

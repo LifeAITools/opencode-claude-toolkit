@@ -43,6 +43,11 @@ class WatchTest(unittest.TestCase):
             view = dict(at=1000000, cap=10, selected=1, loads=loads, candidates=candidates)
             return bucket_check(view, name, {'id': 'neighbor'})['result']
         pair = [c(0, 512), c(1, 256)]
+        view = dict(at=1000000, cap=10, selected=1, loads=[0,0], candidates=pair,
+                    pressure=[dict(projected=17),dict(projected=3)])
+        self.assertEqual(bucket_check(view, 'shared:sol:head:1', {})['result'], 'better_at_capacity')
+        view.update(selected=0, reserved=True)
+        self.assertEqual(bucket_check(view, 'shared:sol:head:0', {})['result'], 'best_available')
         self.assertEqual(check([0, 0], pair), 'better_available')
         self.assertEqual(check([10, 0], pair), 'better_at_capacity')
         self.assertEqual(check([0, 10], pair), 'load_violation')

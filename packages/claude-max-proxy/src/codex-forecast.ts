@@ -6,7 +6,7 @@ import { COLD_IDLE_MS } from './codex-cold-guard'
 import { splitBucket } from './codex-dsh-layout'
 export type Sample = { at:number; group:string; read:number }
 // Same bucket (which includes account, model, tools and effort), same bytes.
-// Only actual counters in this exact group can justify a soft RPM exception.
+// Only reported first-turn counters in this group count as observations.
 export function prefixGroup(name:string,input:unknown[],messageBytes:number){
   return createHash('sha256').update(name).update('\0').update(Buffer.from(JSON.stringify(input)).subarray(0,messageBytes)).digest('hex')
 }
@@ -15,18 +15,19 @@ export function forecastBirth(name:string, placement:BucketAudit|undefined, inpu
   const p=placement, winner=p.winner
   const ageMs=winner ? p.at-winner.at : null
   const messageBytes=winner ? p.neighbour?.inputPrefixBytes ?? 0 : 0
-  const reason=winner?'match':p.candidates.some(c=>c.excluded && (p.loads[c.bucket]??0)>=p.cap)?'limit':'none'
-  const base={reason, ...(p.warmOverflow && {warmOverflow:true}), reserved:!!p.reserved, load:p.loads[p.selected]??0,cap:p.cap,candidates:p.candidates.length,
+  const reason=winner?'match':p.candidates.some(c=>c.excluded)?'limit':'none'
+  const base={reason,pressure:p.pressure?.[p.selected], ...(p.warmOverflow && {warmOverflow:true}), reserved:!!p.reserved, load:p.loads[p.selected]??0,cap:p.cap,candidates:p.candidates.length,
     ageMs,remainingMs:ageMs===null?null:Math.max(0,COLD_IDLE_MS-ageMs),messageBytes}
   if (!messageBytes || messageBytes>bytes || ageMs===null || ageMs<0 || ageMs>=COLD_IDLE_MS)
     return {...base,read:null,group:null}
   // compareBytes measures the serialized array through the final full user
   // item. A shared JSON fragment, tool bytes or instruction tail adds no credit.
   const group=prefixGroup(name,input,messageBytes)
-  const reads=samples.filter(s=>s.group===group && s.at<=p.at && p.at-s.at<COLD_IDLE_MS && Number.isSafeInteger(s.read) && s.read>=0)
-    .map(s=>s.read).sort((a,b)=>a-b)
+  const observations=samples.filter(s=>s.group===group && s.at<=p.at && p.at-s.at<COLD_IDLE_MS && Number.isSafeInteger(s.read) && s.read>=0)
+  const lastHit=observations.findLast(s=>s.read>0)
+  const reads=observations.map(s=>s.read).sort((a,b)=>a-b)
   const n=reads.length
-  return {...base,group,read:Math.round(total*messageBytes/bytes),samples:n,misses:reads.filter(r=>r===0).length,
+  return {...base,group,lastHitAgeMs:lastHit?p.at-lastHit.at:null,read:Math.round(total*messageBytes/bytes),samples:n,misses:reads.filter(r=>r===0).length,
     median:n?Math.round((reads[Math.floor((n-1)/2)]!+reads[Math.floor(n/2)]!)/2):null}
 }
 export type Forecast=NonNullable<ReturnType<typeof forecastBirth>>

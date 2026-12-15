@@ -55,7 +55,7 @@ test('diagnostics cross versions and private keys but exclude expired, future, f
 })
 
 import {prefixGroup} from './codex-forecast'
-test('Homer: proven 74817-byte hit beats empty bucket at 14/10, never overrides approval or a fresh miss',()=>{
+test('TorqHub: past hit cannot overrule capacity, only an existing approval pins the route',()=>{
   let t=1000
   const load=new SharedNameLoad(()=>t)
   const groupOf=(key:string,bytes:number)=>prefixGroup(key,body.input,bytes)
@@ -63,11 +63,12 @@ test('Homer: proven 74817-byte hit beats empty bucket at 14/10, never overrides 
   load.complete('ldx',name,'',undefined,{file:'ldx',sha256:'sha'},'account')
   for(let i=0;i<14;i++)load.record(name)
   let view:BucketAudit|undefined
-  const pick=(approved?:number)=>load.pickBucket(prefix,3,10,'',undefined,v=>view=v,()=>match,'account',approved,groupOf)
+  const pick=(approved?:number)=>load.pickBucket(prefix,3,10,'',undefined,v=>view=v,()=>match,'account',approved)
   expect(pick()).toBe(1)
   load.observe(group,18432)
-  expect(pick()).toBe(0)
-  expect(view?.warmOverflow).toBe(true)
+  expect(pick()).toBe(1)
+  expect(view?.pressure?.[0].rpm).toBe(14)
+  expect(pick(0)).toBe(0)
   expect(pick(1)).toBe(1)
   load.observe(group,0)
   expect(pick()).toBe(1)
@@ -78,4 +79,32 @@ test('Homer: proven 74817-byte hit beats empty bucket at 14/10, never overrides 
   t+=COLD_IDLE_MS
   expect(pick()).toBe(0)
   expect(view?.winner).toBeUndefined()
+})
+
+test('TorqHub replay: recent pressure, outstanding starts, durable recovery and five idle minutes',()=>{
+  let t=1_000_000
+  const load=new SharedNameLoad(()=>t)
+  const pick=(l=load)=>l.pickBucket(prefix,3,10)
+  for(let i=0;i<3;i++)load.record(name,'root'+i,3)
+  expect(pick()).toBe(1)
+  load.record(name,'root0')
+  expect(pick()).toBe(1)
+  for(let i=4;i<29;i++)load.record(name)
+  t+=61_000
+  const copy=new SharedNameLoad(()=>t)
+  copy.restore(JSON.parse(JSON.stringify(load.snapshot())))
+  expect(copy.perMinute(name)).toBe(0)
+  expect(pick(copy)).toBe(1)
+  t+=317_000
+  let view:BucketAudit|undefined
+  expect(copy.pickBucket(prefix,3,10,'',undefined,v=>view=v)).toBe(0)
+  expect(view?.pressure?.[0]).toMatchObject({rpm:0,requests5m:0,peak15m:29,projected:3,pending:0})
+  t+=900_000
+  expect(copy.snapshot().hits).toEqual([])
+})
+
+import {pressure} from './codex-pressure'
+test('the first peak in the chart includes requests just before the chart boundary',()=>{
+  expect(pressure([1000,59000,61000],960000,10,true)).toMatchObject({peak15m:2,rpm:0,projected:3})
+  expect(pressure([1000,59000,61000],961000,10,true).peak15m).toBe(0)
 })

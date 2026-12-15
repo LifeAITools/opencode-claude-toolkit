@@ -1,3 +1,4 @@
+import { pressure, HISTORY_MS } from './codex-pressure'
 import { COLD_IDLE_MS } from './codex-cold-guard.js'
 import type { ByteRef, ByteMatch } from './codex-bytes.js'
 /**
@@ -88,7 +89,8 @@ type Recent = { accountHash?: string; snapshot?: ByteRef; trunk?: string; at: nu
 
 // One sample per completed session. Only hashes and lengths leave the selector.
 export type BucketAudit = {
-  warmOverflow?: boolean
+  warmOverflow?: boolean // old persisted receipts only
+  pressure?: ReturnType<typeof pressure>[]
   winner?: {id:string; at:number; sha256:string}; reserved?:boolean
   at: number; cap: number; loads: number[]; selected: number
   neighbour?: {comparedInputBytes?:number} & Partial<Pick<ByteMatch,'toolPrefixBytes' | 'sameTools'>> & Pick<ByteMatch, 'instructionPrefixBytes' | 'inputPrefixBytes' | 'wirePrefixBytes' | 'sameInstructions'>
@@ -103,6 +105,9 @@ export class SharedNameLoad {
   observe(group:string,read:number){
     this.samples=[...this.samples.slice(-511),{at:this.now(),group,read}]
   }
+  // The actual first call counts toward RPM immediately. Reserve only the
+  // remaining startup calls, consuming one slot per real continuation.
+  private starts: Array<{id:string;name:string;at:number;left:number}>=[]
   private readonly hits = new Map<string, number[]>()
   private readonly recent = new Map<string, Recent>()
   constructor(private readonly now: () => number = () => Date.now()) {}
@@ -111,6 +116,7 @@ export class SharedNameLoad {
     const now = this.now()
     return {
       ...(this.samples.length && {samples:this.samples.filter(s=>now-s.at<RECENT_MS)}),
+      ...(this.starts.length && {starts:this.starts.filter(s=>now-s.at<60_000)}),
       hits: Array.from(this.hits, ([key, times]) => [key, this.trim(times, now)] as const).filter(([, times]) => times.length),
       recent: [...this.recent].filter(([, r]) => now - r.at < RECENT_MS),
     }
@@ -119,8 +125,9 @@ export class SharedNameLoad {
   restore(data: ReturnType<SharedNameLoad['snapshot']>) {
     const now = this.now()
     this.samples=Array.isArray(data.samples)?data.samples.slice(-512).filter(s=>s && s.at<=now && now-s.at<RECENT_MS):[]
+    this.starts=(data.starts??[]).filter(s=>s.at<=now && now-s.at<60_000 && Number.isSafeInteger(s.left) && s.left>0)
     for (const [name, times] of data.hits) {
-      const live = times.filter(t => t <= now && now - t < 60_000)
+      const live = times.filter(t => t <= now && now - t < HISTORY_MS)
       if (live.length) this.hits.set(name, live)
     }
     for (const [id, r] of data.recent.slice(-512)) {
@@ -128,8 +135,15 @@ export class SharedNameLoad {
     }
   }
 
-  record(name: string): void {
+  record(name: string, session?: string, reserve=1): void {
     const t = this.now()
+    this.starts=this.starts.filter(s=>s.at<=t && t-s.at<60_000)
+    if(session && splitBucket(name)){
+      const id=digest(session)
+      const pending=this.starts.find(s=>s.id===id && s.name===name)
+      if(pending) pending.left=Math.max(0,pending.left-1)
+      else if(reserve>1)this.starts.push({id,name,at:t,left:reserve-1})
+    }
     const a = this.hits.get(name) ?? []
     a.push(t)
     this.hits.set(name, this.trim(a, t))
@@ -139,7 +153,7 @@ export class SharedNameLoad {
   }
 
   perMinute(name: string): number {
-    return this.trim(this.hits.get(name) ?? [], this.now()).length
+    return pressure(this.hits.get(name) ?? [],this.now(),1,false).rpm
   }
 
   complete(session: string, name: string, instructions: string, trunk?: string, snapshot?: ByteRef, accountHash?: string): void {
@@ -149,19 +163,27 @@ export class SharedNameLoad {
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
   }
 
-  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string, approved?: number, groupOf?: (key:string,bytes:number)=>string): number {
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string, approved?: number): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
-    const loads = Array.from({ length: n }, (_, i) => this.perMinute(namePrefix + ':' + i))
-    const min = Math.min(...loads)
+    const now = this.now()
+    const pressures = Array.from({length:n}, (_,i)=>{
+      const key=namePrefix+':'+i
+      const pending=this.starts.reduce((n,s)=>n+(s.name===key && s.at<=now && now-s.at<60_000?s.left:0),0)
+      return pressure(this.hits.get(key)??[],now,cap,splitBucket(key),pending)
+    })
+    const loads = pressures.map(p=>p.rpm)
+    const projected = pressures.map(p=>p.projected)
+    const min = Math.min(...projected)
+    // Keep cold capacity available even after a confirmed cross-session
+    // hit. TorqHub: one successful sample used to override 14/10 RPM.
+    const admissible = (i:number) => projected[i]! <= cap || projected[i] === min
     // The local RPM target only applies to new choices. Like an existing
     // session, an already approved birth stays put. Still produce a fresh
     // comparison against that bucket for the diagnostic receipt.
     const reserved = approved !== undefined && loads[approved] !== undefined ? approved : undefined
     const head = fingerprint(instructions)
-    const now = this.now()
-    let best = reserved ?? loads.findIndex(load => load < cap || (min >= cap && load === min))
+    let best = reserved ?? projected.findIndex((_,i)=>admissible(i))
     const candidates: BucketAudit['candidates'] = []
-    let warmOverflow=false
     let winner: BucketAudit['winner']
     let neighbour: BucketAudit['neighbour']
     let longestTools = -1
@@ -170,8 +192,8 @@ export class SharedNameLoad {
       if (now < r.at || now - r.at >= RECENT_MS || (accountHash && r.accountHash !== accountHash)) continue
       const i = Number(r.name.split(':').pop())
       if (r.name !== namePrefix + ':' + i || loads[i] === undefined) continue
-      let excluded = reserved !== undefined ? i !== reserved : loads[i]! >= cap && loads[i] !== min
-      if (excluded && !audit && !groupOf) continue
+      const excluded = reserved !== undefined ? i !== reserved : !admissible(i)
+      if (excluded && !audit) continue
       const match = r.snapshot && compare?.(r.snapshot,r.name)
       const common = commonBucket(r.name)
       // No credit from metadata alone across toolsets. Require a verified
@@ -197,25 +219,12 @@ export class SharedNameLoad {
         match?.sameTools && match.sameInstructions ? match.inputPrefixBytes : undefined
       // The instructions tail is outside the cacheable input on Astra/Sol.
       if (split) length = 0
-      // If every compatible warm route is above the local target, moving
-      // to an empty key destroys a measured cross-session hit (Homer).
-      // Prefer any below-target full match. Otherwise the latest measured
-      // first turn for exactly these bytes must have hit. A miss revokes the
-      // exception. Never override an armed card or the full cold budget.
-      let overflow=false
-      if (excluded && reserved===undefined && split && inputPrefixBytes && groupOf) {
-        const group=groupOf(r.name,inputPrefixBytes)
-        const last=this.samples.findLast(s=>s.group===group && now>=s.at && now-s.at<RECENT_MS)
-        if (last && last.read>0) {overflow=true;excluded=false}
-      }
       if (audit) candidates.push({ ...(excluded && {excluded}), ...(common && {toolPrefixBytes: match?.toolPrefixBytes, sameTools:match?.sameTools}), inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
         exact: (!common || match?.sameTools === true) && head.exact === r.head.exact, affinity, at: r.at })
       if (excluded) continue
       length += inputPrefixBytes ?? 0
-      if (overflow && !warmOverflow && longest>0) continue
-      if ((warmOverflow && !overflow && length>0) || tools > longestTools || (tools === longestTools && (length > longest ||
+      if (tools > longestTools || (tools === longestTools && (length > longest ||
           (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))))) {
-        warmOverflow=overflow
         winner = match && r.snapshot ? {id,at:r.at,sha256:r.snapshot.sha256} : undefined
         longestTools = tools
         neighbour = match && {
@@ -231,12 +240,12 @@ export class SharedNameLoad {
         latest = r.at
       }
     }
-    audit?.({ ...(warmOverflow && {warmOverflow:true}), ...(winner && {winner}), ...(reserved!==undefined && {reserved:true}), at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
+    audit?.({ pressure:pressures, ...(winner && {winner}), ...(reserved!==undefined && {reserved:true}), at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
     return Math.max(0, best)
   }
   private trim(a: number[], t: number): number[] {
     let i = 0
-    while (i < a.length && a[i]! <= t - 60_000) i++
+    while (i < a.length && a[i]! <= t - HISTORY_MS) i++
     return i ? a.slice(i) : a
   }
 }

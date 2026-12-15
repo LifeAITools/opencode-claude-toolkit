@@ -16,6 +16,26 @@
 
 import { describe, expect, it } from 'bun:test'
 
+import { accountForPid } from './quota-watcher'
+
+describe('quota account identity', () => {
+  const account = (accountHint: string) => ({ accountHint, pids: [42], level: 'ok' as const,
+    util5h: null, util7d: null, resetAt: null, message: '', issuedAt: '2026-12-15T00:00:00Z' })
+  const A = account('A'), B = account('B')
+  const snapshot = { version: 1, updatedAt: A.issuedAt, accounts: { B },
+    pids: { '42': { pid: 42, accountHint: 'A', level: 'critical' as const } } }
+  it('does not replace a pruned binding with historical membership', () => {
+    expect(accountForPid(snapshot, 42)).toBeNull()
+    expect(accountForPid({ ...snapshot, accounts: { A: B } }, 42)).toBeNull()
+    expect(accountForPid({ ...snapshot, accounts: { B, A } }, 42)).toBe(A)
+  })
+  it('accepts only unambiguous legacy membership', () => {
+    expect(accountForPid({ ...snapshot, pids: {}, accounts: { A, B } }, 42)).toBeNull()
+    expect(accountForPid({ ...snapshot, pids: {} }, 42)).toBe(B)
+    expect(accountForPid(snapshot, 23)).toBeNull()
+  })
+})
+
 type Level = 'ok' | 'warning' | 'critical'
 type EmittedType = 'quota_critical' | 'quota_warning' | 'quota_recovered' | null
 

@@ -121,6 +121,17 @@ export interface QuotaWatcherOptions {
   log: (msg: string) => void
 }
 
+export function accountForPid(status: QuotaStatusFile, pid: number): AccountState | null {
+  const current = status.pids?.[String(pid)]
+  if (current) {
+    // Historical PID lists must never override a known binding, even after pruning.
+    const account = status.accounts[current.accountHint]
+    return current.accountHint && account?.accountHint === current.accountHint ? account : null
+  }
+  const matches = Object.values(status.accounts).filter(a => a.pids.includes(pid))
+  return matches.length === 1 ? matches[0]! : null
+}
+
 export function startQuotaWatcher(opts: QuotaWatcherOptions): QuotaWatcherHandle {
   const { signalWire, resolveSessionId, log } = opts
   const myPid = process.pid
@@ -156,23 +167,7 @@ export function startQuotaWatcher(opts: QuotaWatcherOptions): QuotaWatcherHandle
   }
 
   function findMyAccount(status: QuotaStatusFile): AccountState | null {
-    // FIX (cross-account contamination): prefer status.pids[myPid] map
-    // (current account for this pid, set on every actual proxy request)
-    // over scanning account.pids[] arrays (historical, may contain stale
-    // registrations after rotation/failover that proxy didn't clean up).
-    // Previously this scanned accounts[] FIRST and returned the first match
-    // — which could be a stale account this pid was previously tied to.
-    const myPidState = status.pids[String(myPid)]
-    if (myPidState) {
-      const acc = status.accounts[myPidState.accountHint]
-      if (acc) return acc
-    }
-    // Fallback: scan accounts[] (for legacy proxy versions without pids map,
-    // or during the first request before pids map is populated).
-    for (const acc of Object.values(status.accounts)) {
-      if (acc.pids.includes(myPid)) return acc
-    }
-    return null
+    return accountForPid(status, myPid)
   }
 
   function synthesizeWakeEvent(

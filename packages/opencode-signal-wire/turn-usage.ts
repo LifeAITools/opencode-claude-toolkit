@@ -14,23 +14,17 @@
  * СУММА ПОЛНАЯ, ТОЛЬКО ЕСЛИ (иначе — причина, а не нули):
  *   • в ходе есть хотя бы одно сообщение ассистента;
  *   • у КАЖДОГО есть `time.completed` (шаг закончен; оборванный шаг его не имеет);
- *   • у КАЖДОГО есть объект `tokens` с числовыми input/output (отсутствие — не ноль).
+ *   • у КАЖДОГО измерены input, output, cache.read и cache.write (отсутствие — не ноль).
  * Время конца хода — наибольшее `time.completed` среди шагов: НАБЛЮДАЕМОЕ время, не момент прихода
  * `session.idle` в адаптер.
  *
  * ГРАНИЦА ХОДА — сообщение человека (`chat.message`): `begin(sessionId)` обнуляет копилку этой сессии.
  */
 
-export interface StepUsage {
-  input: number
-  output: number
-  cacheRead: number
-  cacheWrite: number
-  /** time.completed, мс от эпохи; null — шаг не закончен. */
-  completedAt: number | null
-  /** Есть ли у сообщения измеренные токены (объект tokens с числовыми input и output). */
-  measured: boolean
-}
+export type StepUsage = { completedAt: number | null } & (
+  | { measured: false }
+  | { measured: true; input: number; output: number; cacheRead: number; cacheWrite: number }
+)
 
 export type TurnSum =
   | { ok: true; input: number; output: number; cacheRead: number; cacheWrite: number; endedAt: number; steps: number }
@@ -46,19 +40,11 @@ export function stepFromMessageEvent(event: any): { sessionId: string; messageId
   if (typeof info.sessionID !== 'string' || !info.sessionID) return null
   if (typeof info.id !== 'string' || !info.id) return null
   const t = info.tokens
-  const measured = !!t && typeof t === 'object' && isNum(t.input) && isNum(t.output)
-  return {
-    sessionId: info.sessionID,
-    messageId: info.id,
-    step: {
-      input: measured ? t.input : 0,
-      output: measured ? t.output : 0,
-      cacheRead: measured && isNum(t.cache?.read) ? t.cache.read : 0,
-      cacheWrite: measured && isNum(t.cache?.write) ? t.cache.write : 0,
-      completedAt: isNum(info.time?.completed) ? info.time.completed : null,
-      measured,
-    },
-  }
+  const completedAt = isNum(info.time?.completed) ? info.time.completed : null
+  const step: StepUsage = isNum(t?.input) && isNum(t.output) && isNum(t.cache?.read) && isNum(t.cache.write)
+    ? { completedAt, measured: true, input: t.input, output: t.output, cacheRead: t.cache.read, cacheWrite: t.cache.write }
+    : { completedAt, measured: false }
+  return { sessionId: info.sessionID, messageId: info.id, step }
 }
 
 export class TurnUsageTracker {

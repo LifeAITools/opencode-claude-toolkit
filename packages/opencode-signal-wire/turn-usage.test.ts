@@ -54,6 +54,15 @@ describe('turn sum from message events', () => {
     expect(t2.sum('ses_a')).toEqual({ ok: false, why: 'step_without_usage' })
   })
 
+  test('missing or invalid cache counters suppress the entire turn', () => {
+    for (const cache of [undefined, { read: 1 }, { write: 0 }, { read: null, write: 0 }, { read: 1, write: -1 }]) {
+      const t = new TurnUsageTracker(); t.begin('ses_a')
+      feed(t, ev('m1', { tokens: tok(1, 2, 3, 4), completed: 100 }))
+      feed(t, ev('m2', { tokens: { input: 5, output: 6, cache }, completed: 500 }))
+      expect(t.sum('ses_a')).toEqual({ ok: false, why: 'step_without_usage' })
+    }
+  })
+
   test('a genuine zero is a zero: measured tokens of 0 with a completed step count', () => {
     const t = new TurnUsageTracker(); t.begin('ses_a')
     feed(t, ev('m1', { tokens: tok(0, 0), completed: 500 }))

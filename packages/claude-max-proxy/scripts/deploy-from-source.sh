@@ -17,8 +17,9 @@
 # NEVER hand-edit $INSTALLED again. Edit source, run this.
 #
 # Usage:
+# On the DSH host use node bin/fleet-proxy-update.mjs in dsh-signal-wire-prototype to pause new model calls first.
 #   bash deploy-from-source.sh --dry-run   # show what would change, no writes
-#   bash deploy-from-source.sh --wait-codex  # wait for outstanding Codex streams before restart
+#   bash deploy-from-source.sh --wait-codex  # wait for Codex journal plus all active HTTP streams
 #   bash deploy-from-source.sh             # backup -> build -> deploy -> restart -> verify
 set -euo pipefail
 
@@ -638,11 +639,22 @@ if [ -n "${PORT_PID:-}" ] && [ "$PORT_PID" != "$UNIT_PID" ]; then
   exit 1
 fi
 
-# Streaming calls return a Response before the client finishes reading. When requested,
-# wait for the running process to finish Codex streams immediately before the restart.
+# Every deployment must check the serving process, including OD and Go SSE.
+# --wait-codex retains the extra journal check, but it cannot authorize a stop.
+# Check PID ownership immediately before systemctl, within RestartGate's lease.
+reserve_restart() {
+  local pid
+  pid=$(systemctl --user show claude-max-proxy.service -p MainPID --value)
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  if [[ "$pid" != 0 ]]; then
+    python3 "$PROXY_PKG_DIR/scripts/prepare_restart.py" "$pid" || return 1
+    [[ "$(systemctl --user show claude-max-proxy.service -p MainPID --value)" == "$pid" ]] || return 1
+  fi
+}
 if [[ "${1:-}" == "--wait-codex" && "${UNIT_PID:-0}" != 0 ]]; then
   python3 "$PROXY_PKG_DIR/scripts/codex_pending.py" "$UNIT_PID"
 fi
+reserve_restart
 
 # 5. Restart both services
 systemctl --user restart claude-max-proxy.service
@@ -659,6 +671,7 @@ if ! echo "$H" | grep -q '"ok":true'; then
   log "UNHEALTHY — automatic rollback from $BK"
   [ -d "$BK/bin" ] && cp -a "$BK/bin/." "$INSTALLED/bin/"
   [ -d "$BK/config" ] && rsync -a "$BK/config/" "$INSTALLED/config/"
+  reserve_restart
   systemctl --user restart claude-max-proxy.service
   exit 1
 fi

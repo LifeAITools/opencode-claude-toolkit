@@ -4,7 +4,7 @@ import type { ByteRef, ByteMatch } from './codex-bytes.js'
  * Какой `session_id` дверь Codex отдаёт поставщику (слово фаундера 14.12.2026, TG 108035/108040).
  *
  * Чужие замеры (openclaw#192318, openai/codex#44716) и наш опыт говорят: кэш ChatGPT привязан к ЗАГОЛОВКУ session_id,
- * а не к prompt_cache_key. Пока заголовок равен номеру сессии, новая сессия читает общую голову (~13k токенов) соседа
+ * (это наблюдение, не гарантия). Для common-v2 согласуем также prompt_cache_key. Пока заголовок равен номеру сессии, новая сессия читает общую голову (~13k токенов) соседа
  * только случайно: 472 из 797 новых сессий (59%) на первом ходе не прочитали из кэша ничего.
  * Опыт 14.12 (research/codex-session-id-two-heads-probe.py): под ОДНИМ номером две разные головы друг друга не затирают.
  *
@@ -17,6 +17,9 @@ import type { ByteRef, ByteMatch } from './codex-bytes.js'
  *   - ТОЛЬКО новая сессия (рождена после включения) с известным размером. Стоимость проверяет отдельный страж перед отправкой.
  *     Группа решается один раз (реестр рождений хранит её на диске) и до конца жизни сессии
  *     не меняется — смена заголовка посреди разговора стоила бы холодной записи всего контекста.
+ *   - DSH common-v2: для новых сессий с явной отметкой упаковщика commonFamily
+ *     группирует переведённое начало. Полный хэш инструментов по-прежнему проверяет
+ *     assessCodexInput. Старые имена и клиенты без отметки остаются на схеме ниже.
  *   - ВЁДРА (слово фаундера 14.12 «добавляй», договорено с владельцем dsh): общее имя = `shared:<модель>:<хэш ВСЕГО тела tools>:<ведро>`.
  *     Предел поставщика ~15 запросов в минуту на одно имя (документация обычного API; для подписки не проверен), поэтому поток модели
  *     распределяется по префиксу и нагрузке (без селектора — по хэшу сессии). Ведро решается один раз при рождении вместе с группой и не меняется.
@@ -67,14 +70,26 @@ function fingerprint(text: string) {
   return { blocks, exact: digest(text), length: bytes.length }
 }
 
-export type Lineage = { trunk: string; parent: string | null }
+export type Lineage = { trunk: string; parent: string | null; commonLayout?: true }
+
+// A DSH common-v2 birth deliberately puts variable declarations at the end.
+// Group on BOTH leading byte ranges, scoped by account, model (in the header)
+// and tool choice. This is placement only: never discount first-turn risk.
+// A version in the persisted bucket keeps legacy routes and keys immutable.
+export function commonFamily(account: string, tools: unknown[], instructions: string, choice: unknown) {
+  const t = Buffer.from(JSON.stringify(tools)), i = Buffer.from(instructions)
+  if (t.length < 4096 || i.length < 1024) return
+  return 'v2-' + createHash('sha256').update(JSON.stringify([account,choice ?? null]))
+    .update(t.subarray(0,4096)).update(i.subarray(0,1024)).digest('hex').slice(0,24)
+}
+export const commonBucket = (name:string) => /^shared:[^:]+:v2-[0-9a-f]{24}:[0-9]+$/.test(name)
 type Recent = { accountHash?: string; snapshot?: ByteRef; trunk?: string; at: number; name: string; head: ReturnType<typeof fingerprint> }
 
 // One sample per completed session. Only hashes and lengths leave the selector.
 export type BucketAudit = {
   at: number; cap: number; loads: number[]; selected: number
-  neighbour?: Pick<ByteMatch, 'instructionPrefixBytes' | 'inputPrefixBytes' | 'wirePrefixBytes' | 'sameInstructions'>
-  candidates: Array<{ bucket: number; id: string; prefixBytes: number; inputPrefixBytes?: number; wirePrefixBytes?: number; exact: boolean; affinity: number; at: number }>
+  neighbour?: {comparedInputBytes?:number} & Partial<Pick<ByteMatch,'toolPrefixBytes' | 'sameTools'>> & Pick<ByteMatch, 'instructionPrefixBytes' | 'inputPrefixBytes' | 'wirePrefixBytes' | 'sameInstructions'>
+  candidates: Array<{ bucket: number; id: string; toolPrefixBytes?: number; sameTools?: boolean; prefixBytes: number; inputPrefixBytes?: number; wirePrefixBytes?: number; exact: boolean; affinity: number; at: number }>
 }
 
 export class SharedNameLoad {
@@ -122,7 +137,7 @@ export class SharedNameLoad {
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
   }
 
-  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef) => ByteMatch | undefined, accountHash?: string): number {
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
     const loads = Array.from({ length: n }, (_, i) => this.perMinute(namePrefix + ':' + i))
     const min = Math.min(...loads)
@@ -131,6 +146,7 @@ export class SharedNameLoad {
     let best = loads.findIndex(load => load < cap || (min >= cap && load === min))
     const candidates: BucketAudit['candidates'] = []
     let neighbour: BucketAudit['neighbour']
+    let longestTools = -1
     let longest = -1, nearest = -1, latest = -1
     for (const [id, r] of this.recent) {
       if (now < r.at || now - r.at >= RECENT_MS || (accountHash && r.accountHash !== accountHash)) continue
@@ -138,8 +154,14 @@ export class SharedNameLoad {
       if (r.name !== namePrefix + ':' + i || loads[i] === undefined) continue
       const excluded = loads[i]! >= cap && loads[i] !== min
       if (excluded && !audit) continue
-      const match = r.snapshot && compare?.(r.snapshot)
-      if (match && (!match.sameTools || !match.sameChoice)) continue
+      const match = r.snapshot && compare?.(r.snapshot,r.name)
+      const common = commonBucket(r.name)
+      // No credit from metadata alone across toolsets. Require a verified
+      // capture and the exact prefix bytes used to derive this family.
+      if (common && (!match || !match.sameKey || !match.sameChoice ||
+          (match.toolPrefixBytes ?? 0)<4096 || match.instructionPrefixBytes<1024)) continue
+      if (!common && match && (!match.sameTools || !match.sameChoice)) continue
+      const tools = common && match ? (match.sameTools ? Number.MAX_SAFE_INTEGER : match.toolPrefixBytes!) : 0
       let length = 0
       if (match) length = match.instructionPrefixBytes + (match.sameInstructions ? 1 : 0)
       else if (head.exact === r.head.exact) length = head.length + 1
@@ -151,16 +173,19 @@ export class SharedNameLoad {
       }
       // Translated bytes take precedence. Break ties by direct reference, family, then recency.
       const affinity = lineage?.parent === id ? 2 : lineage && lineage.trunk === r.trunk ? 1 : 0
-      const inputPrefixBytes = match?.sameInstructions ? match.inputPrefixBytes : undefined
-      if (audit) candidates.push({ inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
-        exact: head.exact === r.head.exact, affinity, at: r.at })
+      const inputPrefixBytes = match?.sameTools && match.sameInstructions ? match.inputPrefixBytes : undefined
+      if (audit) candidates.push({ ...(common && {toolPrefixBytes: match?.toolPrefixBytes, sameTools:match?.sameTools}), inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
+        exact: (!common || match?.sameTools === true) && head.exact === r.head.exact, affinity, at: r.at })
       if (excluded) continue
       length += inputPrefixBytes ?? 0
-      if (length > longest || (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))) {
+      if (tools > longestTools || (tools === longestTools && (length > longest ||
+          (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))))) {
+        longestTools = tools
         neighbour = match && {
+          ...(common && {sameTools:match.sameTools, toolPrefixBytes:match.toolPrefixBytes, comparedInputBytes:match.inputPrefixBytes}),
           instructionPrefixBytes: match.instructionPrefixBytes,
           sameInstructions: match.sameInstructions,
-          inputPrefixBytes: match.sameInstructions ? match.inputPrefixBytes : 0,
+          inputPrefixBytes: inputPrefixBytes ?? 0,
           wirePrefixBytes: match.wirePrefixBytes,
         }
         nearest = affinity

@@ -502,3 +502,32 @@ test('early context failure reaches intermediaries as HTTP 400 without completio
   expect(events.some(e => e.kind === 'CODEX_COMPLETE')).toBe(false)
   expect(seen).toHaveLength(1)
 })
+
+test('common-v2 birth aligns header and key across two roles and keeps both after restart',async()=>{
+  const {createHash}=await import('node:crypto')
+  const {d,seen}=deps({lineageDir:dir})
+  d.config.codexSharedSessionPercent=100
+  const request = (role:string)=>({
+    model:'gpt-6.2-sol',system:'common '.repeat(240)+role,
+    tools:[{name:'read',description:'x'.repeat(5000),input_schema:{type:'object'}},
+      ...(role==='lead'?[{name:'extra',description:'extra',input_schema:{type:'object'}}]:[])],
+    messages:[{role:'user' as const,content:'ping'}]
+  })
+  for(const role of ['lead','reviewer']){
+    const id=createHash('sha256').update(role).digest('hex').slice(0,32)
+    writeFileSync(join(dir,id+'.json'),JSON.stringify({parent:null,trunk:id,order:{prefixLayout:'common-v2'}}))
+    await (await serveCodexRequest(request(role),{sessionId:role},d)).text()
+  }
+  const header=seen[0].headers.session_id
+  expect(header).toMatch(/^shared:gpt-6\.2-sol:v2-[a-f0-9]{24}:0$/)
+  d.config.codexSharedSessionPercent=0
+  d.births=new CodexBirthRegistry(join(dir,'births.json'),()=>now)
+  await (await serveCodexRequest(request('lead'),{sessionId:'lead'},d)).text()
+  expect(seen).toHaveLength(3)
+  for(const item of seen){
+    expect(item.headers.session_id).toBe(header)
+    expect(item.body.prompt_cache_key).toBe(header)
+  }
+  expect(seen[0].body.tools).toHaveLength(2)
+  expect(seen[1].body.tools).toHaveLength(1)
+})

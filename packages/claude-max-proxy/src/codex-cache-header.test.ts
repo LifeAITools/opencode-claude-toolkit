@@ -200,3 +200,29 @@ test('30 minute sliding window, no renewal by reads or restart, account scoped',
   now += 1
   expect(pick()).toBe(0)
 })
+
+test('DSH family groups common bytes across roles with account and choice isolation', async()=>{
+  const {commonFamily}=await import('./codex-cache-header')
+  const shared='rules'.repeat(250)
+  const tools=[{name:'read',description:'D'.repeat(4500)}]
+  const family=commonFamily('a',tools,shared+'role1',null)!
+  expect(family).toMatch(/^v2-[a-f0-9]{24}$/)
+  expect(commonFamily('a',[...tools,{name:'extra'}],shared+'role2',null)).toBe(family)
+  expect(commonFamily('a',tools,shared,'required')).not.toBe(family)
+  expect(commonFamily('b',tools,shared,null)).not.toBe(family)
+  expect(commonFamily('a',tools,'other'+shared,null)).not.toBe(family)
+  expect(commonFamily('a',[],shared,null)).toBeUndefined()
+  const prefix='shared:model:'+family
+  const load=new SharedNameLoad(()=>1000)
+  for(const i of [1,2])load.complete('s'+i,prefix+':'+i,shared,undefined,{file:String(i),sha256:'fake'},'a')
+  let audit:any
+  const pick=(valid:boolean)=>load.pickBucket(prefix,3,2,shared,undefined,v=>audit=v,
+    ref=>({inputPrefixBytes:ref.file==='1'?90000:1, sameChoice:true,sameTools:false,sameInstructions:true,
+      sameKey:valid,toolPrefixBytes:ref.file==='1'?4200:4500,instructionPrefixBytes:1100,
+      oldWireBytes:120000,wireBytes:120000,wirePrefixBytes:80000,oldInputBytes:90100,inputBytes:90100}),'a')
+  expect(pick(true)).toBe(2)
+  expect(audit.neighbour).toMatchObject({sameTools:false,toolPrefixBytes:4500,inputPrefixBytes:0,comparedInputBytes:1})
+  load.record(prefix+':2'); load.record(prefix+':2')
+  expect(pick(true)).toBe(1)
+  expect(pick(false)).toBe(0)
+})

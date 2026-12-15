@@ -7,7 +7,7 @@ export interface ByteRef { active?: string; file: string; sha256: string }
 export interface ByteMatch {
   wirePrefixBytes: number; oldWireBytes: number; wireBytes: number
   inputPrefixBytes: number; oldInputBytes: number; inputBytes: number
-  instructionPrefixBytes: number; sameInstructions: boolean; sameTools: boolean
+  toolPrefixBytes?: number; instructionPrefixBytes: number; sameInstructions: boolean; sameTools: boolean
   sameChoice: boolean; sameKey: boolean
 }
 
@@ -28,13 +28,16 @@ export function compareBytes(old: Buffer, raw: Buffer, body: ResponsesRequest): 
   const prior = JSON.parse(old.toString('utf8')) as ResponsesRequest
   const a = Buffer.from(JSON.stringify(prior.input).slice(0, -1))
   const b = Buffer.from(JSON.stringify(body.input).slice(0, -1))
+  const oldTools = Buffer.from(JSON.stringify(prior.tools ?? []))
+  const newTools = Buffer.from(JSON.stringify(body.tools ?? []))
   const before = Buffer.from(prior.instructions ?? '')
   const after = Buffer.from(body.instructions ?? '')
   return {
     wirePrefixBytes: commonBytes(old, raw), oldWireBytes: old.length, wireBytes: raw.length,
     inputPrefixBytes: commonBytes(a, b), oldInputBytes: a.length, inputBytes: b.length,
     instructionPrefixBytes: commonBytes(before, after), sameInstructions: before.equals(after),
-    sameTools: JSON.stringify(prior.tools) === JSON.stringify(body.tools),
+    toolPrefixBytes: commonBytes(oldTools, newTools),
+    sameTools: (prior.tools === undefined) === (body.tools === undefined) && oldTools.equals(newTools),
     sameChoice: JSON.stringify(prior.tool_choice) === JSON.stringify(body.tool_choice),
     sameKey: prior.prompt_cache_key === body.prompt_cache_key,
   }

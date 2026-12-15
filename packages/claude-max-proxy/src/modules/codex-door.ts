@@ -38,7 +38,7 @@ import { CodexAuthError, CodexTokenStore, type CodexAuth } from '../codex-token.
 import { consumeConsent, loadKeepaliveConfig } from '@life-ai-tools/claude-code-sdk'
 import { assessCodexInput, COLD_LIMIT, recentCodexTurns } from '../codex-cold-guard.js'
 import { appendCodexUsage, roleFromInstructions, type CodexUsageRow } from '../codex-usage-ledger.js'
-import { chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
+import { commonBucket, commonFamily, chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
 import { isCodexEffort, resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
 import {
   translateToResponsesBody,
@@ -88,9 +88,9 @@ export function readLineage(dir: string | undefined, session: string): Lineage |
   if (!dir) return
   const id = createHash('sha256').update(session).digest('hex').slice(0, 32)
   try {
-    const { trunk, parent } = JSON.parse(readFileSync(join(dir, id + '.json'), 'utf8'))
+    const { trunk, parent, order } = JSON.parse(readFileSync(join(dir, id + '.json'), 'utf8'))
     const valid = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{32}$/.test(v)
-    if (valid(trunk) && (parent === null || valid(parent))) return { trunk, parent }
+    if (valid(trunk) && (parent === null || valid(parent))) return { trunk, parent, ...(order?.prefixLayout === 'common-v2' && {commonLayout:true as const}) }
   } catch { /* Older or non-DSH client. Select using the translated prefix alone. */ }
 }
 
@@ -491,10 +491,23 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const headDigest = () => digest ??= createHash('sha256')
     .update(JSON.stringify([body.model, (translation.body as any).tools ?? [], instructions])).digest('hex')
   const lineage = !knownBefore ? readLineage(deps.lineageDir, sessionId) : undefined
-  // The byte comparison, capture and actual POST use one serialization.
-  const wireBody = JSON.stringify(translation.body)
-  const raw = Buffer.from(wireBody)
-  const match = matchCapture(previous?.cache?.snapshot, raw, translation.body, deps.activeBytes)
+  const family = lineage?.commonLayout ? commonFamily(auth.accountId!, translation.body.tools ?? [],
+    instructions, translation.body.tool_choice) : undefined
+  // Score the actual bytes for each candidate key. The winner's serialization
+  // is then used unchanged for the guard, dump and POST. Never change the
+  // durable caller id used by grants, session journals or provider accounting.
+  const variants = new Map<string,{body:typeof translation.body;wireBody:string;raw:Buffer<ArrayBuffer>}>()
+  const variant = (name:string) => {
+    const key = commonBucket(name) ? name : sessionId
+    let row = variants.get(key)
+    if (!row) {
+      const body = key === sessionId ? translation.body : {...translation.body,prompt_cache_key:key}
+      const wireBody = JSON.stringify(body)
+      row = {body,wireBody,raw:Buffer.from(wireBody)}
+      variants.set(key,row)
+    }
+    return row
+  }
   let placement: CodexUsageRow['placement']
   const cacheHeader = (() => {
     const fixed = deps.births.armOf(sessionId)
@@ -505,15 +518,23 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     const choice = chooseCacheSessionHeader({
       sessionId, model: body.model, role: sessionRole(sessionId, body), percent: cfg.codexSharedSessionPercent ?? 0,
       bornAfterEnable: !knownBefore && !previous && isFirstTurn(body), approxTokens: approxTokens(body),
-      toolsHash: headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
+      toolsHash: family ?? headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
       pickBucket: (prefix) => {
         return load.pickBucket(prefix, buckets, cap, instructions, lineage, view => { placement = view },
-          ref => matchCapture(ref, raw, translation.body, deps.activeBytes),
+          (ref,name) => {
+            const v = variant(name)
+            return matchCapture(ref, v.raw, v.body, deps.activeBytes)
+          },
           createHash('sha256').update(auth.accountId!).digest('hex'))
       },
     })
     return choice
   })()
+  const selected = variant(cacheHeader.arm === 'shared' ? cacheHeader.value : '')
+  translation.body = selected.body
+  const {wireBody,raw} = selected
+  variants.clear()
+  const match = matchCapture(previous?.cache?.snapshot,raw,translation.body,deps.activeBytes)
   const cache = assessCodexInput({
     model: body.model, name: cacheHeader.value, account: auth.accountId, known: knownBefore,
     match, choiceHash: createHash('sha256').update(JSON.stringify(translation.body.tool_choice ?? null)).digest('hex'),
@@ -655,9 +676,9 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       bucket: cacheHeader.arm === 'shared' ? cacheHeader.value : undefined,
       bytes: raw.length, source: match ? 'previous' : ref ? 'neighbour' : 'none',
       wire: ref?.wirePrefixBytes, instructions: ref?.instructionPrefixBytes,
-      input: match || ref?.sameInstructions ? ref?.inputPrefixBytes : undefined,
+      input: match || (ref?.sameInstructions && ref.sameTools !== false) ? ref?.inputPrefixBytes : undefined,
       sameInstructions: ref?.sameInstructions,
-      sameTools: match?.sameTools ?? (ref ? true : undefined),
+      sameTools: ref?.sameTools ?? (ref ? true : undefined),
     })
   }
   const rate = parseCodexRateHeaders(upstream.headers)
@@ -695,7 +716,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       catch { emit({ level: 'warn', kind: EVENT.CODEX_ERROR, sessionId, msg: 'confirmed snapshot unavailable' }) }
     }
     if (cacheHeader.arm === 'shared' && !headChanged && final && usage.input_tokens + usage.cached_tokens > 0
-        && cacheHeader.value.startsWith('shared:' + body.model + ':' + headHashes.toolsHash + ':')) {
+        && (commonBucket(cacheHeader.value) || cacheHeader.value.startsWith('shared:' + body.model + ':' + headHashes.toolsHash + ':'))) {
       load.complete(sessionId, cacheHeader.value, instructions, trunk, cache.snapshot, cache.accountHash)
       saveBuckets()
     }

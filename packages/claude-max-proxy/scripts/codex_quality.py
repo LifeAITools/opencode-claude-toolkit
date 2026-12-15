@@ -114,7 +114,7 @@ def quality(rows, births, owners, end):
         kind = owner.get('kind', 'unknown')
         base = dict(sessionId=sid, model=r['model'], arm=arm, bucket=names.get(sid),
                     trunk=r.get('trunk') or births.get('heads', {}).get(sid, {}).get('trunk'), kind=kind, project=owner.get('project'), profession=owner.get('profession'),
-                    at=r['at'], cached=r['cachedIn'], fresh=r['freshIn'], total=total,
+                    counter=r.get('cacheCounter'), at=r['at'], cached=r['cachedIn'], fresh=r['freshIn'], total=total,
                     readPct=round(100 * r['cachedIn'] / total, 2))
         is_first = sid not in seen and 'first_turn' in cache.get('risk', []) and 0 < born <= at
         seen.add(sid)
@@ -142,16 +142,21 @@ def quality(rows, births, owners, end):
                     reasons.append('birth_head_drift')
                 prev_total = last['freshIn'] + last['cachedIn'] if last else 0
                 expected = min(prev_total, total)
-                if not r['cachedIn']:
+                change = break_facts(cache.get('match'))
+                if change and (change['changed'] or not change['identicalHistory']):
+                    reasons.append('snapshot_changed')
+                if r.get('cacheCounter') in ('missing','invalid'):
+                    reasons.append('counter_unavailable')
+                elif not r['cachedIn']:
                     reasons.append('zero_read')
-                if expected >= 10000 and r['cachedIn'] < expected * .8:
+                if r.get('cacheCounter') not in ('missing','invalid') and expected >= 10000 and r['cachedIn'] < expected * .8:
                     reasons.append('low_previous_prefix_reuse')
                 if r['freshIn'] >= 50000:
                     reasons.append('large_fresh')
                 if reasons:
                     causes.update(set(reasons))
                     alerts.append(dict(base, reasons=reasons, idleMs=cache.get('idleMs'),
-                                       previousInput=prev_total, approved=r.get('approved')))
+                                       previousInput=prev_total, change=change, approved=r.get('approved')))
         prior[sid] = r
 
     recent = defaultdict(deque)
@@ -167,7 +172,9 @@ def quality(rows, births, owners, end):
         shared = [c for c in candidates if c[2]['bucket']]
         same = [c for c in shared if c[2]['bucket'] == base['bucket']]
         nearest = (same or shared or candidates)
-        if base['cached']:
+        if base.get('counter') in ('missing','invalid'):
+            result = 'counter_unavailable'
+        elif base['cached']:
             result = 'read_observed'
         elif not all(head):
             result = 'missing_hashes'
@@ -246,6 +253,129 @@ def previous_roots(root, report, rows, births, owners):
         history[binding].append(row)
 
 
+
+def break_facts(match):
+    """What changed locally, independently of any provider cache counter."""
+    if not match:
+        return None
+    changed = [key[4:].lower() for key in ('sameKey', 'sameTools', 'sameInstructions', 'sameReasoning', 'sameChoice')
+               if match.get(key) is False]
+    old, new, common = (match.get(k) for k in ('oldInputBytes', 'inputBytes', 'inputPrefixBytes'))
+    if not all(type(v) is int and v >= 0 for v in (old, new, common)) or common > min(old, new):
+        return None
+    return dict(changed=changed, prefixBytes=common, replacedBytes=min(old, new) - common,
+                removedBytes=max(0, old-new), growthBytes=max(0, new-old),
+                identicalHistory=old == common, sharedMessages=match.get('sharedMessageBytes'))
+
+
+def warm_tail(root, prior, match):
+    """Diagnostic only. A matching string must NEVER grant a guard bypass."""
+    snapshot = (prior.get('cache') or {}).get('snapshot') or {}
+    name = snapshot.get('file') or ''
+    if not re.fullmatch(r'proxy-no-port-\d+-\d+', name):
+        return False
+    try:
+        # Only inspect a blocked history change. Release the raw bytes before
+        # publishing, and refuse a rotated slot or an unrelated earlier step.
+        path = root / 'proxy-body-dumps' / (name + '.json')
+        if path.is_symlink() or path.stat().st_size > 16 * 1024 * 1024:
+            return False
+        body = path.read_bytes()
+        if sha256(body).hexdigest() != snapshot.get('sha256'):
+            return False
+        inputs = json.loads(body)['input']
+        marker = dict(type='message', role='user', content=[dict(type='input_text',
+                      text='keepalive: прогрев префикса, отвечать не нужно')])
+        if not inputs or inputs[-1] != marker:
+            return False
+        # The previous real payload ends BEFORE the added comma and marker.
+        # A partial match in an older message is not a keepalive-only change.
+        tail = json.dumps(marker, ensure_ascii=False, separators=(',', ':')).encode()
+        return (match['oldInputBytes'] == prior['cache']['inputBytes'] and
+                0 < match['oldInputBytes'] - match['inputPrefixBytes'] <= len(tail))
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        return False
+
+
+def startup_receipts(root, report, rows, end):
+    # The latest same-model session may not be the winner. Bind the comparison
+    # to BOTH hashes from the actual placement record. Do not copy prompts,
+    # account IDs or credentials into the minute report. Keep verified counts
+    # across rotation of the bounded body dump directory.
+    old = {(v['sessionId'], v['at']): v for v in
+           load(root / 'codex-cache-quality.json', {}).get('firstTurns', [])}
+    by_time = {(r['sessionId'], r['at']): r for r in rows}
+    by_digest = {}
+    for r in rows:
+        snap = (r.get('cache') or {}).get('snapshot') or {}
+        if snap.get('sha256'):
+            by_digest[(sha256(r['sessionId'].encode()).hexdigest()[:32], snap['sha256'])] = r
+    outcomes = Counter()
+    for b in report['firstTurns']:
+        key = b['sessionId'], b['at']
+        r = by_time[key]
+        forecast = r.get('forecast') or {}
+        placement = r.get('placement') or {}
+        selected = placement.get('winner') or {}
+        neighbour = placement.get('neighbour') or {}
+        before = by_digest.get((selected.get('id'), selected.get('sha256')))
+        snapshot = (r.get('cache') or {}).get('snapshot') or {}
+        measured = r.get('cacheCounter') == 'reported'
+        actual = r['cachedIn'] if measured else None
+        predicted = forecast.get('read')
+        result = ('unknown' if not measured else 'hit' if actual else
+                  'miss_with_overlap' if forecast.get('messageBytes') else 'cold')
+        outcomes[result] += 1
+        detail = dict(result=result, approved=r.get('approved'), counter=r.get('cacheCounter'),
+                      reportedRead=actual, predictedRead=predicted, medianRead=forecast.get('median'),
+                      delta=actual-predicted if measured and isinstance(predicted, int) else None,
+                      fullMessageBytes=forecast.get('messageBytes'), ageMs=forecast.get('ageMs'),
+                      toolsEqual=neighbour.get('sameTools'), instructionsEqual=neighbour.get('sameInstructions'))
+        b['startup'] = detail
+        if before and before['at'] < r['at']:
+            detail['selectedSession'] = before['sessionId']
+            detail['sameAccount'] = bool((r.get('cache') or {}).get('accountHash')) and (
+                r['cache']['accountHash'] == before['cache'].get('accountHash'))
+        if selected.get('sha256') and snapshot.get('sha256'):
+            pair = [selected['sha256'], snapshot['sha256']]
+            detail['pair'] = pair
+            prior = old.get(key, {}).get('startup') or {}
+            check = prior.get('verified') if prior.get('pair') == pair else None
+            if not check and 'selectedSession' in detail:
+                check = compare_roots(root, before['cache']['snapshot'], snapshot)
+            if check:
+                detail['verified'] = check
+    report['startupResults'] = outcomes
+    # Blocked attempts never have usage. Show their byte delta separately,
+    # never as a provider miss, even when a later retry succeeds.
+    previous = load(root / 'codex-cache-quality.json', {}).get('blockedChanges', [])
+    verified_tails = {(item['sessionId'], item['at']) for item in previous if item.get('keepaliveTail')}
+    blocked = []
+    history = defaultdict(list)
+    for entry in sorted(rows, key=lambda x: x['at']):
+        history[entry['sessionId']].append(entry)
+    path = root / 'codex-cold-decisions.jsonl'
+    if path.exists():
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    if row['decision'] != 'blocked' or not end-WINDOW <= stamp(row['at']) < end:
+                        continue
+                    change = break_facts(row.get('match'))
+                    if change:
+                        key = row['sessionId'], row['at']
+                        prior = next((v for v in reversed(history[key[0]]) if v['at'] < key[1]), None)
+                        if key in verified_tails or (prior and not change['identicalHistory'] and
+                                                     warm_tail(root, prior, row['match'])):
+                            change['keepaliveTail'] = True
+                        blocked.append(dict(sessionId=row['sessionId'], at=row['at'],
+                                            reason=row.get('reason'), **change))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+    report['blockedChanges'] = blocked
+
+
 def update_quality(root, births, owners, end):
     rows = []
     for path in (root / 'codex-usage').glob('codex-usage-*.jsonl'):
@@ -262,5 +392,6 @@ def update_quality(root, births, owners, end):
     report = quality(rows, births, owners, end)
     packer_checks(root, report, births, owners)
     previous_roots(root, report, rows, births, owners)
+    startup_receipts(root, report, rows, end)
     store(root / 'codex-cache-quality.json', report)
-    return dict(byteChecks=report['byteChecks'], bucketResults=report['bucketResults'], packerResults=report['packerResults'], firstResults=report['firstResults'], continuationSignals=report['continuationSignals'])
+    return dict(startupResults=report['startupResults'], blockedChanges=len(report['blockedChanges']), byteChecks=report['byteChecks'], bucketResults=report['bucketResults'], packerResults=report['packerResults'], firstResults=report['firstResults'], continuationSignals=report['continuationSignals'])

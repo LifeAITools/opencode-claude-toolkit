@@ -18,12 +18,25 @@ export function splitOrganisation(input: unknown[]): unknown[] {
       typeof text !== 'string' || !text.startsWith(open + 'Знания организации.') ||
       !text.endsWith(close) || text.indexOf('</system-reminder>') !== text.length - close.length + 1 ||
       text.indexOf('<system-reminder>',1) !== -1) return input
-  const at = text.indexOf('\n- **project:')
+  // Keep the original v3 encoding for existing sessions. New DSH RulePacker
+  // scopes are already sorted by the signed layout, including any overrides.
+  // Never manufacture boundaries from headings inside a rule or its rationale.
+  const project = '\n## Правила текущего проекта\n'
+  const context = '\n\n## Контекст сессии\n'
+  const scoped = text.startsWith(open + 'Знания организации. Правила обязательны. При пересечении соблюдай более строгое.\n## Общие правила для всех проектов\n')
+  const at = text.indexOf(scoped ? project : '\n- **project:')
   const org = text.indexOf('\n- **org:')
   if (org < 0 || at <= org) return input
   // Only message boundaries qualify for implicit reuse. Preserve both user
   // roles, every rule and its order. Never elevate injected text to developer.
   const part = (value:string) => ({...first,content:[{...block,text:value}]})
+  if (scoped) {
+    const end = text.indexOf(context)
+    if (at !== text.lastIndexOf(project) || end <= at || end !== text.lastIndexOf(context) ||
+        !text.startsWith('- **project:',at+project.length)) return input
+    return [part(text.slice(0,at) + close),part(open + text.slice(at+1,end) + close),
+      part(open + text.slice(end+2)),...input.slice(1)]
+  }
   return [part(text.slice(0,at) + close),part(open + text.slice(at+1)),...input.slice(1)]
 }
 

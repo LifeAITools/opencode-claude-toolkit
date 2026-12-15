@@ -457,6 +457,7 @@ const stopCodexLoginNotice = startCodexLoginNotice({ log: (line) => console.erro
 // server.ts is a thin router that loads modules and dispatches.
 
 import { loadModules, matchRoute, type ModuleContext } from './module.js'
+import { RestartGate } from './restart-gate.js'
 import { requireControlAuth } from './control-auth.js'
 import { setCompatVersion } from './openai-translate.js'
 import { detectInstalledCcVersion, resolveCompatVersion } from './cc-version.js'
@@ -566,8 +567,9 @@ emit({
  * Поэтому во время слива дверь ОТВЕЧАЕТ: 503 с Retry-After и понятным текстом.
  * Клиент может повторить сам, а человек видит причину вместо тишины.
  */
+const restartGate = new RestartGate()
 let isDraining = false
-/** Сколько ходов сейчас в полёте — по ним и решается, когда можно уходить. */
+/** Обработчики до возврата Response. Передачу тела учитывает server.pendingRequests. */
 let inFlightRequests = 0
 
 /**
@@ -585,7 +587,11 @@ const server = Bun.serve({
 
   async fetch(req, server) {
     const url = new URL(req.url)
-    if (isDraining && url.pathname !== '/health') {
+    if (!isDraining && req.method === 'POST' && url.pathname === '/admin/prepare-restart') {
+      const denied = requireControlAuth(req, server, ADMIN_TOKEN)
+      return denied ?? restartGate.prepare(req.headers.get('x-proxy-pid'), server.pendingRequests, inFlightRequests)
+    }
+    if ((isDraining || restartGate.held) && url.pathname !== '/health') {
       // Ровно столько, сколько служба обычно поднимается: перезапуск занимает
       // секунды, и просить ждать дольше — врать в другую сторону.
       const retryAfterSec = 5
@@ -615,10 +621,8 @@ const server = Bun.serve({
       const denied = requireControlAuth(req, server, ADMIN_TOKEN)
       if (denied) return denied
     }
-    // Считаем ход в полёте: слив при остановке ждёт именно этого числа, а не
-    // обещания сокета. Стриминговый ответ считается завершённым, когда вернулся
-    // объект ответа — тело дочитывает клиент, и держать ради него остановку
-    // вечно нельзя.
+    // This counter protects async handlers. Do not equate return of a
+    // Response with completion of its SSE stream (see RestartGate).
     inFlightRequests += 1
     try {
       return await route.handler(req, server)
@@ -756,6 +760,7 @@ const DRAIN_MS = Number(process.env.PROXY_DRAIN_MS ?? 20_000)
  * названный в журнале, а не тихий.
  */
 async function shutdown(): Promise<void> {
+  if (isDraining) return
   // Первым делом — сказать новым, что мы уходим. До этой строки они обрывались
   // молча, и человек за дверью видел пустоту (05.09.2026).
   isDraining = true
@@ -769,30 +774,17 @@ async function shutdown(): Promise<void> {
   stopLocalAlert()
   stopKaPurchaseNotice()
   stopCodexLoginNotice()
-  // ProxyClient owns reaper + engine lifecycle. Stopping it cleans everything.
-  proxyClient.stop()
-  if (DRAIN_MS > 0) {
-    // 🔴 ДВЕРЬ ОСТАЁТСЯ ОТКРЫТОЙ ВЕСЬ СЛИВ, И ЭТО ГЛАВНОЕ ОТЛИЧИЕ ОТ ПРЕЖНЕГО.
-    // Раньше здесь стояло `server.stop(false)` — «не принимать новые, дать
-    // текущим закончиться». Текущим он давал, а новые обрывались на уровне
-    // сокета, молча, и всё то время, пока идёт слив (до двадцати секунд).
-    // 05.09.2026 в это окно попал живой вопрос фаундера с телефона: ушёл через
-    // пять секунд после начала остановки и не получил ничего.
-    //
-    // Теперь сокет не закрывается: новые получают 503 с Retry-After (см. fetch),
-    // а уходим мы, когда договорят СВОИ ходы — по счётчику в полёте, а не по
-    // обещанию сокета.
-    const until = Date.now() + DRAIN_MS
-    while (inFlightRequests > 0 && Date.now() < until) {
-      await new Promise((r) => setTimeout(r, 100))
-    }
-    if (inFlightRequests > 0) {
-      console.error(`[shutdown] ${inFlightRequests} запрос(ов) не закончились за ${DRAIN_MS}ms — обрываю`)
-    }
-    server.stop(true)
-  } else {
-    server.stop(true)
+  // Keep the upstream client alive until Bun finishes writing the bodies.
+  // Normal deployments acquire RestartGate before SIGTERM. This deadline
+  // is only a backstop for direct stops or a deployment without the gate.
+  const until = performance.now() + DRAIN_MS
+  const pending = () => Math.max(inFlightRequests, server.pendingRequests)
+  while (pending() > 0 && performance.now() < until) {
+    await Bun.sleep(50)
   }
+  if (pending()) console.error(`[shutdown] forced stop after ${DRAIN_MS}ms, pending=${pending()}`)
+  proxyClient.stop()
+  await server.stop(true)
   // Only clear discovery if WE wrote it (global mode only)
   if (PROXY_MODE === 'global') clearDiscoveryState()
   stopLogger()

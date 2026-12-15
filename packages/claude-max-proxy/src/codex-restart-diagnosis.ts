@@ -104,20 +104,29 @@ export interface LinkEvidence {
  */
 export function verifyRestartLink(i: RestartLinkInput): LinkEvidence {
   const base = (status: LinkStatus, reason: string, at: number | null, pair: LinkEvidence['pair'] = null,
-    timeliness: LinkEvidence['timeliness'] = null): LinkEvidence => ({ status, reason, at, pair, timeliness })
+    timeliness: LinkEvidence['timeliness'] = null): LinkEvidence =>
+    // Выданный результат замораживаем: вызывающий не может переписать пару или вердикт после проверки.
+    Object.freeze({ status, reason, at, pair: pair ? Object.freeze({ ...pair }) : null, timeliness })
   if (i.kind === 'resume') return base('not-applicable', 'resume: признак самоперезапуска не ставится', null)
   if (!i.origin) return base('absent', 'нет restartOrigin: обычный fresh, преемство не заявляется', null)
   if (i.source !== 'synqtask+dsh') return base('refused', 'источник не SynqTask+DSH: наличие объекта в теле не доказательство', i.confirmedAt)
   const o = i.origin
   if (o.version !== 1 || o.requestedVia !== 'self_restart') return base('refused', 'неизвестная версия/вид restartOrigin', i.confirmedAt)
-  const timeOk = (t: number | null): boolean => t === null || (Number.isInteger(t) && t >= 0)
-  if (!timeOk(i.confirmedAt) || !Number.isInteger(i.choiceAt) || i.choiceAt < 0)
-    return base('refused', 'время связки недостоверно: ждём целые неотрицательные мс Unix', null)
+  // Форма v1 закрыта: linkTiming и любые лишние поля живут в lastCommand, а не в restartOrigin.
+  const allowedOrigin = ['version', 'requestedVia', 'actorId', 'targetId', 'finishedSessionId']
+  const extra = Object.keys(o as unknown as Record<string, unknown>).filter((k) => !allowedOrigin.includes(k))
+  if (extra.length) return base('refused', `restartOrigin содержит лишние поля (${extra.join(', ')}): форма v1 закрыта`, i.confirmedAt)
+  const safeInt = (t: number | null): boolean => t === null || (Number.isSafeInteger(t) && t >= 0)
+  if (!safeInt(i.confirmedAt) || !Number.isSafeInteger(i.choiceAt) || i.choiceAt < 0)
+    return base('refused', 'время связки недостоверно: ждём неотрицательные безопасные целые мс Unix', null)
   const filled = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0
   if (!filled(i.requestId) || !filled(o.finishedSessionId) || !filled(i.memberId) || !filled(i.binding) || !filled(i.newSessionId))
     return base('refused', 'неполная связка: нужны requestId, binding, memberId, finishedSessionId и newSessionId (пустые и пробельные не считаются)', i.confirmedAt)
-  if (i.envelopeKind === 'event')
-    return base('refused', 'id конверта — eventId: подстановка вместо requestId запрещена', i.confirmedAt)
+  // Вид конверта обязателен и только request: отсутствие вида не доказывает, что это заявка.
+  if (i.envelopeKind !== 'request')
+    return base('refused', i.envelopeKind === 'event'
+      ? 'id конверта — eventId: подстановка вместо requestId запрещена'
+      : 'вид конверта не назван: отсутствие вида не доказывает, что это заявка', i.confirmedAt)
   if (i.envelopeId !== i.requestId)
     return base('refused', 'id конверта не совпадает с requestId: это не заявка этой связки', i.confirmedAt)
   if (o.actorId !== o.targetId || o.targetId !== i.memberId)
@@ -134,11 +143,16 @@ export function verifyRestartLink(i: RestartLinkInput): LinkEvidence {
       i.previous.order)
   }
   if (i.confirmedAt === null) return base('absent', 'связка не подтверждена к моменту выбора', null)
+  // Только фиксация до первого шага В DSH: linkTiming без краевых пробелов и строго из словаря.
   if (i.linkTiming !== 'before-first-step' && i.linkTiming !== 'after-first-step')
-    return base('unknown', 'момент фиксации пары неизвестен: одинаковая миллисекунда без причинного свидетельства не доказательство', i.confirmedAt)
+    return base('unknown', 'момент фиксации пары неизвестен: нужен lastCommand.linkTiming из словаря, а не догадка', i.confirmedAt)
   if (i.linkTiming === 'after-first-step')
     return base('late', 'фиксация после первого шага: своевременной не считается', i.confirmedAt)
   if (i.confirmedAt > i.choiceAt) return base('late', 'подтверждение позже выбора: исходный выбор не переписывается', i.confirmedAt)
+  // Равные миллисекунды: DSH свидетельствует только порядок у себя и не может удостоверить момент выбора прокси.
+  // Такого достоверного свидетельства сейчас нет — не подтверждаем равенство.
+  if (i.confirmedAt === i.choiceAt)
+    return base('unknown', 'равные миллисекунды: порядка «до выбора прокси» нет ни у DSH, ни у прокси', i.confirmedAt)
   return base('confirmed', 'связка подтверждена до выбора, фиксация до первого шага, пара полная', i.confirmedAt, {
     requestId: i.requestId, memberId: i.memberId, binding: i.binding, finishedSessionId: o.finishedSessionId, newSessionId: i.newSessionId,
   }, 'timely')

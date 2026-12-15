@@ -61,8 +61,8 @@ describe('связка самоперезапуска v1: подтвержден
     expect(verifyRestartLink(link({ linkTiming: 'after-first-step' })).status).toBe('late')
     expect(verifyRestartLink(link({ linkTiming: null })).status).toBe('unknown')
     expect(verifyRestartLink(link({ linkTiming: 'unknown' })).status).toBe('unknown')
-    // Одинаковые миллисекунды — не доказательство своевременности без причинного свидетельства.
-    expect(verifyRestartLink(link({ confirmedAt: NOW, linkTiming: 'before-first-step' })).status).toBe('confirmed')
+    // Равные миллисекунды: DSH свидетельствует только свой порядок, момента выбора прокси у него нет.
+    expect(verifyRestartLink(link({ confirmedAt: NOW, linkTiming: 'before-first-step' })).status).toBe('unknown')
     expect(verifyRestartLink(link({ confirmedAt: NOW, linkTiming: null })).status).toBe('unknown')
     expect(verifyRestartLink(link({ confirmedAt: NOW + 1, linkTiming: 'before-first-step' })).status).toBe('late')
   })
@@ -90,6 +90,33 @@ describe('связка самоперезапуска v1: подтвержден
     expect(e.pair).toBeNull()
   })
 
+  test('времена — только неотрицательные безопасные целые мс', () => {
+    expect(verifyRestartLink(link({ confirmedAt: Number.MAX_SAFE_INTEGER + 1 })).status).toBe('refused')
+    expect(verifyRestartLink(link({ choiceAt: Number.MAX_SAFE_INTEGER + 1 })).status).toBe('refused')
+    expect(verifyRestartLink(link({ confirmedAt: -1 })).status).toBe('refused')
+    expect(verifyRestartLink(link({ confirmedAt: 4.5 })).status).toBe('refused')
+  })
+
+  test('вид конверта обязателен и только request', () => {
+    expect(verifyRestartLink(link({ envelopeKind: null as never })).status).toBe('refused')
+    expect(verifyRestartLink(link({ envelopeKind: 'other' as never })).status).toBe('refused')
+  })
+
+  test('restartOrigin строго по v1: лишние поля, включая linkTiming, отвергаются', () => {
+    const withTiming = { ...link().origin, linkTiming: 'before-first-step' } as never
+    expect(verifyRestartLink(link({ origin: withTiming })).status).toBe('refused')
+    const extra = { ...link().origin, note: 'x' } as never
+    expect(verifyRestartLink(link({ origin: extra })).status).toBe('refused')
+  })
+
+  test('выданный результат заморожен: пара и вердикт не переписываются после проверки', () => {
+    const e = verifyRestartLink(link())
+    expect(Object.isFrozen(e)).toBe(true)
+    expect(Object.isFrozen(e.pair)).toBe(true)
+    expect(Reflect.set(e.pair as object, 'binding', 'other')).toBe(false)
+    expect(e.pair?.binding).toBe('b-1')
+  })
+
   test('объект в теле без удостоверенного источника — отказ, а не доказательство', () => {
     const e = verifyRestartLink(link({ source: 'body' }))
     expect(e.status).toBe('refused')
@@ -114,8 +141,8 @@ describe('связка самоперезапуска v1: подтвержден
     const late = verifyRestartLink(link({ confirmedAt: NOW + 10_000 }))
     expect(late.status).toBe('late')
     expect(late.pair).toBeNull()
-    // Границы времени: ровно в момент выбора — ещё «до выбора»; на миллисекунду позже — поздно.
-    expect(verifyRestartLink(link({ confirmedAt: NOW })).status).toBe('confirmed')
+    // Границы времени: ровно в момент выбора — равенство без свидетельства порядка, не подтверждаем.
+    expect(verifyRestartLink(link({ confirmedAt: NOW })).status).toBe('unknown')
     expect(verifyRestartLink(link({ confirmedAt: NOW + 1 })).status).toBe('late')
     expect(verifyRestartLink(link({ confirmedAt: NOW - 1 })).status).toBe('confirmed')
     const prev = { requestId: 'req-1', memberId: 'm-1', binding: 'b-1', finishedSessionId: 'old-1', newSessionId: 'new-1', order: 'timely' as const }

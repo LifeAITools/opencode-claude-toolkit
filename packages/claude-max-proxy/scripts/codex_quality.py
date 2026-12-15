@@ -9,6 +9,7 @@ from pathlib import Path
 from hashlib import sha256
 
 from codex_attribution import load, store
+from codex_reuse import assess
 
 HORIZON = 1800
 WINDOW = 86400
@@ -369,6 +370,11 @@ def startup_receipts(root, report, rows, end):
                         if key in verified_tails or (prior and not change['identicalHistory'] and
                                                      warm_tail(root, prior, row['match'])):
                             change['keepaliveTail'] = True
+                            # This estimate has no authority over requests or warm leases.
+                            # Only the proxy can revalidate a fresh, real dispatch.
+                            forecast = assess(history[key[0]], row, HORIZON)
+                            if forecast:
+                                change['reuseAtStop'] = forecast
                         blocked.append(dict(sessionId=row['sessionId'], at=row['at'],
                                             reason=row.get('reason'), **change))
                 except (ValueError, KeyError, TypeError, AttributeError):

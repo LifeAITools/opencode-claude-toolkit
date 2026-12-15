@@ -579,9 +579,13 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     previous.freshIn >= COLD_LIMIT
   if (surprise) cache.risk.push('previous_unexpected_large_fresh')
   const guarded = cache.predictedFresh >= limit || identityLost || !!surprise
-  const review = !identityLost && !surprise && deps.decisions
+  const review: ReturnType<CodexDecisions['check']> = !identityLost && !surprise && deps.decisions
     ? deps.decisions.check({sid:sessionId,account:auth.accountId,bucket:cacheHeader.value,arm:cacheHeader.arm,body:translation.body,cache,limit,guarded,forecast,comparison:inventory?.summary,neighbour:placement?.neighbour})
-    : undefined
+    : deps.decisions?.requiresReconciliation(sessionId) ? { hold: true } : undefined
+  if (review?.fullReview) {
+    cache.predictedFresh = cache.estimatedTotal
+    cache.risk.push('previous_delivery_unknown')
+  }
   if (guarded || review) {
     approved = review?.approved === true || (!review?.hold && !review?.mismatch && !identityLost && !!deps.consentPath && !!sessionId &&
       !Object.hasOwn(Object.prototype, sessionId) && consumeConsent(deps.consentPath, sessionId, now()))

@@ -23,7 +23,7 @@ export interface Review {
   forecast?: import('./codex-forecast').Forecast
   neighbour?: import('./codex-cache-header').BucketAudit['neighbour']
 }
-function describe(s: Review, at: number) {
+function describe(s: Review, at: number, previousUncertain?: string) {
   const { input, ...fixed } = s.body
   // The closing bracket moves on append. Full items are protected, including
   // role, type, tool call ids and literal UTF-8 bytes of the last item.
@@ -33,6 +33,7 @@ function describe(s: Review, at: number) {
   )
   const card = {
     version: 1,
+    previousUncertain,
     sessionId: s.sid,
     decisionId: randomUUID(),
     provider: 'codex',
@@ -60,7 +61,7 @@ function describe(s: Review, at: number) {
   return { bytes, binding, card }
 }
 type Card = ReturnType<typeof describe>['card']
-type Event = { card: Card; binding: string; state: string }
+type Event = { card: Card; binding: string; state: string; ownerId?: string; accountHash?: string }
 function key(dir: string, name: string) {
   const path = join(dir, name)
   try {
@@ -79,6 +80,8 @@ export class CodexDecisions {
   constructor(
     dir: string,
     private clock = Date.now,
+    // Trusted session registry, never a caller assertion. No resolver => no recovery.
+    private ownerOf?: (sid: string) => string | undefined,
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.keys = [key(dir, 'reader'), key(dir, 'operator')]
@@ -152,6 +155,15 @@ export class CodexDecisions {
     if (!e || e.card.decisionId !== data.decisionId) return reply(410)
     if (data.op === 'read' && role === 0) return reply(200, { state: e.state, card: e.card })
     if (role !== 1) return reply(403)
+    if (data.op === 'close-uncertain') {
+      if (e.state !== 'uncertain') return reply(410)
+      if (!valid(e.ownerId) || e.ownerId !== data.ownerId || this.ownerOf?.(sid) !== e.ownerId || !e.accountHash)
+        return reply(403)
+      this.tickets.delete(sid)
+      this.save(e, 'closed-unknown')
+      return reply(200, { state: 'closed-unknown', usage: null, requiresReview: true })
+    }
+    if (e.card.previousUncertain && (!e.ownerId || this.ownerOf?.(sid) !== e.ownerId)) return reply(403)
     if (data.op === 'revoke' && e.state === 'armed') {
       this.tickets.delete(sid)
       this.save(e, 'expired')
@@ -180,14 +192,29 @@ export class CodexDecisions {
     if (Number.isSafeInteger(index) && index >= 0 && index < Math.min(64,count) &&
         event.card.bucket === prefix + ':' + index) return index
   }
+  requiresReconciliation(sid: string): boolean {
+    const e = this.last(sid)
+    return !!e && (['sending', 'uncertain', 'closed-unknown'].includes(e.state) ||
+      (e.state !== 'done' && !!e.card.previousUncertain))
+  }
   check(s: Review) {
     if (!valid(s.sid)) return
     const old = this.last(s.sid)
     if (old && ['sending', 'uncertain'].includes(old.state)) return { hold: true }
     const ticket = this.tickets.get(s.sid)
     this.tickets.delete(s.sid)
-    if (!s.guarded && !ticket) return
-    const { bytes, binding, card } = describe(s, this.clock())
+    const previousUncertain = old?.state === 'closed-unknown' ? old.card.decisionId
+      : old?.state === 'done' ? undefined : old?.card.previousUncertain
+    if (!s.guarded && !ticket && !previousUncertain) return
+    const ownerId = this.ownerOf?.(s.sid)
+    const accountHash = hash(s.account)
+    if (previousUncertain) {
+      if (!old || !valid(ownerId) || old.ownerId !== ownerId || old.accountHash !== accountHash ||
+          old.card.model !== s.body.model || old.card.bucket !== s.bucket || old.card.arm !== s.arm) return { hold: true }
+      s = { ...s, forecast: undefined, cache: { ...s.cache, predictedFresh: s.cache.estimatedTotal,
+        risk: [...s.cache.risk, 'previous_delivery_unknown'] } }
+    }
+    const { bytes, binding, card } = describe(s, this.clock(), previousUncertain)
     if (
       ticket &&
       old?.state === 'armed' &&
@@ -205,11 +232,11 @@ export class CodexDecisions {
         hash(bytes.subarray(0, c.inputBytes)) === c.prefixHash
       ) {
         this.save(old, 'sending')
-        return { approved: true, id: c.decisionId, delta }
+        return { approved: true, id: c.decisionId, delta, fullReview: !!previousUncertain }
       }
     }
-    this.save({ card, binding, state: 'waiting' }, 'waiting')
-    return { id: card.decisionId, mismatch: !!ticket }
+    this.save({ card, binding, state: 'waiting', ownerId, accountHash }, 'waiting')
+    return { id: card.decisionId, mismatch: !!ticket || !!previousUncertain, fullReview: !!previousUncertain }
   }
   finish(sid: string, id: string, ok: boolean) {
     const e = this.last(sid)

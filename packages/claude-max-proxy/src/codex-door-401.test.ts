@@ -326,6 +326,63 @@ test('decision is operator-only, single-use and unresolved delivery survives res
   deps.decisions = new CodexDecisions(dir)
   expect(await (await send()).text()).toContain('Previous delivery unresolved')
   expect(seenAuth).toHaveLength(1)
+  expect((await deps.decisions.control(new Request('http://localhost/v1/cache/control', {
+    method:'POST', headers:{authorization:'Bearer '+readFileSync(join(dir,'operator'),'utf8'),'content-type':'application/json'},
+    body:JSON.stringify({ version:1, sessionId, decisionId, op:'close-uncertain', ownerId:'unverified' }),
+  }))).status).toBe(403)
+  deps.decisions.close()
+})
+
+test('uncertain recovery requires bound operator, separate full review and new ticket', async () => {
+  const { deps, seenAuth } = setup([() => { throw Error('lost') }, ok], async () => auth('unused'))
+  const dir = join(deps.usageLedgerDir, 'control')
+  let owner = 'owner-A'
+  const open = () => new CodexDecisions(dir, Date.now, () => owner)
+  deps.decisions = open()
+  const sessionId = 'uncertain-test'
+  const send = () => serveCodexRequest({ ...body, stream:false, messages:[{role:'user',content:'я'.repeat(140000)}] },{sessionId},deps)
+  const blocked = async () => /cache-decision-v1=([a-f0-9-]{36})/.exec(await (await send()).text())?.[1]
+  const control = (op:string,decisionId:string,role='operator',sid=sessionId) => deps.decisions!.control(new Request('http://localhost/v1/cache/control',{
+    method:'POST',headers:{authorization:'Bearer '+readFileSync(join(dir,role),'utf8'),'content-type':'application/json'},
+    body:JSON.stringify({version:1,sessionId:sid,decisionId,op,ownerId:owner}),
+  }))
+  const first = (await blocked())!
+  expect((await control('approve',first)).status).toBe(200)
+  expect((await send()).status).toBe(502)
+  expect((await control('close-uncertain',first,'reader')).status).toBe(403)
+  expect((await control('close-uncertain',first,'operator','other')).status).toBe(410)
+  expect((await control('close-uncertain','other')).status).toBe(410)
+  owner = 'owner-B'
+  expect((await control('close-uncertain',first)).status).toBe(403)
+  owner = 'owner-A'
+  expect(await (await send()).text()).toContain('Previous delivery unresolved')
+  const race = await Promise.all([control('close-uncertain',first),control('close-uncertain',first)])
+  expect(race.map(r=>r.status).sort()).toEqual([200,410])
+  deps.decisions.finish(sessionId,first,true)
+  expect((await control('approve',first)).status).toBe(410)
+  deps.decisions.close(); deps.decisions = open()
+  const closed = await (await control('read',first,'reader')).json() as any
+  expect(closed.state).toBe('closed-unknown')
+  const small = await serveCodexRequest({ ...body, stream:false }, {sessionId}, deps)
+  expect(small.status).toBe(400)
+  expect(await small.text()).toContain('previous_delivery_unknown')
+  expect(seenAuth).toHaveLength(1)
+  const next = (await blocked())!
+  expect(next).toBeDefined(); expect(next).not.toBe(first)
+  const {card} = await (await control('read',next,'reader')).json() as any
+  expect(card.fresh).toBe(card.total)
+  expect(card.previousUncertain).toBe(first)
+  expect(seenAuth).toHaveLength(1)
+  deps.decisions.finish(sessionId,first,true)
+  expect((await control('approve',next)).status).toBe(200)
+  owner = 'owner-B'
+  expect((await send()).status).toBe(400)
+  expect(seenAuth).toHaveLength(1)
+  owner = 'owner-A'
+  const last = (await blocked())!
+  expect((await control('approve',last)).status).toBe(200)
+  expect((await send()).status).toBe(200)
+  expect(seenAuth).toHaveLength(2)
   deps.decisions.close()
 })
 

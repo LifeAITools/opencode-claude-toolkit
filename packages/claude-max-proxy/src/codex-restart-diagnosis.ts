@@ -1,0 +1,331 @@
+/**
+ * Автономная диагностика различения трёх ссылок в выборе Codex: реального предшественника, эталона упаковщика и
+ * победителя сравнения — 15.12.2026, задача 06ee63ca (часть прокси плана ee20fcf7, согласована в 878835e0,
+ * форма связи v1 — 1e012d0f/b3a30918, граница стенда — aa522e6c).
+ *
+ * 🔴 ЧТО ЗДЕСЬ ПРОВЕРЯЕТСЯ, А ЧТО НЕТ:
+ *   - Проверяется СУЩЕСТВУЮЩИЙ механизм выбора (`SharedNameLoad.pickBucket` из codex-cache-header.ts) и действующие
+ *     правила сравнения байтов (`matchCapture`/`compareBytes`), учёт прогноза и чтения (`forecastBirth`/`reconcile`).
+ *     Ничего не меняется: ни порог, ни лимит, ни выбор, ни маршрут.
+ *   - НЕ проверяется рабочий путь codex-door.ts: он остаётся как есть. Дверь получает три ссылки из разных мест
+ *     (parent — подсказка упаковщика, winner — аудит по хэшу, прежняя сессия — только из подтверждённой связи
+ *     SynqTask+DSH), и стенд показывает, что прокси сегодня НЕ может доказать преемство по parent или по аудиту.
+ *
+ * 🔴 ТРИ ССЫЛКИ — ТРИ РАЗНЫХ ПРЕДМЕТА (их нельзя склеивать):
+ *   predecessor — РЕАЛЬНАЯ прежняя сессия: приходит ТОЛЬКО из подтверждённой до выбора связи
+ *                 {requestId, binding, memberId, finishedSessionId, newSessionId} (форма v1). Поле parent ею не является.
+ *   packagerHint — эталон упаковщика: `lineage.parent`, хэш сессии, из которой упаковщик взял начало. На равенстве
+ *                 байтов он решает исход (affinity=2) — это подсказка, а не доказательство преемства.
+ *   winner — победитель сравнения: `audit.winner = {id, at, sha256}`, где id — хэш сессии. Номера сессии в квитанции
+ *                 нет (D4), поэтому «победил именно предшественник» по одной квитанции не прочесть.
+ *
+ * 🔴 ЧИСТЫЙ СТЕНД: время, тела, снимки и ключ учёта приходят параметрами; ни сети, ни файлов, ни БД, ни поставщика.
+ * Снимки сравниваются в памяти через подставной `ActiveBytes`, поэтому чтение с диска не нужно.
+ */
+import { createHash } from 'node:crypto'
+import { SharedNameLoad, type BucketAudit } from './codex-cache-header.js'
+import { COLD_IDLE_MS } from './codex-cold-guard.js'
+import { matchCapture, sha256Bytes, type ByteRef } from './codex-bytes.js'
+import { forecastBirth, reconcile, type Forecast, type Sample } from './codex-forecast.js'
+import type { ActiveBytes } from './codex-active-bytes.js'
+import type { ResponsesRequest } from './spark-translate.js'
+
+/** Идентификатор сессии так, как его видит механизм выбора: sha256(session), 32 знака. */
+export const sessionRef = (session: string): string =>
+  createHash('sha256').update(session).digest('hex').slice(0, 32)
+
+// ─── Связка самоперезапуска: форма v1 и что ею НЕ является ──────────
+
+/** `restartOrigin` из заявки `io.synqtask.agent.fresh.requested` (форма v1, 1e012d0f). */
+export interface RestartOrigin {
+  version: 1
+  requestedVia: 'self_restart'
+  actorId: string
+  targetId: string
+  finishedSessionId: string
+}
+
+export interface RestartLinkInput {
+  /** Вид запуска: обычный fresh, resume или заявка самоперезапуска. */
+  kind: 'fresh' | 'resume'
+  /** Момент выбора прокси (до первого запроса). */
+  choiceAt: number
+  /** Когда связка стала подтверждённой; null — не подтверждена вовсе. */
+  confirmedAt: number | null
+  /** Источник подтверждения: SynqTask+DSH или только тело запроса. */
+  source: 'synqtask+dsh' | 'body' | null
+  requestId: string | null
+  /**
+   * id конверта и его вид: контроллер передаёт requestId КАК id конверта, подстановка eventId запрещена.
+   * Поэтому requestId === envelopeId — норма, а kind='event' или чужой envelopeId — отказ.
+   */
+  envelopeId: string | null
+  envelopeKind: 'request' | 'event'
+  memberId: string | null
+  binding: string | null
+  origin: RestartOrigin | null
+  /** Сессия, которая была текущей в момент подтверждения (со слов DSH). */
+  currentSessionId: string | null
+  /** Новый номер сессии из квитанции DSH. */
+  newSessionId: string | null
+  /** Ранее подтверждённая заявка с тем же requestId — для различения повтора и конфликта по ЛЮБОМУ полю связки. */
+  previous: { requestId: string; memberId: string; binding: string; finishedSessionId: string; newSessionId: string } | null
+}
+
+export type LinkStatus = 'confirmed' | 'absent' | 'late' | 'repeat' | 'conflict' | 'refused' | 'not-applicable'
+
+export interface LinkEvidence {
+  status: LinkStatus
+  /** Почему так: это и есть «проверенная причина», а не догадка по parent/времени/профессии. */
+  reason: string
+  at: number | null
+  pair: { requestId: string; memberId: string; binding: string; finishedSessionId: string; newSessionId: string } | null
+}
+
+/**
+ * Подтверждение преемства по форме v1. До выбора (confirmedAt ≤ choiceAt) связка либо подтверждена целиком,
+ * либо её нет; поздняя не переписывает исходный выбор; наличие объекта в теле — не доказательство.
+ *
+ * Форма конверта (1e012d0f): контроллер передаёт requestId КАК id конверта, поэтому `requestId === envelopeId`
+ * — норма; запрещена подстановка eventId (`envelopeKind='event'`) и чужой envelopeId. Времена — целые мс Unix:
+ * NaN/дробное/отрицательное — недостоверно; ровно в момент выбора ещё «до выбора», на миллисекунду позже — поздно.
+ * Повтор — та же заявка с той же связкой по ВСЕМ полям; расхождение любого поля связки — конфликт.
+ */
+export function verifyRestartLink(i: RestartLinkInput): LinkEvidence {
+  if (i.kind === 'resume') return { status: 'not-applicable', reason: 'resume: признак самоперезапуска не ставится', at: null, pair: null }
+  if (!i.origin) return { status: 'absent', reason: 'нет restartOrigin: обычный fresh, преемство не заявляется', at: null, pair: null }
+  if (i.source !== 'synqtask+dsh') return { status: 'refused', reason: 'источник не SynqTask+DSH: наличие объекта в теле не доказательство', at: i.confirmedAt, pair: null }
+  const o = i.origin
+  if (o.version !== 1 || o.requestedVia !== 'self_restart') return { status: 'refused', reason: 'неизвестная версия/вид restartOrigin', at: i.confirmedAt, pair: null }
+  const timeOk = (t: number | null): boolean => t === null || (Number.isInteger(t) && t >= 0)
+  if (!timeOk(i.confirmedAt) || !Number.isInteger(i.choiceAt) || i.choiceAt < 0)
+    return { status: 'refused', reason: 'время связки недостоверно: ждём целые неотрицательные мс Unix', at: null, pair: null }
+  if (!i.requestId || !o.finishedSessionId || !i.memberId || !i.binding || !i.newSessionId)
+    return { status: 'refused', reason: 'неполная связка: нужны requestId, binding, memberId, finishedSessionId и newSessionId', at: i.confirmedAt, pair: null }
+  if (i.envelopeKind === 'event')
+    return { status: 'refused', reason: 'id конверта — eventId: подстановка вместо requestId запрещена', at: i.confirmedAt, pair: null }
+  if (i.envelopeId !== i.requestId)
+    return { status: 'refused', reason: 'id конверта не совпадает с requestId: это не заявка этой связки', at: i.confirmedAt, pair: null }
+  if (o.actorId !== o.targetId || o.targetId !== i.memberId)
+    return { status: 'refused', reason: 'actorId ≠ targetId ≠ memberId: заявка не про этого участника', at: i.confirmedAt, pair: null }
+  if (i.newSessionId === o.finishedSessionId) return { status: 'refused', reason: 'новый и прежний номер совпали: смены сессии не было', at: i.confirmedAt, pair: null }
+  if (i.currentSessionId !== i.newSessionId) return { status: 'refused', reason: 'newSessionId не равен текущей сессии в момент подтверждения', at: i.confirmedAt, pair: null }
+  if (i.previous && i.previous.requestId === i.requestId) {
+    const samePair = i.previous.memberId === i.memberId && i.previous.binding === i.binding
+      && i.previous.finishedSessionId === o.finishedSessionId && i.previous.newSessionId === i.newSessionId
+    if (!samePair) return { status: 'conflict', reason: 'та же заявка с другой связкой (участник, binding, прежняя или новая сессия)', at: i.confirmedAt, pair: null }
+    return { status: 'repeat', reason: 'повтор той же заявки с той же связкой: сохранённый результат, нового запуска нет', at: i.confirmedAt, pair: null }
+  }
+  if (i.confirmedAt === null) return { status: 'absent', reason: 'связка не подтверждена к моменту выбора', at: null, pair: null }
+  if (i.confirmedAt > i.choiceAt) return { status: 'late', reason: 'подтверждение позже выбора: исходный выбор не переписывается', at: i.confirmedAt, pair: null }
+  return {
+    status: 'confirmed',
+    reason: 'связка подтверждена до выбора, пара полная',
+    at: i.confirmedAt,
+    pair: { requestId: i.requestId, memberId: i.memberId, binding: i.binding, finishedSessionId: o.finishedSessionId, newSessionId: i.newSessionId },
+  }
+}
+
+// ─── Выбор: снимки в памяти и квитанция по кандидатам ───────────────
+
+/** Тело запроса (кодексное), каким оно уходит поставщику. */
+export type SyntheticBody = Pick<ResponsesRequest, 'input'> & Partial<Pick<ResponsesRequest, 'tools' | 'instructions' | 'tool_choice' | 'reasoning' | 'prompt_cache_key'>>
+
+export interface SelectionSession {
+  sessionId: string
+  bucket: number
+  /** Возраст завершения: сколько прошло с последнего хода. */
+  ageMs: number
+  accountHash?: string
+  trunk?: string
+  /** Снимок тела на проводе; undefined — пригодного снимка НЕТ (это не «не сравнивали»). */
+  body?: SyntheticBody
+  /** Прежняя сессия по подтверждённой связи — только для сверки ссылок, выбору не передаётся. */
+  predecessor?: boolean
+}
+
+export interface SelectionInput {
+  buckets: number
+  cap: number
+  maxBuckets?: number
+  /** Уже одобренное ведро: повтор не должен заменять исходный выбор. */
+  approved?: number
+  namePrefix: string
+  /** Текущее обращение: его байты сравниваются со снимками кандидатов. */
+  current: SyntheticBody
+  instructions: string
+  accountHash: string
+  now: number
+  /** Подсказка упаковщика: parent — хэш сессии эталона, не номер. */
+  lineage?: { trunk: string; parent: string | null }
+  sessions: SelectionSession[]
+  /** Завершённые обращения в ведрах — для нагрузки. */
+  hits?: Array<{ bucket: number; at: number }>
+  /** Наблюдения прогноза: в выбор входить не должны. */
+  observations?: Array<{ group: string; read: number; at?: number }>
+}
+
+export interface CandidateEvidence {
+  sessionRef: string
+  bucket: number
+  ageMs: number
+  load: number
+  prefixBytes: number
+  wirePrefixBytes?: number
+  inputPrefixBytes?: number
+  exact: boolean
+  affinity: number
+  excluded: boolean
+  /** Сравнение фактических байтов состоялось. false — снимка нет либо кандидат не рассматривался. */
+  compared: boolean
+  reason: string
+  isPredecessor: boolean
+  isHint: boolean
+}
+
+export interface SelectionReceipt {
+  at: number
+  selected: number
+  /** Ссылки независимо друг от друга; склеивать их нельзя. */
+  references: {
+    predecessor: { source: 'confirmed-link' | 'unknown'; sessionRef: string | null; bucket: number | null }
+    packagerHint: { parentRef: string | null; note: 'hint-not-proof' }
+    winner: { sessionRef: string | null; bucket: number | null; sha256: string | null; evidence: 'hash-only' }
+  }
+  candidates: CandidateEvidence[]
+  /** Сессии, которые механизм вообще не рассматривал, и почему. */
+  unconsidered: Array<{ sessionRef: string; reason: string }>
+  /** Прогноз — отдельное поле, в выбор и в допуск он не входит. */
+  forecast: Forecast | undefined
+}
+
+const wire = (b: SyntheticBody): ResponsesRequest => ({
+  model: 'codex-mini', instructions: b.instructions, input: b.input, tools: b.tools, tool_choice: b.tool_choice,
+  max_output_tokens: 4096, stream: true, store: false,
+})
+
+export function runCodexSelection(input: SelectionInput): SelectionReceipt {
+  const buffers = new Map<string, Buffer>()
+  const active = {
+    read: (key: string) => buffers.get(key),
+    confirm: () => '',
+    sweep: () => {},
+  } as unknown as ActiveBytes
+  // Часы подставные: завершение каждой сессии ставится на её собственный возраст, иначе «срок» не проверить.
+  let clock = input.now
+  const load = new SharedNameLoad(() => clock)
+  for (const h of input.hits ?? []) load.record(`${input.namePrefix}:${h.bucket}`, undefined, undefined, input.instructions)
+  for (const o of input.observations ?? []) load.observe(o.group, o.read)
+  for (const s of input.sessions) {
+    let ref: ByteRef | undefined
+    if (s.body) {
+      const raw = Buffer.from(JSON.stringify(wire(s.body)))
+      const key = `snap-${sessionRef(s.sessionId)}`
+      buffers.set(key, raw)
+      ref = { active: key, file: '', sha256: sha256Bytes(raw) }
+    }
+    clock = input.now - s.ageMs
+    load.complete(s.sessionId, `${input.namePrefix}:${s.bucket}`, input.instructions, s.trunk, ref, s.accountHash ?? input.accountHash)
+  }
+  clock = input.now
+  const current = wire(input.current)
+  const raw = Buffer.from(JSON.stringify(current))
+  let audit: BucketAudit | undefined
+  const selected = load.pickBucket(
+    input.namePrefix, input.buckets, input.cap, input.instructions, input.lineage,
+    (view) => { audit = view },
+    (ref) => matchCapture(ref, raw, current, active),
+    input.accountHash, input.approved, input.maxBuckets ?? input.buckets,
+  )
+  const now = input.now
+  const candidates: CandidateEvidence[] = []
+  const unconsidered: SelectionReceipt['unconsidered'] = []
+  const seen = new Set<string>()
+  const predecessorSession = input.sessions.find((s) => s.predecessor)
+  const predecessorId = predecessorSession ? sessionRef(predecessorSession.sessionId) : null
+  for (const c of audit?.candidates ?? []) {
+    seen.add(c.id)
+    candidates.push({
+      sessionRef: c.id, bucket: c.bucket, ageMs: now - c.at, load: audit!.loads[c.bucket] ?? 0,
+      prefixBytes: c.prefixBytes, ...(c.wirePrefixBytes !== undefined && { wirePrefixBytes: c.wirePrefixBytes }),
+      ...(c.inputPrefixBytes !== undefined && { inputPrefixBytes: c.inputPrefixBytes }),
+      exact: c.exact, affinity: c.affinity, excluded: !!c.excluded,
+      compared: c.wirePrefixBytes !== undefined,
+      reason: c.excluded ? (input.approved !== undefined ? 'pinned: already approved' : 'over-cap') : 'considered',
+      isPredecessor: predecessorId === c.id, isHint: input.lineage?.parent === c.id,
+    })
+  }
+  for (const s of input.sessions) {
+    const id = sessionRef(s.sessionId)
+    if (seen.has(id)) continue
+    if (s.ageMs >= COLD_IDLE_MS) { unconsidered.push({ sessionRef: id, reason: 'expired: старше горизонта выбора' }); continue }
+    if (s.accountHash !== undefined && s.accountHash !== input.accountHash) { unconsidered.push({ sessionRef: id, reason: 'other-account: другая учётная запись' }); continue }
+    if (!s.body) unconsidered.push({ sessionRef: id, reason: 'no-snapshot: сравнивать нечем' })
+    else unconsidered.push({ sessionRef: id, reason: 'not-considered' })
+  }
+  const winnerId = audit?.winner?.id ?? null
+  const predecessorRef = predecessorSession ? sessionRef(predecessorSession.sessionId) : null
+  return {
+    at: now,
+    selected,
+    references: {
+      predecessor: {
+        source: predecessorSession ? 'confirmed-link' : 'unknown',
+        sessionRef: predecessorRef,
+        bucket: predecessorSession?.bucket ?? null,
+      },
+      packagerHint: { parentRef: input.lineage?.parent ?? null, note: 'hint-not-proof' },
+      winner: {
+        sessionRef: winnerId,
+        bucket: winnerId && audit ? (audit.candidates.find((c) => c.id === winnerId)?.bucket ?? null) : null,
+        sha256: audit?.winner?.sha256 ?? null,
+        evidence: 'hash-only',
+      },
+    },
+    candidates,
+    unconsidered,
+    forecast: undefined,
+  }
+}
+
+// ─── После ответа: прогноз отдельно от чтения, ноль отдельно от отсутствия ──
+
+export interface AttemptAccount {
+  /** Номер попытки, к которой относится прогноз. */
+  forecastAttemptId: string | null
+  /** Номер попытки, к которой пришёл ответ поставщика. */
+  reportedAttemptId: string | null
+  counter: 'reported' | 'missing'
+  /** Фактическое чтение из ответа; null — ответ его не принёс. */
+  actual: number | null
+}
+
+export interface AttemptAccounting {
+  outcome: string
+  /** Ноль — это измеренный ноль; отсутствие счётчика — «неизвестно». */
+  zeroOrUnknown: 'zero' | 'nonzero' | 'unknown'
+  delta: number | null
+  sameAttempt: boolean
+  /** Сверка по ID попытки: ответ без совпадающего ID не доказывает ничего. */
+  trustworthy: boolean
+}
+
+/** Прогноз для стенда: тот же forecastBirth, но на синтетической квитанции размещения. */
+export function forecastFromSynthetic(
+  name: string, placement: BucketAudit, input: unknown[], bytes: number, total: number, samples: Sample[],
+): Forecast | undefined {
+  return forecastBirth(name, placement, input, bytes, total, samples)
+}
+
+export function accountAttempt(forecast: Forecast | undefined, a: AttemptAccount): AttemptAccounting {
+  const sameAttempt = a.forecastAttemptId !== null && a.forecastAttemptId === a.reportedAttemptId
+  const accounting = reconcile(forecast, a.counter, a.actual ?? 0)
+  const outcome = accounting?.outcome ?? 'unknown'
+  return {
+    outcome,
+    zeroOrUnknown: a.counter === 'missing' || a.actual === null ? 'unknown' : a.actual === 0 ? 'zero' : 'nonzero',
+    delta: accounting?.delta ?? null,
+    sameAttempt,
+    trustworthy: sameAttempt && a.counter === 'reported' && a.actual !== null,
+  }
+}

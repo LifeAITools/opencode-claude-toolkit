@@ -43,6 +43,12 @@ class WatchTest(unittest.TestCase):
             view = dict(at=1000000, cap=10, selected=1, loads=loads, candidates=candidates)
             return bucket_check(view, name, {'id': 'neighbor'})['result']
         pair = [c(0, 512), c(1, 256)]
+        # On v3 identical role text must not buy an extra byte of history.
+        twins = [dict(c(0, 0), ageBand=2, inputPrefixBytes=100, sameInstructions=True, exact=True),
+                 dict(c(1, 0), ageBand=2, inputPrefixBytes=101, sameInstructions=False)]
+        self.assertEqual(check([1, 1], twins), 'best_available')
+        twins[1]['inputPrefixBytes'] = 100
+        self.assertEqual(check([1, 1], twins), 'better_available')
         view = dict(at=1000000, cap=10, selected=1, loads=[0,0], candidates=pair,
                     pressure=[dict(projected=17),dict(projected=3)])
         self.assertEqual(bucket_check(view, 'shared:sol:head:1', {})['result'], 'better_at_capacity')

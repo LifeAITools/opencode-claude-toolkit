@@ -37,6 +37,13 @@ def bucket_check(view, name, by_hash):
             return projected[i] <= cap or projected[i] == min(projected)
         return loads[i] < cap or loads[i] == min(loads)
     def score(c):
+        if 'ageBand' in c:
+            # v3 ranks complete messages. Instruction bytes must never
+            # outweigh a longer message prefix, even for an exact role.
+            age = view['at'] - c['at']
+            n = c.get('inputPrefixBytes', 0)
+            band = (2 if age < 60000 else 1 if age < 300000 else 0) if n else 0
+            return (n, c['affinity'], band, int(c.get('sameInstructions', False)), c['at'])
         return (c['prefixBytes'] + int(c['exact']) + c.get('inputPrefixBytes', 0), c['affinity'], c['at'])
     all_recent = [c for c in view['candidates'] if 0 <= view['at'] - c['at'] < HORIZON * 1000]
     eligible = [c for c in all_recent if admissible(c['bucket'])]

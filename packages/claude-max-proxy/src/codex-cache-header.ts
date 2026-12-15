@@ -1,4 +1,4 @@
-import { pressure, HISTORY_MS } from './codex-pressure'
+import { pressure, HISTORY_MS, startupDemand, type Start } from './codex-pressure'
 import { COLD_IDLE_MS } from './codex-cold-guard.js'
 import type { ByteRef, ByteMatch } from './codex-bytes.js'
 /**
@@ -91,10 +91,11 @@ type Recent = { accountHash?: string; snapshot?: ByteRef; trunk?: string; at: nu
 export type BucketAudit = {
   warmOverflow?: boolean // old persisted receipts only
   pressure?: ReturnType<typeof pressure>[]
+  startup?: ReturnType<typeof startupDemand>
   winner?: {id:string; at:number; sha256:string}; reserved?:boolean
   at: number; cap: number; loads: number[]; selected: number
   neighbour?: {comparedInputBytes?:number} & Partial<Pick<ByteMatch,'toolPrefixBytes' | 'sameTools'>> & Pick<ByteMatch, 'instructionPrefixBytes' | 'inputPrefixBytes' | 'wirePrefixBytes' | 'sameInstructions'>
-  candidates: Array<{ excluded?:boolean; bucket: number; id: string; toolPrefixBytes?: number; sameTools?: boolean; prefixBytes: number; inputPrefixBytes?: number; wirePrefixBytes?: number; exact: boolean; affinity: number; at: number }>
+  candidates: Array<{ ageBand?:number; sameInstructions?:boolean; excluded?:boolean; bucket: number; id: string; toolPrefixBytes?: number; sameTools?: boolean; prefixBytes: number; inputPrefixBytes?: number; wirePrefixBytes?: number; exact: boolean; affinity: number; at: number }>
 }
 
 export class SharedNameLoad {
@@ -107,7 +108,7 @@ export class SharedNameLoad {
   }
   // The actual first call counts toward RPM immediately. Reserve only the
   // remaining startup calls, consuming one slot per real continuation.
-  private starts: Array<{id:string;name:string;at:number;left:number}>=[]
+  private starts: Start[]=[]
   private readonly hits = new Map<string, number[]>()
   private readonly recent = new Map<string, Recent>()
   constructor(private readonly now: () => number = () => Date.now()) {}
@@ -116,7 +117,7 @@ export class SharedNameLoad {
     const now = this.now()
     return {
       ...(this.samples.length && {samples:this.samples.filter(s=>now-s.at<RECENT_MS)}),
-      ...(this.starts.length && {starts:this.starts.filter(s=>now-s.at<60_000)}),
+      ...(this.starts.length && {starts:this.starts.filter(s=>now-s.at<6*3600_000)}),
       hits: Array.from(this.hits, ([key, times]) => [key, this.trim(times, now)] as const).filter(([, times]) => times.length),
       recent: [...this.recent].filter(([, r]) => now - r.at < RECENT_MS),
     }
@@ -125,7 +126,7 @@ export class SharedNameLoad {
   restore(data: ReturnType<SharedNameLoad['snapshot']>) {
     const now = this.now()
     this.samples=Array.isArray(data.samples)?data.samples.slice(-512).filter(s=>s && s.at<=now && now-s.at<RECENT_MS):[]
-    this.starts=(data.starts??[]).filter(s=>s.at<=now && now-s.at<60_000 && Number.isSafeInteger(s.left) && s.left>0)
+    this.starts=(data.starts??[]).slice(-512).filter(s=>s.at<=now && now-s.at<6*3600_000 && Number.isSafeInteger(s.left) && s.left>=0 && typeof s.name==='string' && (s.seen===undefined || Number.isSafeInteger(s.seen)))
     for (const [name, times] of data.hits) {
       const live = times.filter(t => t <= now && now - t < HISTORY_MS)
       if (live.length) this.hits.set(name, live)
@@ -135,14 +136,17 @@ export class SharedNameLoad {
     }
   }
 
-  record(name: string, session?: string, reserve=1): void {
+  record(name: string, session?: string, reserve?:number, instructions?:string): void {
     const t = this.now()
-    this.starts=this.starts.filter(s=>s.at<=t && t-s.at<60_000)
+    this.starts=this.starts.filter(s=>s.at<=t && t-s.at<6*3600_000).slice(-511)
     if(session && splitBucket(name)){
       const id=digest(session)
-      const pending=this.starts.find(s=>s.id===id && s.name===name)
-      if(pending) pending.left=Math.max(0,pending.left-1)
-      else if(reserve>1)this.starts.push({id,name,at:t,left:reserve-1})
+      const pending=this.starts.find(s=>s.id===id && s.name===name && t-s.at<60_000)
+      if(pending) {
+        pending.left=Math.max(0,pending.left-1)
+        if(pending.seen!==undefined) pending.seen++
+      }
+      else if(reserve!==undefined && reserve>=1)this.starts.push({id,name,at:t,left:reserve-1,seen:1,cohort:digest(instructions??'')})
     }
     const a = this.hits.get(name) ?? []
     a.push(t)
@@ -166,6 +170,7 @@ export class SharedNameLoad {
   pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string, approved?: number): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
     const now = this.now()
+    const startup=splitBucket(namePrefix+':0')?startupDemand(this.starts,now,namePrefix,digest(instructions),cap):undefined
     const pressures = Array.from({length:n}, (_,i)=>{
       const key=namePrefix+':'+i
       const pending=this.starts.reduce((n,s)=>n+(s.name===key && s.at<=now && now-s.at<60_000?s.left:0),0)
@@ -187,7 +192,7 @@ export class SharedNameLoad {
     let winner: BucketAudit['winner']
     let neighbour: BucketAudit['neighbour']
     let longestTools = -1
-    let longest = -1, nearest = -1, latest = -1
+    let longest = -1, nearest = -1, latest = -1, bestBand = -1, same = false
     for (const [id, r] of this.recent) {
       if (now < r.at || now - r.at >= RECENT_MS || (accountHash && r.accountHash !== accountHash)) continue
       const i = Number(r.name.split(':').pop())
@@ -219,12 +224,21 @@ export class SharedNameLoad {
         match?.sameTools && match.sameInstructions ? match.inputPrefixBytes : undefined
       // The instructions tail is outside the cacheable input on Astra/Sol.
       if (split) length = 0
-      if (audit) candidates.push({ ...(excluded && {excluded}), ...(common && {toolPrefixBytes: match?.toolPrefixBytes, sameTools:match?.sameTools}), inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
+      // Keep parent/project locality on equal bytes before comparing age.
+      // Within each age band prefer identical instructions, without chasing
+      // every append. codex_quality.bucket_check verifies the same order.
+      const band = !split || !inputPrefixBytes ? 0 : now-r.at<60_000 ? 2 : now-r.at<300_000 ? 1 : 0
+      const identical = !!(split && inputPrefixBytes && match?.sameInstructions)
+      if (audit) candidates.push({ ...(split && {ageBand:band,sameInstructions:identical}), ...(excluded && {excluded}), ...(common && {toolPrefixBytes: match?.toolPrefixBytes, sameTools:match?.sameTools}), inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
         exact: (!common || match?.sameTools === true) && head.exact === r.head.exact, affinity, at: r.at })
       if (excluded) continue
       length += inputPrefixBytes ?? 0
+      const closer = affinity!==nearest ? affinity>nearest : band!==bestBand ? band>bestBand :
+        identical!==same ? identical : r.at>latest
       if (tools > longestTools || (tools === longestTools && (length > longest ||
-          (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))))) {
+          (length === longest && closer)))) {
+        bestBand=band
+        same=identical
         winner = match && r.snapshot ? {id,at:r.at,sha256:r.snapshot.sha256} : undefined
         longestTools = tools
         neighbour = match && {
@@ -240,7 +254,7 @@ export class SharedNameLoad {
         latest = r.at
       }
     }
-    audit?.({ pressure:pressures, ...(winner && {winner}), ...(reserved!==undefined && {reserved:true}), at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
+    audit?.({ startup, pressure:pressures, ...(winner && {winner}), ...(reserved!==undefined && {reserved:true}), at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
     return Math.max(0, best)
   }
   private trim(a: number[], t: number): number[] {

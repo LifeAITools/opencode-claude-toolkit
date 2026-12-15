@@ -608,7 +608,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       { digest: headDigest(), trunk })
   }
   if (cacheHeader.arm === 'shared') {
-    load.record(cacheHeader.value,sessionId,placement?.pressure?.[placement.selected]?.reserve)
+    load.record(cacheHeader.value,sessionId,placement?.startup?.expected,instructions)
     saveBuckets()
   }
   emit({

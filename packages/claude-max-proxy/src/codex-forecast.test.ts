@@ -108,3 +108,70 @@ test('the first peak in the chart includes requests just before the chart bounda
   expect(pressure([1000,59000,61000],960000,10,true)).toMatchObject({peak15m:2,rpm:0,projected:3})
   expect(pressure([1000,59000,61000],961000,10,true).peak15m).toBe(0)
 })
+
+test('same message bytes: keep family locality, favour matching instructions within a live age band',()=>{
+  let t=1000
+  const load=new SharedNameLoad(()=>t)
+  const add=(i:number,trunk:string)=>load.complete('s'+i,prefix+':'+i,'',trunk,{file:String(i),sha256:'fake'},'account')
+  const pick=(family?:string)=>load.pickBucket(prefix,3,10,'',family?{trunk:family,parent:null}:undefined,
+    undefined,ref=>({...match,sameInstructions:ref.file==='1'}),'account')
+  add(1,'old')
+  t+=20_000
+  add(0,'new')
+  expect(pick()).toBe(1)
+  expect(pick('new')).toBe(0)
+  t+=60_000
+  add(0,'new')
+  expect(pick()).toBe(0)
+  expect(pick('old')).toBe(1)
+})
+
+test('learn only finished startup minutes, never pool unrelated families, preserve pending reservations across restart',()=>{
+  let t=1000
+  const load=new SharedNameLoad(()=>t)
+  const inspect=(l:SharedNameLoad,key=prefix,instructions='a')=>{
+    let view:BucketAudit|undefined
+    l.pickBucket(key,3,10,instructions,undefined,v=>view=v)
+    return view!
+  }
+  for(let i=0;i<5;i++){
+    load.record(name,'x'+i,8,'a')
+    for(let n=1;n<6;n++)load.record(name,'x'+i)
+  }
+  expect(inspect(load).startup).toMatchObject({expected:8,samples:0})
+  const copy=new SharedNameLoad(()=>t)
+  copy.restore(JSON.parse(JSON.stringify(load.snapshot())))
+  expect(inspect(copy).pressure?.[0].pending).toBe(10)
+  t+=60_000
+  expect(inspect(copy).startup).toMatchObject({expected:6,samples:5,scope:'instructions'})
+  expect(inspect(copy,prefix,'unknown').startup).toMatchObject({expected:6,scope:'family'})
+  expect(inspect(copy,prefix.replace('3-astra','2-sol')).startup?.samples).toBe(0)
+  t+=6*3600_000
+  expect(inspect(copy).startup?.scope).toBe('prior')
+})
+
+test('a moderate past burst decays without opening a needless cold bucket',()=>{
+  const load=new SharedNameLoad(()=>t)
+  let t=1000
+  for(let i=0;i<9;i++)load.record(name)
+  t+=90_000
+  for(let i=0;i<4;i++)load.record(name)
+  expect(load.pickBucket(prefix,3,10)).toBe(0)
+  load.record(name,'fresh',8,'role')
+  expect(load.pickBucket(prefix,3,10)).toBe(1)
+})
+
+import {replay} from '../scripts/codex-routing-replay'
+import {createHash} from 'node:crypto'
+test('replay keeps simulated pins, rejects foreign routes and never borrows a response still in flight',()=>{
+  function row(id:string,at:number,end:number){
+    return {sessionId:id,cacheArm:'shared',at:new Date(end).toISOString(),freshIn:5,cachedIn:0,
+      placement:{selected:0},inventory:{traces:[{sha256:'first',match}]},
+      cache:{phase:'first',snapshot:{file:'test-'+at,sha256:id},accountHash:'a',
+        bindingHash:createHash('sha256').update(name).digest('hex')}}
+  }
+  const rows=[row('first',1000,2000),row('parallel',1500,3000),row('later',80000,81000)]
+  const result=replay(rows as any,prefix)
+  expect(result.placements.map(v=>v.bytes)).toEqual([0,0,match.sharedMessageBytes!])
+  expect(replay(rows as any,prefix.replace('3-astra','2-sol')).summary.starts).toBe(0)
+})

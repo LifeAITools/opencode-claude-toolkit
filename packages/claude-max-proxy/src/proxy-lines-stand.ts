@@ -17,7 +17,14 @@
  *   C — квитанции приёмника до объединения: время ИЗМЕРЕНИЯ отдельно от времени ПУБЛИКАЦИИ и ПРИЁМА, кратности
  *       submitted/accepted/dropped с причинами, строки до объединения. Пустой отчёт подтверждается ТОЛЬКО явной
  *       полной квитанцией `lines: []` с тремя нулями и подтверждённой чтением доступностью — не именем в списке.
- *       Отдельно проверяется контроль ПОСЛЕ объединения (`mergedRows`).
+ *
+ *   🔴 ОДИН ПОЛНЫЙ СНИМОК НА УДОСТОВЕРЕННОГО АВТОРА за срез — действующий смысл `replace` (ключ — автор). Снимок
+ *       автора заменяется только когда ВСЕ его согласованные входы подтверждены в срок и нет конфликта, отбраковки
+ *       или неизвестной свежести; иначе прежний снимок остаётся и свежим не выдаётся (его возраст читается из него).
+ *       Сверка после объединения идёт по ФАКТИЧЕСКОМУ ЧТЕНИЮ зеркала и по автору, а не по обещанию отправителя;
+ *       оба порядка замен дают одно и то же чтение. Пустая замена адресуется только своему автору. Опоздавший
+ *       ПРЕДЫДУЩИЙ срез нового снимка не заменяет; идентичный повтор возраст не двигает. Атрибуты объединённых
+ *       строк (владелец, решение, путь) проверяются отдельным входом `mergedRows`, если реестр их отдаёт.
  *
  * РАЗНОСТИ (§3): A−B (потеря до отчёта), B−C (доставка/приём), A−C (сквозная), C без A (вне счёта), повторы,
  * пересечения, конфликты. Процент — только при известном ненулевом знаменателе и только когда срез признан
@@ -258,6 +265,8 @@ export interface ReceiptsReading {
   authorMultiEntry: string[]
   /** Строки принятых квитанций до объединения. */
   labels: string[]
+  /** Те же строки по авторам: сверка после объединения идёт по автору, а не по общему списку. */
+  labelsByAuthor: Record<string, string[]>
   rowsSubmitted: number
   rowsAccepted: number
   rowsDropped: number
@@ -271,6 +280,12 @@ export interface ReceiptsReading {
   conflicts: string[]
   /** Ключи квитанций, полученных после закрытия среза: срез ими не переписывается. */
   late: string[]
+  /**
+   * Действующие времена принятых квитанций — по одной записи на ключ, ровно как их решил счёт:
+   * идентичный повтор берёт ПЕРВЫЙ приём (min), опоздавшая и противоречивая сюда не входят. Читатель
+   * не перебирает квитанции по ключам заново: это и был дефект «повтор двигает время снимка».
+   */
+  effective: Array<{ key: string; author: string; measuredAt: number; receivedAt: number }>
   findings: ReceiptFinding[]
 }
 
@@ -315,10 +330,12 @@ export function readReceipts(
   }
   const out: ReceiptsReading = {
     cutId: cut.cutId, receipts: receipts.length, keys: [], sources: [], authors: [], authorMultiEntry: [],
-    labels: [], rowsSubmitted: 0, rowsAccepted: 0, rowsDropped: 0, dropReasons: {}, emptyConfirmed: [],
-    confirmedSources: [], duplicatesIdentical: 0, conflicts: [], late: [], findings: [],
+    labels: [], labelsByAuthor: {}, rowsSubmitted: 0, rowsAccepted: 0, rowsDropped: 0, dropReasons: {}, emptyConfirmed: [],
+    confirmedSources: [], duplicatesIdentical: 0, conflicts: [], late: [], effective: [], findings: [],
   }
+  const effective: ReceiptsReading['effective'] = []
   const labels = new Set<string>()
+  const labelsByAuthor = new Map<string, Set<string>>()
   const sources = new Set<string>()
   const authors = new Set<string>()
   const confirmedSources = new Set<string>()
@@ -378,6 +395,7 @@ export function readReceipts(
     }
 
     keyOrder.push(key)
+    effective.push({ key, author, measuredAt: r.measuredAt, receivedAt: r.receivedAt })
     sources.add(sourceId)
     authors.add(author)
     confirmedSources.add(sourceId)
@@ -387,7 +405,13 @@ export function readReceipts(
     if (r.submitted === 0) {
       out.emptyConfirmed.push(key)
     } else {
-      for (const line of r.lines) labels.add(labelOf(line.sessionId, line.lineage))
+      for (const line of r.lines) {
+        const label = labelOf(line.sessionId, line.lineage)
+        labels.add(label)
+        const lba = labelsByAuthor.get(author) ?? new Set<string>()
+        lba.add(label)
+        labelsByAuthor.set(author, lba)
+      }
     }
   }
 
@@ -396,10 +420,103 @@ export function readReceipts(
   out.authors = [...authors].sort()
   out.authorMultiEntry = [...sourcesByAuthor.entries()].filter(([, s]) => s.size > 1).map(([a]) => a).sort()
   out.labels = [...labels].sort()
+  out.labelsByAuthor = Object.fromEntries([...labelsByAuthor.entries()].map(([a, s]) => [a, [...s].sort()]))
   out.confirmedSources = [...confirmedSources].sort()
   out.conflicts = out.conflicts.sort()
   out.late = lateKeys.sort()
+  out.effective = effective.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
   return out
+}
+
+// ─── Один полный снимок на удостоверенного автора и его замена ───────
+
+/**
+ * Снимок зеркала. Действующий приёмник хранит ОДИН снимок на автора (ключ — автор), поэтому стенд моделирует
+ * ровно это: полный снимок автора за срез ЗАМЕНЯЕТ прежний целиком, а частичный или недостоверный не заменяет.
+ */
+export interface MirrorEntry {
+  author: string
+  cutId: string
+  /** Граница среза: запоздалый ПРЕДЫДУЩИЙ срез нового снимка не заменяет. */
+  cutT1: number
+  labels: string[]
+  /** Самая старая измеренная точка снимка: по ней читается его возраст. */
+  measuredAt: number
+  /** Когда снимок стал полным. Идентичный повтор этот момент не двигает. */
+  receivedAt: number
+  /** Какие входы автора подтверждены снимком до объединения. */
+  sources: string[]
+}
+
+export type MirrorState = MirrorEntry[]
+
+export interface MirrorDecision { author: string; applied: boolean; reason: string }
+
+/** Фактическое чтение: автор → строки. Порядок авторов один и тот же независимо от порядка замен. */
+export const readMirror = (state: MirrorState): Record<string, string[]> =>
+  Object.fromEntries([...state]
+    .sort((a, b) => (a.author < b.author ? -1 : a.author > b.author ? 1 : 0))
+    .map((e) => [e.author, [...e.labels]]))
+
+/**
+ * Снимок автора из квитанций: он предлагается к замене только когда ВСЕ согласованные входы этого автора
+ * подтверждены в срок, конфликтов и отбраковки нет, а свежесть известна. Иначе снимок не предлагается:
+ * прежний остаётся и свежим не выдаётся.
+ */
+export function buildSnapshotProposal(opts: {
+  cut: Cut
+  author: string
+  receipts: Receipt[]
+  expectedSources: string[]
+}, labelOf: LabelOf, limits: ReceiptLimits): { proposal: MirrorEntry | null; refused: string | null } {
+  const author = opts.author.trim()
+  const mine = opts.receipts.filter((r) => keyNamed(r) && r.author.trim() === author)
+  if (mine.length === 0) return { proposal: null, refused: 'no-receipts' }
+  const c = readReceipts(mine, opts.cut, labelOf, limits)
+  if (c.conflicts.length) return { proposal: null, refused: 'conflict' }
+  if (c.findings.length) return { proposal: null, refused: c.findings[0].code }
+  if (c.keys.length === 0) return { proposal: null, refused: 'no-timely-receipt' }
+  const missing = opts.expectedSources.filter((s) => !c.confirmedSources.includes(s.trim()))
+  if (missing.length) return { proposal: null, refused: 'source-unconfirmed' }
+  // Времена берутся из ДЕЙСТВУЮЩИХ времён счёта (`effective`), а не повторным перебором квитанций по ключам:
+  // иначе повтор или опоздавшая копия с тем же ключом двигала бы время уже собранного снимка.
+  const effective = c.effective.filter((e) => e.author === author)
+  if (effective.length === 0) return { proposal: null, refused: 'no-timely-receipt' }
+  const measuredAt = Math.min(...effective.map((e) => e.measuredAt))
+  const receivedAt = Math.max(...effective.map((e) => e.receivedAt))
+  return {
+    proposal: {
+      author,
+      cutId: opts.cut.cutId,
+      cutT1: opts.cut.t1,
+      labels: c.labelsByAuthor[author] ?? [],
+      measuredAt,
+      receivedAt,
+      sources: c.confirmedSources,
+    },
+    refused: null,
+  }
+}
+
+/**
+ * Замена снимка автора: новый снимок принимается, только если он не старее прежнего и не повторяет его.
+ * Повтор возвращает тот же снимок с прежним возрастом; запоздалый предыдущий срез и противоречивый снимок
+ * на той же измеренной точке не заменяют прежний.
+ */
+export function applyMirrorSnapshot(state: MirrorState, next: MirrorEntry): { state: MirrorState; applied: boolean; reason: string } {
+  const idx = state.findIndex((e) => e.author === next.author)
+  if (idx < 0) return { state: [...state, next], applied: true, reason: 'first' }
+  const cur = state[idx]
+  if (next.cutT1 < cur.cutT1) return { state, applied: false, reason: 'older-cut' }
+  if (next.cutT1 === cur.cutT1 && next.measuredAt < cur.measuredAt) {
+    return { state, applied: false, reason: 'older-measurement' }
+  }
+  const sameLabels = next.labels.length === cur.labels.length && next.labels.every((l, i) => l === cur.labels[i])
+  if (sameLabels && next.measuredAt === cur.measuredAt) return { state, applied: false, reason: 'repeat' }
+  if (next.cutT1 === cur.cutT1 && next.measuredAt === cur.measuredAt) return { state, applied: false, reason: 'conflict' }
+  const out = [...state]
+  out[idx] = next
+  return { state: out, applied: true, reason: 'replaced' }
 }
 
 // ─── Контроль ПОСЛЕ объединения (отдельно от квитанций) ──────────────
@@ -548,7 +665,12 @@ export interface StandInput {
   receipts: Receipt[]
   /** Заранее согласованные источники (узел и вход): каждый обязан подтвердиться в срок. */
   expectedSources: string[]
-  /** Контроль ПОСЛЕ объединения: те же строки, как их читает реестр. Не задан — контроля не было. */
+  /**
+   * Состояние зеркала ДО этого среза: один полный снимок на удостоверенного автора. Обязателен —
+   * без него «прежнее не переписано и свежим не выдано» не проверить.
+   */
+  mirror?: MirrorEntry[]
+  /** Контроль атрибутов объединённых строк (владелец, решение, путь) — если реестр их отдаёт. */
   mergedRows?: RegistryRow[]
   /** Метки живых линий на T0 (уже под тем же ключом). Без них — только покрытие наблюдавшегося трафика. */
   initialRemainder?: string[]
@@ -574,6 +696,12 @@ export interface StandReport {
   a: EntryAccounting
   b: ReportForming
   c: ReceiptsReading
+  /** Снимки после замены: по одному полному на автора, с их собственными возрастом и подтверждёнными входами. */
+  mirrorState: MirrorState | null
+  /** Что решено по каждому автору: принят, повтор, запоздалый предыдущий срез, конфликт. */
+  mirrorDecisions: MirrorDecision[]
+  /** Фактическое чтение зеркала: автор → строки, которые он хранит ПОСЛЕ замены. */
+  mirrorRead: Record<string, string[]>
   merged?: RegistryReading
   /** Ожидаемые на t1 метки: остаток на T0 плюс появившиеся минус подтверждённые завершения. */
   expected: string[]
@@ -624,6 +752,23 @@ export function runStand(input: StandInput): StandReport {
   })
   const merged = input.mergedRows === undefined ? undefined : readRegistry(input.mergedRows, cut, labelOf)
 
+  // Замена снимка: по одному полному снимку на удостоверенного автора; авторы не мешают друг другу.
+  const mirrorBefore: MirrorState = input.mirror ?? []
+  const receiptAuthors = [...new Set(input.receipts.filter((r) => keyNamed(r)).map((r) => r.author.trim()))].sort()
+  const mirrorDecisions: MirrorDecision[] = []
+  let mirrorState: MirrorState = mirrorBefore
+  for (const author of receiptAuthors) {
+    const { proposal, refused } = buildSnapshotProposal(
+      { cut, author, receipts: input.receipts, expectedSources: input.expectedSources }, labelOf,
+      { clockSkewSec, maxReportAgeSec, deliveryDeadlineSec, cutClosedAt: input.cutClosedAt },
+    )
+    if (!proposal) { mirrorDecisions.push({ author, applied: false, reason: refused ?? 'no-proposal' }); continue }
+    const res = applyMirrorSnapshot(mirrorState, proposal)
+    mirrorState = res.state
+    mirrorDecisions.push({ author, applied: res.applied, reason: res.reason })
+  }
+  const mirrorRead = readMirror(mirrorState)
+
   const scope: StandReport['scope'] = input.initialRemainder ? 'active-lines' : 'observed-traffic'
   const ended = new Set((input.confirmedEnded ?? []).map((l) => l.trim()).filter(Boolean))
   const expected = (input.initialRemainder
@@ -635,11 +780,14 @@ export function runStand(input: StandInput): StandReport {
   const bSet = new Set(b.labels)
   const cSet = new Set(c.labels)
   const technical = new Set(a.technicalOnly)
-  const mergedSet = new Set(merged?.labels ?? [])
-  const mergeMismatch = merged === undefined ? [] : [...new Set([
-    ...merged.labels.filter((l) => !cSet.has(l)),
-    ...c.labels.filter((l) => !mergedSet.has(l)),
-  ])].sort()
+  // Сверка ПО АВТОРУ и по фактическому чтению зеркала: что квитанции обещали против того, что зеркало хранит.
+  const mergeMismatch = [...new Set(receiptAuthors.flatMap((author) => {
+    const want = c.labelsByAuthor[author] ?? []
+    const got = mirrorRead[author] ?? []
+    const ws = new Set(want)
+    const gs = new Set(got)
+    return [...want.filter((l) => !gs.has(l)), ...got.filter((l) => !ws.has(l))]
+  }))].sort()
   const diff: StandDiff = {
     aMinusB: expected.filter((l) => !bSet.has(l)),
     bMinusC: b.labels.filter((l) => !cSet.has(l)),
@@ -702,9 +850,13 @@ export function runStand(input: StandInput): StandReport {
   if (scope === 'observed-traffic') blockers.push('no-initial-remainder')
   if (diff.technicalOnlyInReport.length) blockers.push('technical-substitution')
   if (diff.pathMixed.length) blockers.push('path-mixed')
-  if (merged === undefined) blockers.push('merged-view-missing')
+  if (input.mirror === undefined) blockers.push('mirror-absent')
   else {
     if (diff.mergeMismatch.length) blockers.push('merge-mismatch')
+    // Замена отказана не «ни за что»: конфликт, недосвежая точка, частичный набор — прежний снимок остаётся.
+    if (mirrorDecisions.some((d) => !d.applied && !['repeat', 'older-cut'].includes(d.reason))) blockers.push('merge-refused')
+  }
+  if (merged !== undefined) {
     if (merged.rows > merged.labels.length) blockers.push('merge-duplicates')
     if (merged.rowsWithoutOwner > 0 || merged.rowsWithoutDecision > 0) blockers.push('owner-or-decision-missing')
     if (merged.rowsWithoutSource > 0) blockers.push('merge-provenance-gap')
@@ -720,6 +872,9 @@ export function runStand(input: StandInput): StandReport {
     a,
     b,
     c,
+    mirrorState: input.mirror === undefined ? null : mirrorState,
+    mirrorDecisions,
+    mirrorRead,
     merged,
     expected,
     diff,

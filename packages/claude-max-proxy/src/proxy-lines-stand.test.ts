@@ -16,8 +16,9 @@
 import { describe, expect, test } from 'bun:test'
 import type { HeldLine } from './proxy-lines-report.js'
 import {
-  countEntries, coveredPercent, formReport, pairLabel, readReceipts, readRegistry, runStand,
-  type EntryEvent, type Receipt, type RegistryRow, type StandInput,
+  applyMirrorSnapshot, buildSnapshotProposal, countEntries, coveredPercent, formReport, pairLabel,
+  readMirror, readReceipts, readRegistry, runStand,
+  type EntryEvent, type MirrorEntry, type Receipt, type RegistryRow, type StandInput,
 } from './proxy-lines-stand.js'
 
 const CUT = { cutId: 'c1', t0: 1_000, t1: 4_000 }
@@ -53,7 +54,7 @@ const merged = (s: string, l: string, o: Partial<RegistryRow> = {}): RegistryRow
 const stand = (o: Partial<StandInput> = {}) => runStand({
   cut: CUT, labelKey: KEY, ...EVIDENCE, frontJournalAttempts: ['a1'],
   events: [ev()], lines: [line('s1', 'l1')], heldSessions: new Set(['s1']), cacheTtlSec: 3_600,
-  receipts: [receipt()], expectedSources: ['node-a/entry-1'], mergedRows: [merged('s1', 'l1')],
+  receipts: [receipt()], expectedSources: ['node-a/entry-1'], mirror: [], mergedRows: [merged('s1', 'l1')],
   initialRemainder: [label('s1', 'l1')],
   ...o,
 })
@@ -567,19 +568,25 @@ describe('сверка — повторы и конфликты квитанци
   })
 })
 
-describe('сверка — контроль после объединения', () => {
-  test('контроля после объединения не было — приёмки нет, даже когда квитанции совпали', () => {
-    const s = stand({ mergedRows: undefined })
+describe('сверка — контроль после объединения по фактическому чтению зеркала', () => {
+  test('зеркала не было в проверке — приёмки нет, даже когда квитанции совпали', () => {
+    const s = stand({ mirror: undefined })
     expect(s.verdict).toBe('complete')
     expect(s.acceptance).toBe('blocked')
-    expect(s.blockers).toContain('merged-view-missing')
+    expect(s.blockers).toContain('mirror-absent')
+    expect(s.mirrorState).toBeNull()
   })
 
-  test('объединённые строки расходятся с квитанциями — названо и блокирует', () => {
-    const s = stand({ mergedRows: [] })
-    expect(s.diff.mergeMismatch).toEqual([label('s1', 'l1')])
+  test('прежний снимок не заменён более старой точкой измерения — чтение не выдаёт его за свежий', () => {
+    const old = { author: 'proxy', cutId: 'c1', cutT1: CUT.t1, labels: [label('s2', 'l2')],
+      measuredAt: 3_999, receivedAt: 3_000, sources: ['node-a/entry-1'] }
+    const s = stand({ mirror: [old] })
+    expect(s.mirrorRead['proxy']).toEqual([label('s2', 'l2')])          // зеркало хранит прежнее
+    expect(s.mirrorState?.[0]?.measuredAt).toBe(3_999)                  // и его возраст не обновился
+    expect(s.diff.mergeMismatch).toEqual([label('s1', 'l1'), label('s2', 'l2')])
     expect(s.verdict).toBe('unexplained')
     expect(s.blockers).toContain('merge-mismatch')
+    expect(s.blockers).toContain('merge-refused')
   })
 
   test('дубль строки после объединения, строка без владельца, без решения и без пути', () => {
@@ -598,6 +605,107 @@ describe('сверка — контроль после объединения', 
     expect(s.diff.authorIntersections).toEqual([label('s1', 'l1')])
     expect(s.verdict).toBe('unexplained')
     expect(s.blockers).toContain('owner-or-flag-conflict')
+  })
+})
+
+describe('сверка — один полный снимок на удостоверенного автора', () => {
+  const snap = (author: string, labels: string[], o: Partial<MirrorEntry> = {}): MirrorEntry => ({
+    author, cutId: 'c1', cutT1: CUT.t1, labels, measuredAt: 3_900, receivedAt: 3_990, sources: ['node-a/entry-1'], ...o,
+  })
+
+  test('оба порядка замены дают одинаковое фактическое чтение и одинаковое время снимка', () => {
+    const a = snap('proxy', [label('s1', 'l1')], { measuredAt: 1_000, receivedAt: 1_003 })
+    const b = snap('second', [label('s2', 'l2')], { sources: ['node-a/entry-2'], measuredAt: 1_000, receivedAt: 1_004 })
+    const first = applyMirrorSnapshot(applyMirrorSnapshot([], a).state, b).state
+    const second = applyMirrorSnapshot(applyMirrorSnapshot([], b).state, a).state
+    expect(readMirror(first)).toEqual(readMirror(second))
+    expect(readMirror(first)).toEqual({ proxy: [label('s1', 'l1')], second: [label('s2', 'l2')] })
+    const times = (s: MirrorEntry[]) => [...s].sort((x, y) => (x.author < y.author ? -1 : 1)).map((e) => [e.author, e.measuredAt, e.receivedAt])
+    expect(times(first)).toEqual(times(second))
+  })
+
+  test('повтор и опоздавшая копия не меняют ни одного поля предложения — оба времени тоже', () => {
+    const CUT2 = { cutId: 'c1', t0: 1_000, t1: 1_500 }
+    const LIM2 = { clockSkewSec: 5, maxReportAgeSec: 120, deliveryDeadlineSec: 3, cutClosedAt: 2_000 }
+    const empty = receipt({ reportId: 'r-e', sourceId: 'node-a/entry-1', measuredAt: 1_000, publishedAt: 1_001,
+      receivedAt: 1_002, submitted: 0, accepted: 0, dropped: 0, dropReasons: [], lines: [] })
+    const nonEmpty = receipt({ reportId: 'r-n', sourceId: 'node-a/entry-2', measuredAt: 1_000, publishedAt: 1_001, receivedAt: 1_003 })
+    const sources = ['node-a/entry-1', 'node-a/entry-2']
+    const first = buildSnapshotProposal({ cut: CUT2, author: 'proxy', receipts: [empty, nonEmpty], expectedSources: sources }, label, LIM2)
+    expect(first.proposal?.measuredAt).toBe(1_000)
+    expect(first.proposal?.receivedAt).toBe(1_003)
+
+    const withRepeat = buildSnapshotProposal({
+      cut: CUT2, author: 'proxy', receipts: [empty, nonEmpty, { ...empty, receivedAt: 1_900 }], expectedSources: sources,
+    }, label, LIM2)
+    expect(withRepeat.proposal).toEqual(first.proposal)
+
+    const withLate = buildSnapshotProposal({
+      cut: CUT2, author: 'proxy', receipts: [empty, nonEmpty, { ...empty, receivedAt: 9_000 }], expectedSources: sources,
+    }, label, LIM2)
+    expect(withLate.proposal).toEqual(first.proposal)
+
+    // Поздний конфликт того же ключа тоже не трогает собранный снимок.
+    const withLateConflict = buildSnapshotProposal({
+      cut: CUT2, author: 'proxy',
+      receipts: [empty, nonEmpty, { ...empty, receivedAt: 9_000, submitted: 1, accepted: 1, lines: [{ sessionId: 's9', lineage: 'l9' }] }],
+      expectedSources: sources,
+    }, label, LIM2)
+    expect(withLateConflict.proposal).toEqual(first.proposal)
+  })
+
+  test('пустая замена очищает только своего автора, чужой снимок остаётся', () => {
+    const before = [snap('proxy', [label('s1', 'l1')]), snap('second', [label('s2', 'l2')], { sources: ['node-a/entry-2'] })]
+    const res = applyMirrorSnapshot(before, snap('proxy', [], { measuredAt: 3_901, receivedAt: 3_995 }))
+    expect(res.applied).toBe(true)
+    expect(readMirror(res.state)).toEqual({ proxy: [], second: [label('s2', 'l2')] })
+  })
+
+  test('идентичный повтор не двигает возраст и не меняет снимок', () => {
+    const before = [snap('proxy', [label('s1', 'l1')])]
+    const res = applyMirrorSnapshot(before, snap('proxy', [label('s1', 'l1')]))
+    expect(res.applied).toBe(false)
+    expect(res.reason).toBe('repeat')
+    expect(res.state[0].receivedAt).toBe(3_990)
+  })
+
+  test('запоздалый предыдущий срез после нового не заменяет новый', () => {
+    const before = [snap('proxy', [label('s1', 'l1')], { cutT1: 5_000 })]
+    const res = applyMirrorSnapshot(before, snap('proxy', [label('s2', 'l2')], { cutT1: 4_000 }))
+    expect(res.applied).toBe(false)
+    expect(res.reason).toBe('older-cut')
+    expect(readMirror(res.state)).toEqual({ proxy: [label('s1', 'l1')] })
+  })
+
+  test('противоречивые входы одного автора не дают частичной замены', () => {
+    const refused = buildSnapshotProposal({
+      cut: CUT, author: 'proxy', expectedSources: ['node-a/entry-1'],
+      receipts: [receipt(), receipt({ lines: [{ sessionId: 's2', lineage: 'l2' }] })],
+    }, label, LIMITS)
+    expect(refused.proposal).toBeNull()
+    expect(refused.refused).toBe('conflict')
+  })
+
+  test('все входы автора явно пусты — пустая замена разрешена, покрытие под нагрузкой не доказано', () => {
+    const s = stand({
+      lines: [line('s1', 'l1')], heldSessions: new Set(['s1']),
+      receipts: [emptyReceipt()],
+      mirror: [snap('proxy', [label('s9', 'l9')], { measuredAt: 3_800, receivedAt: 3_850 })],
+    })
+    expect(s.mirrorRead['proxy']).toEqual([])
+    expect(s.verdict).toBe('gap-in-delivery')
+    expect(s.acceptance).toBe('blocked')
+  })
+
+  test('нет даже пустой квитанции автора — прежний снимок остаётся, полнота неизвестна', () => {
+    const s = stand({
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      receipts: [receipt()],
+      mirror: [snap('proxy', [label('s1', 'l1')])],
+    })
+    expect(s.unknownReasons).toContain('source-unconfirmed')
+    expect(s.mirrorRead['proxy']).toEqual([label('s1', 'l1')])
+    expect(s.acceptance).toBe('blocked')
   })
 })
 

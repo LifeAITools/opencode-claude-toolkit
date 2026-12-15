@@ -16,7 +16,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { HeldLine } from './proxy-lines-report.js'
 import {
-  applyMirrorSnapshot, buildSnapshotProposal, countEntries, coveredPercent, formReport, pairLabel,
+  aggregateStand, applyMirrorSnapshot, buildSnapshotProposal, countEntries, coveredPercent, formReport, pairLabel,
   readMirror, readReceipts, readRegistry, runStand,
   type EntryEvent, type MirrorEntry, type Receipt, type RegistryRow, type StandInput,
 } from './proxy-lines-stand.js'
@@ -29,7 +29,7 @@ const EVIDENCE = { clockSkewSec: 5, maxReportAgeSec: 120, deliveryDeadlineSec: 6
 const LIMITS = { clockSkewSec: 5, maxReportAgeSec: 120, deliveryDeadlineSec: 60 }
 
 const ev = (o: Partial<EntryEvent> = {}): EntryEvent => ({
-  attemptId: 'a1', at: 2_000, kind: 'request', outcome: 'served', sessionId: 's1', lineage: 'l1', source: 'direct', ...o,
+  attemptId: 'a1', at: 2_000, kind: 'request', outcome: 'served', sessionId: 's1', lineage: 'l1', source: 'node-a/entry-1', ...o,
 })
 const line = (s: string, l: string, lastReqAt = 2_000): HeldLine => ({ key: `${s}:${l}`, agentId: null, lastReqAt })
 /** Журнал фронта по тем же попыткам, что видит вход: без него счёт не доказан. */
@@ -55,6 +55,7 @@ const stand = (o: Partial<StandInput> = {}) => runStand({
   cut: CUT, labelKey: KEY, ...EVIDENCE, frontJournalAttempts: ['a1'],
   events: [ev()], lines: [line('s1', 'l1')], heldSessions: new Set(['s1']), cacheTtlSec: 3_600,
   receipts: [receipt()], expectedSources: ['node-a/entry-1'], mirror: [], mergedRows: [merged('s1', 'l1')],
+  reportSources: { 's1:l1': 'node-a/entry-1' },
   initialRemainder: [label('s1', 'l1')],
   ...o,
 })
@@ -124,8 +125,8 @@ describe('A — независимый счёт на входе', () => {
   })
 
   test('одна линия разными путями — названа смешением, а не одной строкой', () => {
-    const a = countEntries([ev({ at: 2_000, source: 'direct' }), ev({ at: 3_000, source: 'litellm' })], CUT, label)
-    expect(a.labelSources[label('s1', 'l1')]).toEqual(['direct', 'litellm'])
+    const a = countEntries([ev({ at: 2_000, source: 'node-a/entry-1' }), ev({ at: 3_000, source: 'node-a/entry-2' })], CUT, label)
+    expect(a.labelSources[label('s1', 'l1')]).toEqual(['node-a/entry-1', 'node-a/entry-2'])
     expect(a.pathMixed).toEqual([label('s1', 'l1')])
   })
 })
@@ -457,6 +458,7 @@ describe('сверка — пустой трафик, тишина и техни
     const base = {
       events: [] as EntryEvent[], lines: [line('s9', 'l9', CUT.t0 - 500)], heldSessions: new Set(['s9']),
       receipts: [receipt({ lines: [{ sessionId: 's9', lineage: 'l9' }] })], mergedRows: [merged('s9', 'l9')],
+      reportSources: { 's9:l9': 'node-a/entry-1' },
       frontJournalAttempts: [] as string[], confirmedEnded: [] as string[],
     }
     const withRemainder = stand({ ...base, initialRemainder: rem })
@@ -491,6 +493,7 @@ describe('сверка — пустой трафик, тишина и техни
     const s = stand({
       events: [ev({ kind: 'technical', sessionId: 's9', lineage: 'l9' })], frontJournalAttempts: ['a1'],
       lines: [line('s9', 'l9', CUT.t0 - 500)], heldSessions: new Set(['s9']),
+      reportSources: { 's9:l9': 'node-a/entry-1' },
       receipts: [receipt({ lines: [{ sessionId: 's9', lineage: 'l9' }] })], mergedRows: [merged('s9', 'l9')],
       initialRemainder: [label('s9', 'l9')],
     })
@@ -711,8 +714,13 @@ describe('сверка — один полный снимок на удосто�
 
 describe('сверка — пути', () => {
   test('одна линия пришла двумя путями — приёмки нет, хотя пара на месте', () => {
-    const events = [ev({ attemptId: 'a1', source: 'direct' }), ev({ attemptId: 'a2', source: 'litellm', at: 3_000 })]
-    const s = stand({ events, frontJournalAttempts: journalOf(events), mergedRows: [merged('s1', 'l1')] })
+    const events = [ev({ attemptId: 'a1', source: 'node-a/entry-1' }), ev({ attemptId: 'a2', source: 'node-a/entry-2', at: 3_000 })]
+    const s = stand({
+      events, frontJournalAttempts: journalOf(events),
+      receipts: [receipt(), emptyReceipt({ sourceId: 'node-a/entry-2' })],
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      mergedRows: [merged('s1', 'l1')],
+    })
     expect(s.diff.pathMixed).toEqual([label('s1', 'l1')])
     expect(s.verdict).toBe('complete')
     expect(s.acceptance).toBe('blocked')
@@ -720,10 +728,11 @@ describe('сверка — пути', () => {
   })
 
   test('два входа одного автора — обе квитанции в счёте, входы проверены по отдельности', () => {
-    const events = [ev({ attemptId: 'a1' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2' })]
+    const events = [ev({ attemptId: 'a1' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2', source: 'node-a/entry-2' })]
     const s = stand({
       events, frontJournalAttempts: journalOf(events),
       lines: [line('s1', 'l1'), line('s2', 'l2')], heldSessions: new Set(['s1', 's2']),
+      reportSources: { 's1:l1': 'node-a/entry-1', 's2:l2': 'node-a/entry-2' },
       receipts: [receipt({ sourceId: 'node-a/entry-1' }), receipt({ sourceId: 'node-a/entry-2', reportId: 'r2', lines: [{ sessionId: 's2', lineage: 'l2' }] })],
       expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
       mergedRows: [merged('s1', 'l1'), merged('s2', 'l2', { source: 'node-a/entry-2' })],
@@ -734,6 +743,271 @@ describe('сверка — пути', () => {
     expect(s.verdict).toBe('complete')
     expect(s.acceptance).toBe('pass')
     expect(s.coveredPercent).toBe(100)
+  })
+})
+
+describe('сверка — агрегаты и источники', () => {
+  test('агрегаты содержат только кратности: метк и номеров в них нет', () => {
+    const s = stand()
+    const agg = aggregateStand(s)
+    expect(JSON.stringify(agg)).not.toContain(label('s1', 'l1'))
+    expect(agg.aPairs).toBe(1)
+    expect(agg.bRows).toBe(1)
+    expect(agg.cRows).toBe(1)
+    expect(agg.mergedRows).toBe(1)
+    expect(agg.coveredPercent).toBe(100)
+    expect(agg.verdict).toBe('complete')
+    expect(agg.acceptance).toBe('pass')
+  })
+
+  test('потеря до отправки при совпадающих B и C видна в агрегатах', () => {
+    const events = [ev({ attemptId: 'a1' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2' })]
+    const s = stand({
+      events, frontJournalAttempts: journalOf(events),
+      lines: [line('s1', 'l1'), line('s2', 'l2')], heldSessions: new Set(['s1']),
+    })
+    expect(s.aggregates.aPairs).toBe(2)
+    expect(s.aggregates.bRows).toBe(1)
+    expect(s.aggregates.cRows).toBe(1)
+    expect(s.aggregates.lostBeforeReport).toBe(1)
+    expect(s.aggregates.lostEndToEnd).toBe(1)
+    expect(s.aggregates.lostInDelivery).toBe(0)
+    expect(s.verdict).toBe('gap-before-report')
+  })
+
+  test('подмена источника не скрывается равенством общих сумм', () => {
+    const s = stand({
+      receipts: [receipt(), emptyReceipt({ sourceId: 'node-a/entry-2' })],
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      // строка пришла с одного пути, а хранится под другим: всего одна и там, и там
+      mergedRows: [merged('s1', 'l1', { source: 'node-a/entry-2' })],
+    })
+    expect(s.aggregates.cRows).toBe(1)
+    expect(s.aggregates.mergedRows).toBe(1)
+    const per = Object.fromEntries(s.aggregates.perSource.map((x) => [x.source, x]))
+    expect(per['node-a/entry-1']?.mismatch).toBe(1)
+    expect(per['node-a/entry-2']?.mismatch).toBe(1)
+    expect(s.diff.sourceMismatch).toEqual([label('s1', 'l1')])
+    expect(s.verdict).toBe('complete')
+    expect(s.blockers).toContain('source-mismatch')
+    expect(s.acceptance).toBe('blocked')
+  })
+
+  test('неизвестный путь — источник не назван до среза, сверять не с чем', () => {
+    const s = stand({
+      receipts: [receipt(), receipt({ sourceId: 'node-z', reportId: 'r-z' })],
+      mergedRows: [merged('s1', 'l1')],
+    })
+    expect(s.unknownReasons).toContain('source-unexpected')
+    expect(s.verdict).toBe('unknown')
+    expect(s.coveredPercent).toBeNull()
+  })
+
+  test('неподтверждённое чтение после объединения — не ноль, а неизвестно', () => {
+    const s = stand({ mergedRows: undefined })
+    expect(s.verdict).toBe('complete')
+    expect(s.acceptance).toBe('blocked')
+    expect(s.blockers).toContain('read-unconfirmed')
+    expect(s.aggregates.mergedRows).toBeNull()
+    expect(s.aggregates.mismatch).toBeNull()
+    expect(s.aggregates.mergedBinding).toBe('unknown')
+    const per = Object.fromEntries(s.aggregates.perSource.map((x) => [x.source, x]))
+    expect(per['node-a/entry-1']?.mergedRows).toBeNull()
+    expect(per['node-a/entry-1']?.mismatch).toBeNull()
+  })
+
+  test('чтение без пути строки: разбивка после объединения неизвестна, приёмка blocked', () => {
+    const s = stand({ mergedRows: [merged('s1', 'l1', { source: null })] })
+    expect(s.aggregates.mergedRows).toBe(1)          // общее число строк чтением подтверждено
+    expect(s.aggregates.mergedBinding).toBe('unknown')
+    expect(s.aggregates.mismatch).toBeNull()
+    expect(s.blockers).toContain('source-binding-unknown')
+    const per = Object.fromEntries(s.aggregates.perSource.map((x) => [x.source, x]))
+    expect(per['node-a/entry-1']?.mergedRows).toBeNull()
+    expect(per['node-a/entry-1']?.mismatch).toBeNull()
+    expect(s.acceptance).toBe('blocked')
+  })
+
+  test('разности по каждому входу, а не только суммой', () => {
+    const events = [ev({ attemptId: 'a1' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2' })]
+    const s = stand({
+      events, frontJournalAttempts: journalOf(events),
+      lines: [line('s1', 'l1'), line('s2', 'l2')], heldSessions: new Set(['s1']),
+    })
+    const per = Object.fromEntries(s.aggregates.perSource.map((x) => [x.source, x]))
+    expect(per['node-a/entry-1']).toMatchObject({ aPairs: 2, bRows: 1, cRows: 1, aMinusB: 1, bMinusC: 0, aMinusC: 1, cMinusA: 0 })
+    expect(s.aggregates.lostBeforeReport).toBe(1)
+    expect(s.verdict).toBe('gap-before-report')
+  })
+
+  test('перестановка при равных суммах видна только по входам', () => {
+    const events = [ev({ attemptId: 'a1' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2', source: 'node-a/entry-2' })]
+    const s = stand({
+      events, frontJournalAttempts: journalOf(events),
+      lines: [line('s1', 'l1'), line('s2', 'l2')], heldSessions: new Set(['s1', 's2']),
+      // квитанции и чтение перепутали пути: суммы те же, входы разные
+      receipts: [receipt({ sourceId: 'node-a/entry-2' }), emptyReceipt({ sourceId: 'node-a/entry-1' })],
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      mergedRows: [merged('s1', 'l1', { source: 'node-a/entry-2' })],
+    })
+    const per = Object.fromEntries(s.aggregates.perSource.map((x) => [x.source, x]))
+    expect(s.aggregates.cRows).toBe(1)
+    expect(s.aggregates.mergedRows).toBe(1)
+    expect(per['node-a/entry-2']?.cMinusA).toBe(1)     // строка s1 пришла не с того входа, где её видели
+    expect(per['node-a/entry-1']?.aMinusC).toBe(1)
+    expect(s.aggregates.mergedRows).toBe(1)
+    expect(s.blockers).toContain('source-mismatch')
+    expect(s.acceptance).toBe('blocked')
+  })
+
+  test('известный пустой вход: нули по нему — измеренные, а не «неизвестно»', () => {
+    const s = stand({
+      receipts: [receipt(), emptyReceipt({ sourceId: 'node-a/entry-2' })],
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+    })
+    const per = Object.fromEntries(s.aggregates.perSource.map((x) => [x.source, x]))
+    expect(per['node-a/entry-2']).toMatchObject({ aPairs: 0, bRows: 0, cRows: 0, mergedRows: 0, mismatch: 0, aMinusB: 0, bMinusC: 0 })
+  })
+
+  test('строка отчёта без пути на входе и без пути в квитанции — B по входам неизвестен', () => {
+    const events = [ev({ attemptId: 'a1' })]
+    const s = stand({
+      events, frontJournalAttempts: journalOf(events),
+      lines: [line('s1', 'l1'), line('s7', 'l7', CUT.t0 - 900)], heldSessions: new Set(['s1', 's7']),
+      receipts: [receipt()], mergedRows: [merged('s1', 'l1')],
+    })
+    expect(s.aggregates.bUnattributed).toBe(1)
+    const per = Object.fromEntries(s.aggregates.perSource.map((x) => [x.source, x]))
+    expect(per['node-a/entry-1']?.bRows).toBeNull()
+    expect(per['node-a/entry-1']?.aMinusB).toBeNull()
+    expect(per['node-a/entry-1']?.bMinusC).toBeNull()
+    expect(s.blockers).toContain('b-unattributed')
+  })
+
+  test('кратности и строки каждого источника до и после объединения — раздельно', () => {
+    const events = [ev({ attemptId: 'a1' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2', source: 'node-a/entry-2' })]
+    const s = stand({
+      events, frontJournalAttempts: journalOf(events),
+      lines: [line('s1', 'l1'), line('s2', 'l2')], heldSessions: new Set(['s1', 's2']),
+      reportSources: { 's1:l1': 'node-a/entry-1', 's2:l2': 'node-a/entry-2' },
+      receipts: [
+        receipt({ sourceId: 'node-a/entry-1' }),
+        receipt({ sourceId: 'node-a/entry-2', reportId: 'r2', lines: [{ sessionId: 's2', lineage: 'l2' }] }),
+      ],
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      mergedRows: [merged('s1', 'l1'), merged('s2', 'l2', { source: 'node-a/entry-2' })],
+    })
+    const per = Object.fromEntries(s.aggregates.perSource.map((x) => [x.source, x]))
+    expect(per['node-a/entry-1']).toEqual({ source: 'node-a/entry-1', aPairs: 1, bRows: 1, cRows: 1,
+      submitted: 1, accepted: 1, dropped: 0, mergedRows: 1, mismatch: 0,
+      aMinusB: 0, bMinusC: 0, aMinusC: 0, cMinusA: 0 })
+    expect(per['node-a/entry-2']).toEqual({ source: 'node-a/entry-2', aPairs: 1, bRows: 1, cRows: 1,
+      submitted: 1, accepted: 1, dropped: 0, mergedRows: 1, mismatch: 0,
+      aMinusB: 0, bMinusC: 0, aMinusC: 0, cMinusA: 0 })
+    expect(s.aggregates.aPairs).toBe(2)
+    expect(s.aggregates.cRows).toBe(2)
+    expect(s.aggregates.mergedRows).toBe(2)
+    expect(s.verdict).toBe('complete')
+    expect(s.acceptance).toBe('pass')
+  })
+})
+
+describe('сверка — путь строки отчёта подтверждает сам отчёт', () => {
+  const twoPairs = () => {
+    const events = [ev({ attemptId: 'a1' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2', source: 'node-a/entry-2' })]
+    return [line('s1', 'l1'), line('s2', 'l2')].map((l) => l)
+  }
+  test('перестановка A или C не меняет ни путь, ни кратность неизменного B', () => {
+    const eventsA = [ev({ attemptId: 'a1' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2', source: 'node-a/entry-2' })]
+    const eventsSwapped = [ev({ attemptId: 'a1', source: 'node-a/entry-2' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2', source: 'node-a/entry-1' })]
+    const receipts = [receipt({ sourceId: 'node-a/entry-1' }), receipt({ sourceId: 'node-a/entry-2', reportId: 'r2', lines: [{ sessionId: 's2', lineage: 'l2' }] })]
+    const receiptsSwapped = [receipt({ sourceId: 'node-a/entry-1', lines: [{ sessionId: 's2', lineage: 'l2' }] }), receipt({ sourceId: 'node-a/entry-2', reportId: 'r2' })]
+    const base = {
+      lines: twoPairs(), heldSessions: new Set(['s1', 's2']),
+      reportSources: { 's1:l1': 'node-a/entry-1', 's2:l2': 'node-a/entry-2' },
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      mergedRows: [merged('s1', 'l1'), merged('s2', 'l2', { source: 'node-a/entry-2' })],
+    }
+    const plain = stand({ ...base, events: eventsA, frontJournalAttempts: ['a1', 'a2'], receipts })
+    const swappedA = stand({ ...base, events: eventsSwapped, frontJournalAttempts: ['a1', 'a2'], receipts })
+    const swappedC = stand({ ...base, events: eventsA, frontJournalAttempts: ['a1', 'a2'], receipts: receiptsSwapped })
+    const bBy = (x: typeof plain) => Object.fromEntries(x.aggregates.perSource.map((p) => [p.source, p.bRows]))
+    expect(bBy(plain)).toEqual({ 'node-a/entry-1': 1, 'node-a/entry-2': 1 })
+    expect(bBy(swappedA)).toEqual(bBy(plain))
+    expect(bBy(swappedC)).toEqual(bBy(plain))
+  })
+
+  test('одна пара с A=x и C=y не засчитывается в B дважды', () => {
+    const s = stand({
+      receipts: [receipt({ sourceId: 'node-a/entry-1' }), emptyReceipt({ sourceId: 'node-a/entry-2' })],
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      reportSources: { 's1:l1': 'node-a/entry-1' },
+    })
+    const total = s.aggregates.perSource.reduce((n, p) => n + (p.bRows ?? 0), 0)
+    expect(total).toBe(s.b.rowCount)                       // B назван один раз, а не по числу сравнений
+    expect(s.aggregates.bUnattributed).toBe(0)
+  })
+
+  test('перестановка путей в A ловится подменой, а B при этом не меняется', () => {
+    const events = [ev({ attemptId: 'a1', source: 'node-a/entry-2' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2', source: 'node-a/entry-1' })]
+    const s = stand({
+      events, frontJournalAttempts: ['a1', 'a2'],
+      lines: twoPairs(), heldSessions: new Set(['s1', 's2']),
+      reportSources: { 's1:l1': 'node-a/entry-1', 's2:l2': 'node-a/entry-2' },
+      receipts: [receipt({ sourceId: 'node-a/entry-1' }), receipt({ sourceId: 'node-a/entry-2', reportId: 'r2', lines: [{ sessionId: 's2', lineage: 'l2' }] })],
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      mergedRows: [merged('s1', 'l1'), merged('s2', 'l2', { source: 'node-a/entry-2' })],
+    })
+    const bBy = Object.fromEntries(s.aggregates.perSource.map((p) => [p.source, p.bRows]))
+    expect(bBy).toEqual({ 'node-a/entry-1': 1, 'node-a/entry-2': 1 })
+    expect(s.blockers).toContain('source-mismatch')       // A видит пути наоборот — это подмена, не B
+    expect(s.acceptance).toBe('blocked')
+  })
+})
+
+describe('сверка — путь отчёта: неизвестный и переставленный только у B', () => {
+  test('неизвестный путь ТОЛЬКО у B — unknown/blocked/null, а не complete', () => {
+    const s = stand({ reportSources: { 's1:l1': 'other' } })
+    expect(s.unknownReasons).toContain('source-unexpected')
+    expect(s.verdict).toBe('unknown')
+    expect(s.coveredPercent).toBeNull()
+    expect(s.acceptance).toBe('blocked')
+    const per = Object.fromEntries(s.aggregates.perSource.map((x) => [x.source, x]))
+    expect(per['node-a/entry-1']?.bRows).toBe(0)
+    expect(per['node-a/entry-1']?.aMinusB).toBe(1)
+  })
+
+  test('перестановка ТОЛЬКО B на другой согласованный путь при прежних суммах блокирует', () => {
+    const s = stand({
+      receipts: [receipt({ sourceId: 'node-a/entry-1' }), emptyReceipt({ sourceId: 'node-a/entry-2' })],
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      mergedRows: [merged('s1', 'l1', { source: 'node-a/entry-1' })],
+      reportSources: { 's1:l1': 'node-a/entry-2' },
+    })
+    expect(s.aggregates.aPairs).toBe(1)
+    expect(s.aggregates.cRows).toBe(1)
+    expect(s.aggregates.mergedRows).toBe(1)
+    expect(s.diff.sourceMismatch).toEqual([label('s1', 'l1')])
+    expect(s.verdict).toBe('complete')
+    expect(s.blockers).toContain('source-mismatch')
+    expect(s.acceptance).toBe('blocked')
+  })
+
+  test('два пути в отчёте не сливаются в один: слияние B ловится, раздельное — нет', () => {
+    const events = [ev({ attemptId: 'a1' }), ev({ attemptId: 'a2', sessionId: 's2', lineage: 'l2', source: 'node-a/entry-2' })]
+    const common = {
+      events, frontJournalAttempts: ['a1', 'a2'],
+      lines: [line('s1', 'l1'), line('s2', 'l2')], heldSessions: new Set(['s1', 's2']),
+      receipts: [receipt({ sourceId: 'node-a/entry-1' }), receipt({ sourceId: 'node-a/entry-2', reportId: 'r2', lines: [{ sessionId: 's2', lineage: 'l2' }] })],
+      expectedSources: ['node-a/entry-1', 'node-a/entry-2'],
+      mergedRows: [merged('s1', 'l1'), merged('s2', 'l2', { source: 'node-a/entry-2' })],
+      initialRemainder: undefined as string[] | undefined,
+    }
+    const separate = stand({ ...common, reportSources: { 's1:l1': 'node-a/entry-1', 's2:l2': 'node-a/entry-2' } })
+    expect(separate.blockers).not.toContain('source-mismatch')
+    const mergedInB = stand({ ...common, reportSources: { 's1:l1': 'node-a/entry-1', 's2:l2': 'node-a/entry-1' } })
+    expect(mergedInB.diff.sourceMismatch).toEqual([label('s2', 'l2')])
+    expect(mergedInB.blockers).toContain('source-mismatch')
   })
 })
 

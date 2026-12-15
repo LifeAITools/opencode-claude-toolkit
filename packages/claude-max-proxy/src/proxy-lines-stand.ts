@@ -30,6 +30,16 @@
  * пересечения, конфликты. Процент — только при известном ненулевом знаменателе и только когда срез признан
  * известным; при неизвестном — `null`, а не 0 и не «100 из того, что видно».
  *
+ * 🔴 РАЗНОСТИ И КРАТНОСТИ ПО КАЖДОМУ ВХОДУ, А НЕ ТОЛЬКО СУММОЙ (627f319f/84de1b44): равенство общих сумм скрывает
+ * подмену пути, поэтому каждая разность считается по источнику отдельно; подмена (пара под РАЗНЫМИ путями до/после
+ * объединения) — блокирующий довод, а чистая потеря (пары нет ни под каким путём) подменой не считается.
+ * 🔴 НЕИЗВЕСТНОЕ — `null`, А НЕ НОЛЬ: без фактического чтения после объединения `mergedRows` и `mismatch` = null;
+ * строка чтения без пути делает разбивку по путям неизвестной (null) и блокирует приёмку; ноль допустим только
+ * после подтверждённого чтения с доказанным путём каждой строки. Путь строки ОТЧЁТА подтверждает САМ ОТЧЁТ
+ * (`reportSources`), а не то, с чем его сравнивают: иначе одна пара с A=x и C=y засчитывалась бы в B дважды
+ * (2e817886). Строка отчёта без объявленного пути делает B по входам неизвестным (`bRows`/A−B/B−C = null)
+ * и блокирует приёмку; перестановка A или C при неизменном B не меняет ни путь, ни кратность строк B.
+ *
  * 🔴 ОБЯЗАТЕЛЬНЫЕ СВИДЕТЕЛЬСТВА (без них приёмки нет, и это `unknown`, а не «сойдёт»): согласованные до среза
  * границы окна, список источников, предельный возраст отчёта, допуск часов, срок доставки и журнал фронта по
  * номерам попыток. Согласованные параметры принимаются только КОНЕЧНЫМИ и НЕОТРИЦАТЕЛЬНЫМИ: `NaN`, `Infinity` и
@@ -117,6 +127,8 @@ export interface EntryAccounting {
   labelSources: Record<string, string[]>
   /** Метки, пришедшие разными путями: считать их одной линией молча нельзя. */
   pathMixed: string[]
+  /** Пары по путям входа — только кратности для агрегатов, без сравнения с квитанциями (§ не тот же ключ). */
+  sourcePairs: Record<string, string[]>
 }
 
 export function countEntries(events: EntryEvent[], cut: Cut, labelOf: LabelOf): EntryAccounting {
@@ -125,10 +137,12 @@ export function countEntries(events: EntryEvent[], cut: Cut, labelOf: LabelOf): 
   const sources = new Set<string>()
   const attempts = new Set<string>()
   const labelSources = new Map<string, Set<string>>()
+  const sourcePairs = new Map<string, Set<string>>()
   const out: EntryAccounting = {
     cutId: cut.cutId, served: [], occurrences: {}, realEntries: 0, technicalEntries: 0, technicalOnly: [],
     missingSession: 0, missingLineage: 0, missingSource: 0, unknownClock: 0,
     refusedBeforeSend: 0, unfinished: 0, outsideWindow: 0, sources: [], attempts: [], labelSources: {}, pathMixed: [],
+    sourcePairs: {},
   }
   for (const e of events) {
     if (e.attemptId) attempts.add(e.attemptId)
@@ -151,6 +165,9 @@ export function countEntries(events: EntryEvent[], cut: Cut, labelOf: LabelOf): 
       const ls = labelSources.get(label) ?? new Set<string>()
       ls.add(src)
       labelSources.set(label, ls)
+      const ps = sourcePairs.get(src) ?? new Set<string>()
+      ps.add(label)
+      sourcePairs.set(src, ps)
     }
   }
   out.served = [...served.keys()].sort()
@@ -160,6 +177,7 @@ export function countEntries(events: EntryEvent[], cut: Cut, labelOf: LabelOf): 
   out.attempts = [...attempts].sort()
   out.labelSources = Object.fromEntries([...labelSources.entries()].map(([l, s]) => [l, [...s].sort()]))
   out.pathMixed = [...labelSources.entries()].filter(([, s]) => s.size > 1).map(([l]) => l).sort()
+  out.sourcePairs = Object.fromEntries([...sourcePairs.entries()].map(([src, ls]) => [src, [...ls].sort()]))
   return out
 }
 
@@ -280,6 +298,10 @@ export interface ReceiptsReading {
   conflicts: string[]
   /** Ключи квитанций, полученных после закрытия среза: срез ими не переписывается. */
   late: string[]
+  /** Строки квитанций по источникам — «до объединения» по каждому пути отдельно. */
+  labelsBySource: Record<string, string[]>
+  /** Кратности квитанций по источникам: отдано, принято, отброшено. */
+  countsBySource: Record<string, { submitted: number; accepted: number; dropped: number }>
   /**
    * Действующие времена принятых квитанций — по одной записи на ключ, ровно как их решил счёт:
    * идентичный повтор берёт ПЕРВЫЙ приём (min), опоздавшая и противоречивая сюда не входят. Читатель
@@ -332,10 +354,13 @@ export function readReceipts(
     cutId: cut.cutId, receipts: receipts.length, keys: [], sources: [], authors: [], authorMultiEntry: [],
     labels: [], labelsByAuthor: {}, rowsSubmitted: 0, rowsAccepted: 0, rowsDropped: 0, dropReasons: {}, emptyConfirmed: [],
     confirmedSources: [], duplicatesIdentical: 0, conflicts: [], late: [], effective: [], findings: [],
+    labelsBySource: {}, countsBySource: {},
   }
   const effective: ReceiptsReading['effective'] = []
   const labels = new Set<string>()
   const labelsByAuthor = new Map<string, Set<string>>()
+  const labelsBySource = new Map<string, Set<string>>()
+  const countsBySource = new Map<string, { submitted: number; accepted: number; dropped: number }>()
   const sources = new Set<string>()
   const authors = new Set<string>()
   const confirmedSources = new Set<string>()
@@ -366,6 +391,11 @@ export function readReceipts(
     out.rowsSubmitted += Number.isFinite(r.submitted) ? r.submitted : 0
     out.rowsAccepted += Number.isFinite(r.accepted) ? r.accepted : 0
     out.rowsDropped += Number.isFinite(r.dropped) ? r.dropped : 0
+    const cs = countsBySource.get(sourceId) ?? { submitted: 0, accepted: 0, dropped: 0 }
+    cs.submitted += Number.isFinite(r.submitted) ? r.submitted : 0
+    cs.accepted += Number.isFinite(r.accepted) ? r.accepted : 0
+    cs.dropped += Number.isFinite(r.dropped) ? r.dropped : 0
+    countsBySource.set(sourceId, cs)
     for (const reason of r.dropReasons) out.dropReasons[reason] = (out.dropReasons[reason] ?? 0) + 1
 
     // Времена — целые миллисекунды Unix; измерение раньше публикации, публикация раньше приёма.
@@ -411,6 +441,9 @@ export function readReceipts(
         const lba = labelsByAuthor.get(author) ?? new Set<string>()
         lba.add(label)
         labelsByAuthor.set(author, lba)
+        const lbs = labelsBySource.get(sourceId) ?? new Set<string>()
+        lbs.add(label)
+        labelsBySource.set(sourceId, lbs)
       }
     }
   }
@@ -421,6 +454,8 @@ export function readReceipts(
   out.authorMultiEntry = [...sourcesByAuthor.entries()].filter(([, s]) => s.size > 1).map(([a]) => a).sort()
   out.labels = [...labels].sort()
   out.labelsByAuthor = Object.fromEntries([...labelsByAuthor.entries()].map(([a, s]) => [a, [...s].sort()]))
+  out.labelsBySource = Object.fromEntries([...labelsBySource.entries()].map(([src, s]) => [src, [...s].sort()]))
+  out.countsBySource = Object.fromEntries([...countsBySource.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
   out.confirmedSources = [...confirmedSources].sort()
   out.conflicts = out.conflicts.sort()
   out.late = lateKeys.sort()
@@ -551,6 +586,8 @@ export interface RegistryReading {
   rowsWithoutDecision: number
   /** Строки без пути: сверять их по пути нечем — пропуск происхождения, а не «просто нет поля». */
   rowsWithoutSource: number
+  /** Строки объединённого снимка по источникам — «после объединения» по каждому пути отдельно. */
+  labelsBySource: Record<string, string[]>
 }
 
 export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): RegistryReading {
@@ -563,6 +600,7 @@ export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): R
   const labelOwner = new Map<string, string>()
   const labelWarm = new Map<string, string>()
   const conflicts = new Set<string>()
+  const labelsBySource = new Map<string, Set<string>>()
   let rowsWithoutOwner = 0
   let rowsWithoutDecision = 0
   let rowsWithoutSource = 0
@@ -572,7 +610,12 @@ export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): R
     authors.add(r.author)
     cutIds.add(r.cutId)
     const src = r.source?.trim() ?? ''
-    if (src) sources.add(src); else rowsWithoutSource++
+    if (src) {
+      sources.add(src)
+      const lbs = labelsBySource.get(src) ?? new Set<string>()
+      lbs.add(label)
+      labelsBySource.set(src, lbs)
+    } else rowsWithoutSource++
     const copies = Math.max(1, Math.trunc(r.multiplicity ?? 1))
     const key = `${r.author}\n${label}`
     byAuthor.set(key, (byAuthor.get(key) ?? 0) + copies)
@@ -614,6 +657,7 @@ export function readRegistry(rows: RegistryRow[], cut: Cut, labelOf: LabelOf): R
     rowsWithoutOwner,
     rowsWithoutDecision,
     rowsWithoutSource,
+    labelsBySource: Object.fromEntries([...labelsBySource.entries()].map(([src, ls]) => [src, [...ls].sort()])),
   }
 }
 
@@ -638,6 +682,8 @@ export interface StandDiff {
   receiptConflicts: string[]
   /** Метки, где объединённые строки расходятся с принятыми квитанциями. */
   mergeMismatch: string[]
+  /** Метки, где путь до объединения и путь после объединения не совпадают (подмена источника). */
+  sourceMismatch: string[]
   /** Конфликт владельца или флага в объединённых строках. */
   mergedConflicts: string[]
   authorIntersections: string[]
@@ -659,6 +705,11 @@ export interface StandInput {
   events: EntryEvent[]
   /** Состояние линий, из которого отправитель строит отчёт на границе t1. */
   lines: HeldLine[]
+  /**
+   * Путь КАЖДОЙ строки отчёта — по свидетельству самого отчёта (ключ `sessionId:lineage`). Без записи
+   * строку нельзя отнести к входу: разности по входам по ней неизвестны, приёмка блокируется.
+   */
+  reportSources?: Record<string, string>
   heldSessions: ReadonlySet<string>
   cacheTtlSec: number
   /** Квитанции приёмника до объединения: по одной на отчёт, включая пустой. */
@@ -686,6 +737,59 @@ export interface StandInput {
   frontJournalAttempts?: string[]
   /** Момент закрытия среза: опоздавшие квитанции закрытый срез не переписывают. */
   cutClosedAt?: number
+}
+
+export interface SourceAggregate {
+  source: string
+  /** Независимый счёт на входе: пары этого пути. */
+  aPairs: number
+  /** Строки отчёта (B), привязанные к этому пути по свидетельству входа; null — привязка недоказуема. */
+  bRows: number | null
+  /** Строки квитанций до объединения по этому пути. */
+  cRows: number
+  submitted: number
+  accepted: number
+  dropped: number
+  /** Строки фактического чтения после объединения по этому пути; null — чтения нет либо путь строки не доказан. */
+  mergedRows: number | null
+  /** Пары, где путь до и после объединения не совпал; null — сравнивать нечем. */
+  mismatch: number | null
+  /** Четыре разности по этому пути; null — соответствующий край недоказуем. */
+  aMinusB: number | null
+  bMinusC: number | null
+  aMinusC: number
+  cMinusA: number
+}
+
+/** Агрегаты сверки: только кратности, без метк и номеров — то, что можно выводить наружу. */
+export interface StandAggregates {
+  cutId: string
+  aPairs: number
+  bRows: number
+  cRows: number
+  /** null — фактического чтения не было; ноль допустим только после подтверждённого чтения. */
+  mergedRows: number | null
+  /** Проба привязки строк к путям после объединения: per-row — доказана, unknown — нет. */
+  mergedBinding: 'per-row' | 'unknown'
+  /** Строки отчёта, которым путь на входе не сопоставлен: разбивка по путям недоказуема. */
+  bUnattributed: number
+  /** Разность общих наборов C и чтения; null без чтения. */
+  mismatch: number | null
+  expectedPairs: number
+  lostBeforeReport: number
+  lostInDelivery: number
+  lostEndToEnd: number
+  beyondA: number
+  receiptDuplicates: number
+  lateReceipts: number
+  emptyConfirmations: number
+  perSource: SourceAggregate[]
+  /** Кратности на входе по путям: только числа. */
+  aPathPairs: Record<string, number>
+  coveredPercent: number | null
+  verdict: StandVerdict
+  acceptance: 'pass' | 'blocked'
+  blockers: string[]
 }
 
 export interface StandReport {
@@ -716,7 +820,12 @@ export interface StandReport {
   verdict: StandVerdict
   acceptance: 'pass' | 'blocked'
   blockers: string[]
+  /** То же самое числами — то, что выводится наружу. */
+  aggregates: StandAggregates
 }
+
+/** Агрегаты сверки: берутся из отчёта и содержат только кратности. */
+export const aggregateStand = (s: StandReport): StandAggregates => s.aggregates
 
 /** Процент только при известном ненулевом знаменателе. */
 export function coveredPercent(expected: string[], present: ReadonlySet<string>): number | null {
@@ -751,6 +860,52 @@ export function runStand(input: StandInput): StandReport {
     cutClosedAt: input.cutClosedAt,
   })
   const merged = input.mergedRows === undefined ? undefined : readRegistry(input.mergedRows, cut, labelOf)
+  const agreedSources = new Set(input.expectedSources.map((x) => x.trim()))
+  const mergedBySource = merged?.labelsBySource ?? {}
+  // Путь строки отчёта подтверждается САМИМ отчётом (reportSources), а не тем, с чем его сравниваем.
+  const bSet = new Set(b.labels)
+  const bSources = new Map<string, string>()
+  for (const row of b.rows) {
+    const src = input.reportSources?.[`${row.sessionId}:${row.lineage}`]?.trim()
+    if (src) bSources.set(labelOf(row.sessionId, row.lineage), src)
+  }
+  const sourceNames = [...new Set([
+    ...Object.keys(a.sourcePairs), ...Object.keys(c.labelsBySource), ...Object.keys(c.countsBySource), ...Object.keys(mergedBySource),
+    // Путь, объявленный ТОЛЬКО отчётом (B), тоже обязан быть согласованным: иначе это неизвестный путь.
+    ...new Set([...bSources.values()]),
+  ])]
+  const unexpectedSources = sourceNames.filter((src) => !agreedSources.has(src))
+  // Путь строки отчёта подтверждается САМИМ отчётом (reportSources), а не тем, с чем его сравниваем:
+  // иначе одна пара с A=x и C=y засчитывалась бы в B дважды (замечание 2e817886).
+  const bBySource = (src: string): string[] => [...bSet].filter((l) => bSources.get(l) === src)
+  const bUnattributed = [...bSet].filter((l) => !bSources.has(l)).length
+  const bAttributable = bUnattributed === 0
+  const mergedBinding: StandAggregates['mergedBinding'] = merged !== undefined && merged.rowsWithoutSource === 0 ? 'per-row' : 'unknown'
+  // Подмена пути: одна и та же пара у входа и в квитанциях (или в квитанциях и в чтении) под РАЗНЫМИ путями.
+  // Равенство ОБЩИХ сумм это скрывает; чистая потеря (пары нет ни под каким путём) подменой не считается.
+  const srcSets = (bySrc: Record<string, string[]>) => {
+    const m = new Map<string, Set<string>>()
+    for (const [src, ls] of Object.entries(bySrc)) for (const l of ls) {
+      const set = m.get(l) ?? new Set<string>()
+      set.add(src)
+      m.set(l, set)
+    }
+    return m
+  }
+  const aSrc = srcSets(a.sourcePairs), cSrc = srcSets(c.labelsBySource), mSrc = srcSets(mergedBySource)
+  // Путь отчёта — отдельный набор: B сравнивается и с входом, и с квитанциями, и не растворяется в них.
+  const bSrc = new Map<string, Set<string>>([...bSources].map(([l, src]) => [l, new Set([src])]))
+  const sameSources = (x: Set<string>, y: Set<string>) => x.size === y.size && [...x].every((v) => y.has(v))
+  const sourceMismatch = [...new Set([...cSrc.keys(), ...bSrc.keys()])].filter((l) => {
+    const a = aSrc.get(l), b = bSrc.get(l), c = cSrc.get(l), m = mSrc.get(l)
+    const differs = (x?: Set<string>, y?: Set<string>) => !!x && !!y && !sameSources(x, y)
+    // B против входа и против квитанций: перестановка ТОЛЬКО отчёта тоже обязана блокировать.
+    const aVsB = differs(a, b)
+    const bVsC = differs(b, c)
+    const aVsC = differs(a, c)
+    const cVsM = differs(c, m) && merged !== undefined && mergedBinding === 'per-row'
+    return aVsB || bVsC || aVsC || cVsM
+  }).sort()
 
   // Замена снимка: по одному полному снимку на удостоверенного автора; авторы не мешают друг другу.
   const mirrorBefore: MirrorState = input.mirror ?? []
@@ -777,7 +932,6 @@ export function runStand(input: StandInput): StandReport {
   ).filter((l) => !ended.has(l)).sort()
 
   const expectedSet = new Set(expected)
-  const bSet = new Set(b.labels)
   const cSet = new Set(c.labels)
   const technical = new Set(a.technicalOnly)
   // Сверка ПО АВТОРУ и по фактическому чтению зеркала: что квитанции обещали против того, что зеркало хранит.
@@ -799,6 +953,7 @@ export function runStand(input: StandInput): StandReport {
     authorMultiEntry: c.authorMultiEntry,
     receiptConflicts: c.conflicts,
     mergeMismatch,
+    sourceMismatch,
     mergedConflicts: merged?.conflicts ?? [],
     authorIntersections: merged?.authorIntersections ?? [],
   }
@@ -829,6 +984,8 @@ export function runStand(input: StandInput): StandReport {
   // Пропуск происхождения: линию не сверять по пути — §1 прямо называет это неизвестностью, а не нулём.
   if (a.missingSource > 0) addReason('provenance-gap')
   if (merged !== undefined && merged.cutIds.some((id) => id !== cut.cutId)) addReason('cut-mismatch')
+  // Неизвестный путь: источник не назван до среза — сверять его не с чем.
+  if (unexpectedSources.length) addReason('source-unexpected')
   const known = unknownReasons.length === 0
 
   let verdict: StandVerdict
@@ -850,6 +1007,10 @@ export function runStand(input: StandInput): StandReport {
   if (scope === 'observed-traffic') blockers.push('no-initial-remainder')
   if (diff.technicalOnlyInReport.length) blockers.push('technical-substitution')
   if (diff.pathMixed.length) blockers.push('path-mixed')
+  if (merged === undefined) blockers.push('read-unconfirmed')
+  if (merged !== undefined && mergedBinding !== 'per-row') blockers.push('source-binding-unknown')
+  if (!bAttributable) blockers.push('b-unattributed')
+  if (sourceMismatch.length) blockers.push('source-mismatch')
   if (input.mirror === undefined) blockers.push('mirror-absent')
   else {
     if (diff.mergeMismatch.length) blockers.push('merge-mismatch')
@@ -862,6 +1023,61 @@ export function runStand(input: StandInput): StandReport {
     if (merged.rowsWithoutSource > 0) blockers.push('merge-provenance-gap')
     if (diff.mergedConflicts.length) blockers.push('owner-or-flag-conflict')
     if (diff.authorIntersections.length) blockers.push('author-intersection')
+  }
+
+  const perSourceNames = [...new Set([
+    ...c.confirmedSources, ...Object.keys(c.labelsBySource), ...Object.keys(c.countsBySource),
+    ...Object.keys(mergedBySource), ...Object.keys(a.sourcePairs),
+  ])].sort()
+  const perSource: SourceAggregate[] = perSourceNames.map((source) => {
+    const counts = c.countsBySource[source] ?? { submitted: 0, accepted: 0, dropped: 0 }
+    const as = new Set(a.sourcePairs[source] ?? [])
+    const bs = new Set(bBySource(source))
+    const cs = new Set(c.labelsBySource[source] ?? [])
+    const after = new Set(mergedBySource[source] ?? [])
+    const binding = mergedBinding === 'per-row'
+    return {
+      source,
+      aPairs: as.size,
+      bRows: bAttributable ? bs.size : null,
+      cRows: cs.size,
+      submitted: counts.submitted,
+      accepted: counts.accepted,
+      dropped: counts.dropped,
+      mergedRows: binding && merged !== undefined ? after.size : null,
+      mismatch: binding && merged !== undefined ? [...cs].filter((l) => !after.has(l)).length + [...after].filter((l) => !cs.has(l)).length : null,
+      aMinusB: bAttributable ? [...as].filter((l) => !bs.has(l)).length : null,
+      bMinusC: bAttributable ? [...bs].filter((l) => !cs.has(l)).length : null,
+      aMinusC: [...as].filter((l) => !cs.has(l)).length,
+      cMinusA: [...cs].filter((l) => !as.has(l)).length,
+    }
+  })
+  // Неизвестная полнота не сопровождается числом: число здесь читалось бы как «покрыто столько-то».
+  const covered = known ? coveredPercent(expected, cSet) : null
+  const acceptance: StandReport['acceptance'] = blockers.length ? 'blocked' : 'pass'
+  const aggregates: StandAggregates = {
+    cutId: cut.cutId,
+    aPairs: a.served.length,
+    bRows: b.rowCount,
+    cRows: c.labels.length,
+    mergedRows: merged === undefined ? null : merged.rows,
+    mergedBinding,
+    bUnattributed,
+    mismatch: merged === undefined || mergedBinding !== 'per-row' ? null : diff.mergeMismatch.length,
+    expectedPairs: expected.length,
+    lostBeforeReport: diff.aMinusB.length,
+    lostInDelivery: diff.bMinusC.length,
+    lostEndToEnd: diff.aMinusC.length,
+    beyondA: diff.cBeyondA.length,
+    receiptDuplicates: c.duplicatesIdentical,
+    lateReceipts: c.late.length,
+    emptyConfirmations: c.emptyConfirmed.length,
+    perSource,
+    aPathPairs: Object.fromEntries([...Object.keys(a.sourcePairs)].sort().map((src) => [src, (a.sourcePairs[src] ?? []).length])),
+    coveredPercent: covered,
+    verdict,
+    acceptance,
+    blockers: [...blockers],
   }
 
   return {
@@ -878,10 +1094,10 @@ export function runStand(input: StandInput): StandReport {
     merged,
     expected,
     diff,
-    // Неизвестная полнота не сопровождается числом: число здесь читалось бы как «покрыто столько-то».
-    coveredPercent: known ? coveredPercent(expected, cSet) : null,
+    coveredPercent: covered,
     verdict,
-    acceptance: blockers.length ? 'blocked' : 'pass',
+    acceptance,
     blockers,
+    aggregates,
   }
 }

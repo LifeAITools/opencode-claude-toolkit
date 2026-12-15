@@ -45,6 +45,11 @@ test('routing prefers longer whole messages despite a different role, survives r
 test('DSH scopes keep common and project boundaries separate from changing task details',()=>{
   const reminder=(project:string,tail:string)=>message('<system-reminder>\nЗнания организации. Правила обязательны. При пересечении соблюдай более строгое.\n## Общие правила для всех проектов\n- **org:a:x** rule\n## Правила текущего проекта\n- **project:'+project+':y** other\n\n## Контекст сессии\n'+tail+'\n</system-reminder>')
   const first=splitOrganisation([reminder('one','A')])
+  const only=JSON.parse(JSON.stringify(reminder('one','Scope')).replace('## Правила текущего проекта\\n- **project:one:y** other\\n',''))
+  const pair=splitOrganisation([only])
+  expect(pair).toHaveLength(2)
+  expect(pair[0]).toEqual(first[0])
+  expect(JSON.stringify(pair[1])).toContain('Scope')
   const same=splitOrganisation([reminder('one','B')])
   const other=splitOrganisation([reminder('two','C')])
   expect(first).toHaveLength(3)

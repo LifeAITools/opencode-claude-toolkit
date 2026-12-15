@@ -26,12 +26,18 @@ export function splitOrganisation(input: unknown[]): unknown[] {
   const scoped = text.startsWith(open + 'Знания организации. Правила обязательны. При пересечении соблюдай более строгое.\n## Общие правила для всех проектов\n')
   const at = text.indexOf(scoped ? project : '\n- **project:')
   const org = text.indexOf('\n- **org:')
-  if (org < 0 || at <= org) return input
+  if (org < 0 || (at <= org && !(scoped && at === -1))) return input
   // Only message boundaries qualify for implicit reuse. Preserve both user
   // roles, every rule and its order. Never elevate injected text to developer.
   const part = (value:string) => ({...first,content:[{...block,text:value}]})
   if (scoped) {
     const end = text.indexOf(context)
+    // RulePacker omits the project section for general-membership. Preserve
+    // the Scope warning in the next message and never invent a project rule.
+    if (at === -1) {
+      if (end <= org || end !== text.lastIndexOf(context) || text.includes('\n- **project:')) return input
+      return [part(text.slice(0,end) + close),part(open + text.slice(end+2)),...input.slice(1)]
+    }
     if (at !== text.lastIndexOf(project) || end <= at || end !== text.lastIndexOf(context) ||
         !text.startsWith('- **project:',at+project.length)) return input
     return [part(text.slice(0,at) + close),part(open + text.slice(at+1,end) + close),

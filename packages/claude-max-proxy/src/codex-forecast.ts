@@ -5,19 +5,24 @@ import type { BucketAudit } from './codex-cache-header'
 import { COLD_IDLE_MS } from './codex-cold-guard'
 import { splitBucket } from './codex-dsh-layout'
 export type Sample = { at:number; group:string; read:number }
+// Same bucket (which includes account, model, tools and effort), same bytes.
+// Only actual counters in this exact group can justify a soft RPM exception.
+export function prefixGroup(name:string,input:unknown[],messageBytes:number){
+  return createHash('sha256').update(name).update('\0').update(Buffer.from(JSON.stringify(input)).subarray(0,messageBytes)).digest('hex')
+}
 export function forecastBirth(name:string, placement:BucketAudit|undefined, input:unknown[], bytes:number, total:number, samples:Sample[]) {
   if (!placement || !splitBucket(name)) return
   const p=placement, winner=p.winner
   const ageMs=winner ? p.at-winner.at : null
   const messageBytes=winner ? p.neighbour?.inputPrefixBytes ?? 0 : 0
   const reason=winner?'match':p.candidates.some(c=>c.excluded && (p.loads[c.bucket]??0)>=p.cap)?'limit':'none'
-  const base={reason, reserved:!!p.reserved, load:p.loads[p.selected]??0,cap:p.cap,candidates:p.candidates.length,
+  const base={reason, ...(p.warmOverflow && {warmOverflow:true}), reserved:!!p.reserved, load:p.loads[p.selected]??0,cap:p.cap,candidates:p.candidates.length,
     ageMs,remainingMs:ageMs===null?null:Math.max(0,COLD_IDLE_MS-ageMs),messageBytes}
   if (!messageBytes || messageBytes>bytes || ageMs===null || ageMs<0 || ageMs>=COLD_IDLE_MS)
     return {...base,read:null,group:null}
   // compareBytes measures the serialized array through the final full user
   // item. A shared JSON fragment, tool bytes or instruction tail adds no credit.
-  const group=createHash('sha256').update(name).update('\0').update(Buffer.from(JSON.stringify(input)).subarray(0,messageBytes)).digest('hex')
+  const group=prefixGroup(name,input,messageBytes)
   const reads=samples.filter(s=>s.group===group && s.at<=p.at && p.at-s.at<COLD_IDLE_MS && Number.isSafeInteger(s.read) && s.read>=0)
     .map(s=>s.read).sort((a,b)=>a-b)
   const n=reads.length

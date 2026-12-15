@@ -88,6 +88,7 @@ type Recent = { accountHash?: string; snapshot?: ByteRef; trunk?: string; at: nu
 
 // One sample per completed session. Only hashes and lengths leave the selector.
 export type BucketAudit = {
+  warmOverflow?: boolean
   winner?: {id:string; at:number; sha256:string}; reserved?:boolean
   at: number; cap: number; loads: number[]; selected: number
   neighbour?: {comparedInputBytes?:number} & Partial<Pick<ByteMatch,'toolPrefixBytes' | 'sameTools'>> & Pick<ByteMatch, 'instructionPrefixBytes' | 'inputPrefixBytes' | 'wirePrefixBytes' | 'sameInstructions'>
@@ -148,7 +149,7 @@ export class SharedNameLoad {
     if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value!)
   }
 
-  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string, approved?: number): number {
+  pickBucket(namePrefix: string, buckets: number, cap: number, instructions = '', lineage?: Lineage, audit?: (view: BucketAudit) => void, compare?: (ref: ByteRef, name: string) => ByteMatch | undefined, accountHash?: string, approved?: number, groupOf?: (key:string,bytes:number)=>string): number {
     const n = Number.isFinite(buckets) ? Math.max(1, Math.min(64, Math.floor(buckets))) : 1
     const loads = Array.from({ length: n }, (_, i) => this.perMinute(namePrefix + ':' + i))
     const min = Math.min(...loads)
@@ -160,6 +161,7 @@ export class SharedNameLoad {
     const now = this.now()
     let best = reserved ?? loads.findIndex(load => load < cap || (min >= cap && load === min))
     const candidates: BucketAudit['candidates'] = []
+    let warmOverflow=false
     let winner: BucketAudit['winner']
     let neighbour: BucketAudit['neighbour']
     let longestTools = -1
@@ -168,8 +170,8 @@ export class SharedNameLoad {
       if (now < r.at || now - r.at >= RECENT_MS || (accountHash && r.accountHash !== accountHash)) continue
       const i = Number(r.name.split(':').pop())
       if (r.name !== namePrefix + ':' + i || loads[i] === undefined) continue
-      const excluded = reserved !== undefined ? i !== reserved : loads[i]! >= cap && loads[i] !== min
-      if (excluded && !audit) continue
+      let excluded = reserved !== undefined ? i !== reserved : loads[i]! >= cap && loads[i] !== min
+      if (excluded && !audit && !groupOf) continue
       const match = r.snapshot && compare?.(r.snapshot,r.name)
       const common = commonBucket(r.name)
       // No credit from metadata alone across toolsets. Require a verified
@@ -195,12 +197,25 @@ export class SharedNameLoad {
         match?.sameTools && match.sameInstructions ? match.inputPrefixBytes : undefined
       // The instructions tail is outside the cacheable input on Astra/Sol.
       if (split) length = 0
+      // If every compatible warm route is above the local target, moving
+      // to an empty key destroys a measured cross-session hit (Homer).
+      // Prefer any below-target full match. Otherwise the latest measured
+      // first turn for exactly these bytes must have hit. A miss revokes the
+      // exception. Never override an armed card or the full cold budget.
+      let overflow=false
+      if (excluded && reserved===undefined && split && inputPrefixBytes && groupOf) {
+        const group=groupOf(r.name,inputPrefixBytes)
+        const last=this.samples.findLast(s=>s.group===group && now>=s.at && now-s.at<RECENT_MS)
+        if (last && last.read>0) {overflow=true;excluded=false}
+      }
       if (audit) candidates.push({ ...(excluded && {excluded}), ...(common && {toolPrefixBytes: match?.toolPrefixBytes, sameTools:match?.sameTools}), inputPrefixBytes, wirePrefixBytes: match?.wirePrefixBytes, bucket: i, id, prefixBytes: Math.min(length, head.length),
         exact: (!common || match?.sameTools === true) && head.exact === r.head.exact, affinity, at: r.at })
       if (excluded) continue
       length += inputPrefixBytes ?? 0
-      if (tools > longestTools || (tools === longestTools && (length > longest ||
+      if (overflow && !warmOverflow && longest>0) continue
+      if ((warmOverflow && !overflow && length>0) || tools > longestTools || (tools === longestTools && (length > longest ||
           (length === longest && (affinity > nearest || (affinity === nearest && r.at > latest)))))) {
+        warmOverflow=overflow
         winner = match && r.snapshot ? {id,at:r.at,sha256:r.snapshot.sha256} : undefined
         longestTools = tools
         neighbour = match && {
@@ -216,7 +231,7 @@ export class SharedNameLoad {
         latest = r.at
       }
     }
-    audit?.({ ...(winner && {winner}), ...(reserved!==undefined && {reserved:true}), at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
+    audit?.({ ...(warmOverflow && {warmOverflow:true}), ...(winner && {winner}), ...(reserved!==undefined && {reserved:true}), at: now, loads, cap, selected: Math.max(0, best), candidates, neighbour })
     return Math.max(0, best)
   }
   private trim(a: number[], t: number): number[] {

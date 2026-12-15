@@ -53,3 +53,29 @@ test('diagnostics cross versions and private keys but exclude expired, future, f
   expect(view.traces.map(t=>t.sha256)).toEqual(['legacy','private','gone'])
   expect(JSON.stringify(view.summary)).not.toContain('legacy')
 })
+
+import {prefixGroup} from './codex-forecast'
+test('Homer: proven 74817-byte hit beats empty bucket at 14/10, never overrides approval or a fresh miss',()=>{
+  let t=1000
+  const load=new SharedNameLoad(()=>t)
+  const groupOf=(key:string,bytes:number)=>prefixGroup(key,body.input,bytes)
+  const group=groupOf(name,match.sharedMessageBytes!)
+  load.complete('ldx',name,'',undefined,{file:'ldx',sha256:'sha'},'account')
+  for(let i=0;i<14;i++)load.record(name)
+  let view:BucketAudit|undefined
+  const pick=(approved?:number)=>load.pickBucket(prefix,3,10,'',undefined,v=>view=v,()=>match,'account',approved,groupOf)
+  expect(pick()).toBe(1)
+  load.observe(group,18432)
+  expect(pick()).toBe(0)
+  expect(view?.warmOverflow).toBe(true)
+  expect(pick(1)).toBe(1)
+  load.observe(group,0)
+  expect(pick()).toBe(1)
+  load.observe(group,18432)
+  load.complete('other',prefix+':2','',undefined,{file:'other',sha256:'sha'},'account')
+  expect(pick()).toBe(2)
+  expect(view?.warmOverflow).toBeUndefined()
+  t+=COLD_IDLE_MS
+  expect(pick()).toBe(0)
+  expect(view?.winner).toBeUndefined()
+})

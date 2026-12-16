@@ -19,9 +19,10 @@
  * в списке, считаются новыми; от холодной перезаписи при переходе на Codex их держит отдельный стоп той двери
  * (codex-door.ts: разговор с историей, родившийся в другом месте, отклоняется «Cache guard»).
  */
-import { readFileSync, existsSync, statSync } from 'node:fs'
+import { readFileSync, existsSync, statSync, writeFileSync, renameSync, appendFileSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { emit } from '../event-bus.js'
 import type { ProxyModule, RouteDefinition } from '../module.js'
 import { firstInputGuard } from '../codex-cold-guard.js'
 import { applyPolicy, handoverPolicy } from '../handover-policy.js'
@@ -38,6 +39,8 @@ let CONFIG_PATH = process.env.FAST_POOL_CONFIG ?? join(homedir(), '.claude', 'fa
 let PINS_PATH = process.env.ROLE_POOL_PINS ?? join(CLAUDE_LOCAL, 'role-pool-pins.json')
 /** Прежнее хранилище (ключ = сессия, единственная роль lat-fast) — читается один раз для переноса. */
 const LEGACY_PINS_PATH = process.env.FAST_POOL_PINS ?? join(CLAUDE_LOCAL, 'fast-pool-pins.json')
+/** Журнал правок ролей через /admin/roles: кто, когда, зачем, было → стало. Только дописывается. */
+let ROLES_AUDIT_PATH = process.env.ROLE_POOL_AUDIT ?? join(CLAUDE_LOCAL, 'role-pool-audit.jsonl')
 
 interface FixedModel { provider: string; model: string; effort?: CodexEffort }
 interface Grandfather extends FixedModel { sessions: string[] }
@@ -144,6 +147,84 @@ export function _setPoolPathsForTest(cfgPath: string, pinsPath: string): void {
   pins = new FastPoolPins(pinsPath)
   cfgCache = null
 }
+/** Test seam: где лежит журнал правок ролей. */
+export function _setRolesAuditPathForTest(path: string): void { ROLES_AUDIT_PATH = path }
+
+// ── /admin/roles: удалённый просмотр и правка «роль → модель для НОВЫХ сессий» ─────────────────────────────
+// Слово фаундера 16.12.2026 (TG 109071, 109093): «единая точка истины, удалённо посмотреть и поменять, со всеми практиками
+// безопасности». Файл ролей остаётся ЕДИНСТВЕННЫМ местом, а эта дверь — его единственный удалённый писатель:
+// (1) путь под /admin — сервер пускает только loopback или Bearer ADMIN_TOKEN, без токена удалённо закрыто (server.ts);
+// (2) правится ТОЛЬКО `fixed` одной роли; закрепления, grandfather и срок не трогаются — живые сессии остаются на
+//     своей модели по тому же механизму, что и при ручной правке (рельсы no-live-account-migration, live-vs-abandoned);
+// (3) модель обязана быть в каталоге прокси (combinedCatalog) — опечатка не уводит новые сессии в 400;
+// (4) запись атомарная (tmp + rename), каждое изменение дописывается в журнал с автором и причиной, плюс событие на шине.
+// Новые роли и пул участников (members) этой дверью не создаются — это правка файла по решению владельца прокси.
+
+interface RoleChange { role: string; provider: string; model: string; effort?: CodexEffort; reason: string }
+
+function readRolesFileRaw(): any {
+  try { return existsSync(CONFIG_PATH) ? JSON.parse(readFileSync(CONFIG_PATH, 'utf8')) : null } catch { return null }
+}
+
+function readAudit(limit: number): unknown[] {
+  try {
+    const lines = readFileSync(ROLES_AUDIT_PATH, 'utf8').trim().split('\n').filter(Boolean)
+    return lines.slice(-limit).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+  } catch { return [] }
+}
+
+function rolesView(auditLimit: number): Record<string, unknown> {
+  const cfg = loadConfig()
+  const now = Date.now()
+  const roles: Record<string, unknown> = {}
+  for (const [name, rc] of Object.entries(cfg.roles)) {
+    roles[name] = {
+      forNewSessions: rc.fixed ? { ...rc.fixed } : null,
+      pool: rc.fixed ? undefined : rc.members,
+      livePins: pins.countLive(`${name}:`, now, rc.pinTtlMs),
+      grandfathered: rc.grandfather?.sessions.length ?? 0,
+    }
+  }
+  return { enabled: cfg.enabled, roles, ...(auditLimit > 0 ? { audit: readAudit(auditLimit) } : {}),
+    note: 'Change affects NEW sessions only; live sessions keep their pinned model.' }
+}
+
+function validateChange(body: any): { change?: RoleChange; status?: number; error?: string } {
+  const role = typeof body?.role === 'string' ? body.role.trim() : ''
+  const provider = typeof body?.provider === 'string' ? body.provider.trim() : ''
+  const model = typeof body?.model === 'string' ? body.model.trim() : ''
+  const reason = typeof body?.reason === 'string' ? body.reason.trim() : ''
+  if (!role || !provider || !model) return { status: 400, error: 'role, provider and model are required' }
+  if (!reason) return { status: 400, error: 'reason is required: every change is journalled with why it was made' }
+  if (body.effort !== undefined && !isCodexEffort(body.effort)) return { status: 400, error: `effort must be one of the Codex efforts, got ${JSON.stringify(body.effort)}` }
+  const raw = readRolesFileRaw()
+  if (!raw?.roles || !Object.hasOwn(raw.roles, role)) {
+    return { status: 404, error: `role ${role} is not in the roles file; known: ${Object.keys(raw?.roles ?? {}).join(', ') || 'none'}` }
+  }
+  const known = combinedCatalog(mediatorRoutes()).some(f => f.provider === provider && f.model === model)
+  if (!known) return { status: 400, error: `${provider}/${model} is not in the proxy model catalog; a new model is added via docs/adding-a-model.md first` }
+  return { change: { role, provider, model, ...(body.effort ? { effort: body.effort } : {}), reason } }
+}
+
+function applyChange(c: RoleChange, by: string): { before: unknown; after: unknown } {
+  const raw = readRolesFileRaw()
+  const before = raw.roles[c.role].fixed ?? null
+  const after = { provider: c.provider, model: c.model, ...(c.effort ? { effort: c.effort } : {}) }
+  raw.roles[c.role] = { ...raw.roles[c.role], fixed: after }
+  mkdirSync(dirname(CONFIG_PATH), { recursive: true })
+  const tmp = `${CONFIG_PATH}.tmp-${process.pid}`
+  writeFileSync(tmp, JSON.stringify(raw, null, 1))
+  renameSync(tmp, CONFIG_PATH)
+  cfgCache = null
+  const entry = { at: new Date().toISOString(), role: c.role, by, reason: c.reason, before, after }
+  try {
+    mkdirSync(dirname(ROLES_AUDIT_PATH), { recursive: true })
+    appendFileSync(ROLES_AUDIT_PATH, JSON.stringify(entry) + '\n')
+  } catch { /* журнал не записался — событие на шине ниже остаётся */ }
+  emit({ level: 'info', kind: 'ROLE_MODEL_CHANGED', role: c.role, by, reason: c.reason,
+    before: before ? `${(before as any).provider}/${(before as any).model}` : null, after: `${c.provider}/${c.model}` })
+  return { before, after }
+}
 
 /**
  * Решение роли для сессии (одна функция на ДВЕ двери: `/pool/role` и `/provider-for-model`).
@@ -231,6 +312,26 @@ export function createFastPoolDoorModule(): ProxyModule {
       const bytes = Number(url.searchParams.get('firstInputBytes'))
       const firstGuard = facts.provider === 'codex' ? firstInputGuard(bytes) : undefined
       return Response.json({ ...applyPolicy(facts), firstGuard })
+    },
+  }, {
+    method: 'GET',
+    path: '/admin/roles',
+    handler: async (req) => {
+      const n = Number(new URL(req.url).searchParams.get('audit') ?? 0)
+      return Response.json(rolesView(Number.isSafeInteger(n) && n > 0 ? Math.min(n, 200) : 0), { headers: { 'cache-control': 'no-store' } })
+    },
+  }, {
+    method: 'POST',
+    path: '/admin/roles',
+    handler: async (req) => {
+      let body: unknown = null
+      try { body = await req.json() } catch { /* разбор ниже назовёт, чего нет */ }
+      const v = validateChange(body)
+      if (!v.change) return Response.json({ error: v.error }, { status: v.status ?? 400 })
+      const by = (req.headers.get('x-changed-by') ?? '').trim().slice(0, 120) || 'unknown'
+      const { before, after } = applyChange(v.change, by)
+      return Response.json({ ok: true, role: v.change.role, before, after, by,
+        note: 'NEW sessions of this role get the new model; live pinned sessions keep theirs.' })
     },
   }]
   return { name: 'fast-pool-door', routes, init() { /* без состояния, кроме закреплений на диске */ } }

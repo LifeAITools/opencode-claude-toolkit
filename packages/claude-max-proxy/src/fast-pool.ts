@@ -151,6 +151,13 @@ export class FastPoolPins {
 
   size(): number { return this.pins.size }
 
+  /** Сколько ЖИВЫХ (не истёкших) закреплений начинается с префикса — только чтение, для витрины ролей. */
+  countLive(prefix: string, nowMs: number, ttlMs: number = POOL_PIN_TTL_MS): number {
+    let n = 0
+    for (const [k, p] of this.pins) if (k.startsWith(prefix) && nowMs - p.at < ttlMs) n++
+    return n
+  }
+
   private persist(): void {
     if (!this.path) return
     try {

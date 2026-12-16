@@ -10,7 +10,7 @@ import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { createFastPoolDoorModule, importLegacyPins, parsePoolConfig, parseRoleConfig, pinKey, _setPoolPathsForTest } from '../src/modules/fast-pool-door.js'
+import { createFastPoolDoorModule, importLegacyPins, parsePoolConfig, parseRoleConfig, pinKey, _setPoolPathsForTest, _setRolesAuditPathForTest } from '../src/modules/fast-pool-door.js'
 import { FastPoolPins } from '../src/fast-pool.js'
 
 let dir: string
@@ -128,4 +128,82 @@ test('role effort follows the chosen Codex backend, including retries, never the
   _setPoolPathsForTest(cfg, pins)
   expect((await get(pins, 'role=lat-guru&session=old')).effort).toBeUndefined()
   for (let i=0;i<2;i++) expect((await get(pins, 'role=lat-guru&session=new')).effort).toBe('high')
+})
+
+// ── /admin/roles: удалённый просмотр и правка «роль → модель» (слово фаундера 16.12.2026, TG 109093) ──
+describe('/admin/roles', () => {
+  const route = (method: string) => createFastPoolDoorModule().routes.find(r => r.path === '/admin/roles' && r.method === method)!
+  const call = async (method: string, body?: unknown, query = '') => {
+    const res = await route(method).handler(new Request('http://x/admin/roles' + query, {
+      method, headers: { 'content-type': 'application/json', 'x-changed-by': 'test-agent' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }), {} as any)
+    return { status: res.status, body: await res.json() as any }
+  }
+  const setup = () => {
+    const cfg = cfgFile({ enabled: true, roles: {
+      'lat-standard': { fixed: { provider: 'codex', model: 'gpt-6.3-astra', effort: 'medium' }, grandfather: { provider: 'anthropic', model: 'claude-sonnet-5-5', sessions: ['g1'] }, pinTtlDays: 7 },
+      'lat-fast': { fixed: { provider: 'open-design', model: 'deepseek-v4.1-flash-eco-od' } },
+    } })
+    const pins = join(dir, 'roles-pins.json')
+    _setPoolPathsForTest(cfg, pins)
+    _setRolesAuditPathForTest(join(dir, 'roles-audit.jsonl'))
+    return { cfg, pins }
+  }
+
+  test('GET lists every role with its model for NEW sessions and counts live pins, read-only', async () => {
+    const { cfg, pins } = setup()
+    await get(pins, 'role=lat-standard&session=live1')
+    const before = readFileSync(cfg, 'utf8')
+    const r = await call('GET')
+    expect(r.status).toBe(200)
+    expect(r.body.enabled).toBe(true)
+    expect(r.body.roles['lat-standard']).toMatchObject({ forNewSessions: { provider: 'codex', model: 'gpt-6.3-astra', effort: 'medium' }, livePins: 2, grandfathered: 1 }) // live1 + grandfathered g1, seeded on the first decision
+    expect(r.body.roles['lat-fast'].forNewSessions).toEqual({ provider: 'open-design', model: 'deepseek-v4.1-flash-eco-od' })
+    expect(readFileSync(cfg, 'utf8')).toBe(before)
+  })
+
+  test('POST switches NEW sessions only: a pinned live session keeps its old model', async () => {
+    const { cfg, pins } = setup()
+    expect((await get(pins, 'role=lat-standard&session=live1')).model).toBe('gpt-6.3-astra')
+    const r = await call('POST', { role: 'lat-standard', provider: 'anthropic', model: 'claude-sonnet-5-5', reason: 'codex week out' })
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ ok: true, role: 'lat-standard', before: { provider: 'codex', model: 'gpt-6.3-astra' }, after: { provider: 'anthropic', model: 'claude-sonnet-5-5' } })
+    expect((await get(pins, 'role=lat-standard&session=live1')).model).toBe('gpt-6.3-astra')
+    expect((await get(pins, 'role=lat-standard&session=brand-new')).model).toBe('claude-sonnet-5-5')
+    const saved = JSON.parse(readFileSync(cfg, 'utf8'))
+    // the rest of the role (grandfather, ttl) and other roles are untouched
+    expect(saved.roles['lat-standard'].grandfather.sessions).toEqual(['g1'])
+    expect(saved.roles['lat-standard'].pinTtlDays).toBe(7)
+    expect(saved.roles['lat-standard'].fixed).toEqual({ provider: 'anthropic', model: 'claude-sonnet-5-5' })
+    expect(saved.roles['lat-fast'].fixed.model).toBe('deepseek-v4.1-flash-eco-od')
+  })
+
+  test('every change is journalled with who, why, before and after', async () => {
+    setup()
+    await call('POST', { role: 'lat-fast', provider: 'anthropic', model: 'claude-haiku-5-5', reason: 'od out' })
+    const lines = readFileSync(join(dir, 'roles-audit.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatchObject({ role: 'lat-fast', by: 'test-agent', reason: 'od out', before: { model: 'deepseek-v4.1-flash-eco-od' }, after: { model: 'claude-haiku-5-5' } })
+    expect(typeof lines[0].at).toBe('string')
+  })
+
+  test('refuses a model the proxy does not know, an unknown role, a missing reason and a bad effort — file untouched', async () => {
+    const { cfg } = setup()
+    const before = readFileSync(cfg, 'utf8')
+    expect((await call('POST', { role: 'lat-standard', provider: 'anthropic', model: 'claude-nonexistent-9', reason: 'x' })).status).toBe(400)
+    expect((await call('POST', { role: 'lat-nobody', provider: 'anthropic', model: 'claude-sonnet-5-5', reason: 'x' })).status).toBe(404)
+    expect((await call('POST', { role: 'lat-standard', provider: 'anthropic', model: 'claude-sonnet-5-5' })).status).toBe(400)
+    expect((await call('POST', { role: 'lat-standard', provider: 'codex', model: 'gpt-6.3-astra', effort: 'turbo', reason: 'x' })).status).toBe(400)
+    expect(readFileSync(cfg, 'utf8')).toBe(before)
+  })
+
+  test('GET ?audit=N returns the latest changes', async () => {
+    setup()
+    await call('POST', { role: 'lat-fast', provider: 'anthropic', model: 'claude-haiku-5-5', reason: 'a' })
+    await call('POST', { role: 'lat-fast', provider: 'open-design', model: 'deepseek-v4.1-flash-eco-od', reason: 'b' })
+    const r = await call('GET', undefined, '?audit=1')
+    expect(r.body.audit).toHaveLength(1)
+    expect(r.body.audit[0].reason).toBe('b')
+  })
 })

@@ -711,8 +711,17 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       errMessage = parsed.error?.message ?? parsed.message ?? errMessage
     } catch { /* keep the generic line */ }
     emit({ level: 'error', kind: EVENT.CODEX_ERROR, sessionId, model: body.model, status: upstream.status, msg: errMessage.slice(0, 200) })
-    const resp = sparkErrorResponse(upstream.status, errMessage, upstream.status === 429 ? 'rate_limit_error' : 'api_error')
     const retryAfter = upstream.headers.get('retry-after')
+    // 🔴 При исчерпанной квоте агенту уходит не голое «лимит исчерпан», а что делать дальше (слово фаундера 16.12.2026):
+    // он не видит, какой поставщик за ролью, и повтор того же вызова бессмыслен. Замену НЕ называем — выбор за агентом.
+    // Событие CODEX_ERROR несёт исходный текст; подсказка идёт только клиенту и только на настоящую квоту (не на скачок частоты).
+    const quotaExhausted = upstream.status === 429 && /usage.?limit|quota/i.test(errMessage)
+    const clientMessage = quotaExhausted
+      ? `${errMessage}. The provider behind this model is out of quota${retryAfter && Number(retryAfter) > 0 ? ` (it may return in about ${Math.ceil(Number(retryAfter) / 60)} min)` : ''}; `
+        + 'repeating the same call will not help. Do not give up on the task: check which other agent roles or models '
+        + 'are available to you right now and delegate to one of them, or do the task yourself.'
+      : errMessage
+    const resp = sparkErrorResponse(upstream.status, clientMessage, upstream.status === 429 ? 'rate_limit_error' : 'api_error')
     if (retryAfter) resp.headers.set('retry-after', retryAfter)
     return resp
   }

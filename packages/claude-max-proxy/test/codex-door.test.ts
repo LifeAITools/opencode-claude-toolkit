@@ -472,6 +472,23 @@ describe('codex door: failures stay inside the door', () => {
     expect(events.find(e => e.kind === 'CODEX_ERROR')).toMatchObject({ status: 429, msg: 'usage_limit_reached' })
     expect(events.some(e => e.kind === 'CODEX_COMPLETE')).toBe(false)
   })
+  test('upstream 429 on an exhausted quota → the client gets a hint to pick another role or do it itself; the event keeps the original text', async () => {
+    const { d, events } = deps({ upstream: new Response(JSON.stringify({ error: { message: 'The usage limit has been reached' } }), { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '1800' } }) })
+    const res = await serveCodexRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'x' }] }, { sessionId: 's' }, d)
+    expect(res.status).toBe(429)
+    const msg = (await res.json() as any).error.message as string
+    expect(msg).toContain('The usage limit has been reached')
+    expect(msg).toContain('out of quota')
+    expect(msg).toContain('about 30 min')
+    expect(msg).toContain('do the task yourself')
+    expect(msg).not.toMatch(/sonnet|opus|lat-|gpt|gemini|deepseek/i)
+    expect(events.find(e => e.kind === 'CODEX_ERROR')).toMatchObject({ status: 429, msg: 'The usage limit has been reached' })
+  })
+  test('upstream 429 without quota words (rate spike) → text unchanged, no hint', async () => {
+    const { d } = deps({ upstream: new Response(JSON.stringify({ error: { message: 'Too many requests, slow down' } }), { status: 429, headers: { 'content-type': 'application/json' } }) })
+    const res = await serveCodexRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'x' }] }, { sessionId: 's' }, d)
+    expect(((await res.json()) as any).error.message).toBe('Too many requests, slow down')
+  })
   test('concurrency cap → 429 instead of a pile-up', async () => {
     const { d, seen } = deps()
     const slow = () => new Response(new ReadableStream({ async start(c) { await new Promise(r => setTimeout(r, 40)); c.enqueue(new TextEncoder().encode(sse('medium'))); c.close() } }), { status: 200, headers: RATE_HEADERS })

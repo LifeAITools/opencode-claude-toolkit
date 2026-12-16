@@ -1,0 +1,13 @@
+cwd: /tmp/agy-guru-probe-xp2rakp6 | модель: gemini-pro-orchestrator-neon
+agentCapabilities: {"loadSession": true, "load_session": true, "promptCapabilities": {"image": true, "audio": true, "embeddedContext": true}, "sessionCapabilities": {"resume": {}, "close": {}, "load": {}, "list": {}, "additionalDirectories": {}, "fork": {}}, "session_capabilities": {"resume": {}, "close": {}, "load": {}, "list": {}, "additionalDirectories": {}, "fork": {}}, "mcpCapabilities": {"http": true}, "mcp_capabilities": {"http": true}, "auth": {"logout": {}}, "_meta": {"antigravity": {"tier": true, "systemPrompt": {"append": true}, "autoReview": true, "turnUsage": true}}}
+session/new: sid 9149d28f-39fb-4a07-a4a1-19a64ef2e6c4 | модель по умолчанию: gemini-4-neon-high | наша в списке: True | режимы: ['default', 'accept-edits', 'auto', 'plan']
+session/set_model: ok
+session/set_mode: ok
+процесс A, вопрос 1: ответ='OK' stop=end_turn usage={"inputTokens": 14205, "outputTokens": 497, "cachedReadTokens": 0, "cachedWriteTokens": 0, "thoughtTokens": 495, "totalTokens": 14702} err=None обновления={'current_mode_update': 1, 'config_option_update': 1, 'available_commands_update': 2, 'usage_update': 2, 'session_info_update': 1, 'agent_thought_chunk': 1, 'agent_message_chunk': 1}
+процесс A, вопрос 2: ответ='HERON' stop=end_turn usage={"inputTokens": 2307, "outputTokens": 61, "cachedReadTokens": 13267, "cachedWriteTokens": 0, "thoughtTokens": 58, "totalTokens": 15635} err=None обновления={'agent_message_chunk': 1, 'usage_update': 1}
+session/resume: ok
+  модель после возврата: gemini-4-neon-high
+session/set_model: ok
+session/set_mode: ok
+процесс B (новый), вопрос 3: ответ='HERON' stop=end_turn usage={"inputTokens": 3114, "outputTokens": 36, "cachedReadTokens": 13525, "cachedWriteTokens": 0, "thoughtTokens": 33, "totalTokens": 16675} err=None обновления={'current_mode_update': 1, 'config_option_update': 2, 'available_commands_update': 2, 'session_info_update': 1, 'usage_update': 2, 'agent_message_chunk': 1}
+файлы в cwd после пробы: []

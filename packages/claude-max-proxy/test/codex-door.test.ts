@@ -562,3 +562,38 @@ test('common-v2 birth aligns header and key across two roles and keeps both afte
   expect(seen[0].body.tools).toHaveLength(2)
   expect(seen[1].body.tools).toHaveLength(1)
 })
+
+test('DSH v4 birth and replay preserve the instruction boundary and distinguish real writes',async()=>{
+  const {createHash}=await import('node:crypto')
+  const {readdirSync}=await import('node:fs')
+  const {readCodexUsage}=await import('../src/codex-usage-ledger')
+  const id='sdk-v4'
+  const hash=createHash('sha256').update(id).digest('hex').slice(0,32)
+  writeFileSync(join(dir,hash+'.json'),JSON.stringify({parent:null,trunk:hash,order:{prefixLayout:'common-v2'}}))
+  const usageLedgerDir=join(dir,'usage')
+  let first=true
+  const {d,seen}=deps({lineageDir:dir,usageLedgerDir,upstream:()=>{
+    const stream=sse('medium')
+    return new Response(first?stream.replace('"cached_tokens":100','"cached_tokens":100,"cache_write_tokens":12'):stream,{headers:RATE_HEADERS})
+  }})
+  d.config.codexSharedSessionPercent=100
+  const system='You are a project lead.'.repeat(200)
+  const message='<system-reminder>\nЗнания организации.\n- **org:x** 📌\n- **project:y**\n</system-reminder>'
+  const request={model:'gpt-6.3-astra',system,messages:[{role:'user' as const,content:message}]}
+  await (await serveCodexRequest(request,{sessionId:id},d)).text()
+  first=false
+  d.births=new CodexBirthRegistry(join(dir,'births.json'),()=>now)
+  d.config.codexSharedSessionPercent=0
+  await (await serveCodexRequest({...request,messages:[...request.messages,{role:'assistant',content:'done'},{role:'user',content:'next'}]},{sessionId:id},d)).text()
+  expect(seen).toHaveLength(2)
+  const wire=seen[0].body
+  expect(wire.prompt_cache_key).toContain(':v4-')
+  expect(seen[1].headers.session_id).toBe(wire.prompt_cache_key)
+  expect(wire.input.map((m:any)=>m.role)).toEqual(['user','developer','user'])
+  expect(wire.input[1].content[0].text).toBe(system)
+  expect(seen[1].body.input.slice(0,3)).toEqual(wire.input)
+  const rows=readCodexUsage(join(usageLedgerDir,readdirSync(usageLedgerDir)[0]!))
+  expect(rows[0]).toMatchObject({developerBytes:Buffer.byteLength(system),instructionBytes:Buffer.byteLength(wire.instructions),cacheWriteTokens:12})
+  expect(rows[1]?.cacheWriteTokens).toBeUndefined()
+  expect(rows[1]?.cache?.risk).not.toContain('history_changed')
+})

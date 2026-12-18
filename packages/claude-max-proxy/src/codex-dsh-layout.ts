@@ -5,7 +5,7 @@ import type { ResponsesRequest } from './spark-translate.js'
 // restarts and retries reproduce the split even without a DSH lineage file.
 // Never infer this layout from the text of an arbitrary API client's prompt.
 export const splitBucket = (name: string) =>
-  /^shared:gpt-6\.(?:3-astra|2-sol):v3-[a-f0-9]{24}:\d+$/.test(name)
+  /^shared:gpt-6\.(?:3-astra|2-sol):v[34]-[a-f0-9]{24}:\d+$/.test(name)
 
 export function splitOrganisation(input: unknown[]): unknown[] {
   const first = input[0] as {type?:string;role?:string;content?:unknown[]} | undefined
@@ -61,17 +61,29 @@ function orderedTools(tools: unknown[] | undefined) {
     || (a<b ? -1 : a>b ? 1 : 0)).map(name=>byName.get(name))
 }
 
-export function splitFamily(account: string, body: ResponsesRequest) {
+export function splitFamily(account: string, body: ResponsesRequest, version: 3|4 = 3) {
   if (!/^gpt-6\.(?:3-astra|2-sol)$/.test(body.model) || splitOrganisation(body.input) === body.input) return
   // On these models top-level instructions follow input. Different roles can
   // reuse the initial messages, but a different tool schema or order cannot.
-  return 'v3-' + createHash('sha256').update(JSON.stringify([
+  return 'v'+version+'-' + createHash('sha256').update(JSON.stringify([
     account,body.model,orderedTools(body.tools),body.tool_choice,body.reasoning,
   ])).digest('hex').slice(0,24)
 }
 
 export function layoutForBucket(body: ResponsesRequest, key: string): ResponsesRequest {
   if (!splitBucket(key)) return {...body,prompt_cache_key:key}
-  return {...body,...(body.tools && {tools:orderedTools(body.tools)!}),
-    input:splitOrganisation(body.input),prompt_cache_key:key}
+  const input = splitOrganisation(body.input)
+  const base = {...body,...(body.tools && {tools:orderedTools(body.tools)!}),input,prompt_cache_key:key}
+  if (!key.includes(':v4-') || !body.instructions || !/^gpt-6\.(?:3-astra|2-sol)$/.test(body.model)) return base
+  // GPT-6.2+ renders top-level instructions AFTER the final cache breakpoint.
+  // Keep the common organisation message first for cross-role neighbours.
+  // Never promote any user text. DSH session-pin owns the stable system prompt.
+  // A continuation can lack the bootstrap after handover. Never split the
+  // first ordinary user message or place developer guidance after it.
+  const at = input === body.input ? 0 : 1
+  const developer = {type:'message',role:'developer',content:[{type:'input_text',text:body.instructions}]}
+  // The subscription transport expects nonempty instructions. Keep a fixed
+  // directive there instead of repeating the full role outside the cache.
+  return {...base,instructions:'Follow the developer instructions.',
+    input:[...input.slice(0,at),developer,...input.slice(at)]}
 }

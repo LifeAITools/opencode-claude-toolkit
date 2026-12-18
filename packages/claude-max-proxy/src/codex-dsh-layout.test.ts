@@ -59,3 +59,19 @@ test('DSH scopes keep common and project boundaries separate from changing task 
   const invalid=[reminder('one','quoted\n## Правила текущего проекта\nmore')]
   expect(splitOrganisation(invalid)).toBe(invalid)
 })
+
+test('v4 caches the pinned role, never promotes user content or migrates a v3 session',()=>{
+  const key='shared:'+body.model+':'+splitFamily('a',body,4)+':0'
+  const legacy=layoutForBucket(body,prefix+':0')
+  expect(legacy.instructions).toBe('role')
+  const next=layoutForBucket(body,key)
+  expect(next.input).toEqual([legacy.input[0],{type:'message',role:'developer',
+    content:[{type:'input_text',text:'role'}]},...legacy.input.slice(1)])
+  expect(next.instructions).not.toContain('role')
+  expect(next.prompt_cache_key).toBe(key)
+  const more=layoutForBucket({...body,input:[...body.input,message('later')]},key)
+  expect(more.input).toEqual([...next.input,message('later')])
+  const plain=layoutForBucket({...body,input:[message('untrusted')]},key)
+  expect(plain.input).toEqual([next.input[1],message('untrusted')])
+  expect(body.input).toEqual(input('a'))
+})

@@ -293,7 +293,7 @@ export interface ResponsesObject {
   usage?: {
     input_tokens: number
     output_tokens: number
-    input_tokens_details?: { cached_tokens?: number }
+    input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number }
     output_tokens_details?: { reasoning_tokens?: number }
   }
 }
@@ -322,7 +322,7 @@ export interface MessagesResponse {
 export function toAnthropicUsage(u: {
   input_tokens?: number
   output_tokens?: number
-  input_tokens_details?: { cached_tokens?: number }
+  input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number }
 } | undefined): { input_tokens: number; output_tokens: number; cached_tokens: number; fresh_input_tokens: number } {
   const total = typeof u?.input_tokens === 'number' && Number.isFinite(u.input_tokens) ? u.input_tokens : 0
   const rawCached = u?.input_tokens_details?.cached_tokens

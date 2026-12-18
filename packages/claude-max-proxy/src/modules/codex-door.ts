@@ -487,15 +487,16 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const buckets = cfg.codexSharedBuckets ?? 1
   const ceiling = Math.max(buckets, cfg.codexSharedBucketMax ?? 0)
   const cap = cfg.codexSharedBucketRpmCap ?? 10
+  let wireInstructions = instructions
   const headHashes = {
     toolsHash: shortHash(JSON.stringify((translation.body as any).tools ?? [])),
     instrHash: shortHash(instructions),
   }
   let digest: string | undefined
   const headDigest = () => digest ??= createHash('sha256')
-    .update(JSON.stringify([body.model, (translation.body as any).tools ?? [], instructions])).digest('hex')
+    .update(JSON.stringify([body.model, (translation.body as any).tools ?? [], wireInstructions])).digest('hex')
   const lineage = !knownBefore ? readLineage(deps.lineageDir, sessionId) : undefined
-  const family = lineage?.commonLayout ? splitFamily(auth.accountId!, translation.body) ?? commonFamily(auth.accountId!, translation.body.tools ?? [],
+  const family = lineage?.commonLayout ? splitFamily(auth.accountId!, translation.body, translation.body.instructions ? 4 : 3) ?? commonFamily(auth.accountId!, translation.body.tools ?? [],
     instructions, translation.body.tool_choice) : undefined
   // Score the actual bytes for each candidate key. The winner's serialization
   // is then used unchanged for the guard, dump and POST. Never change the
@@ -539,6 +540,11 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   // Hash exactly what the guard, receipts, and upstream POST see after v3 ordering.
   if (selected.body.tools !== translation.body.tools)
     headHashes.toolsHash = shortHash(JSON.stringify(selected.body.tools ?? []))
+  // The v4 role is covered by the signed input digest. Hash and charge
+  // only the remaining top-level directive here. Keep the original role
+  // for placement cohorts, rather than grouping every role by the stub.
+  wireInstructions = selected.body.instructions ?? ''
+  headHashes.instrHash = shortHash(wireInstructions)
   translation.body = selected.body
   const {wireBody,raw} = selected
   variants.clear()
@@ -547,7 +553,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     model: body.model, name: cacheHeader.value, account: auth.accountId, known: knownBefore,
     match, choiceHash: createHash('sha256').update(JSON.stringify(translation.body.tool_choice ?? null)).digest('hex'),
     ...headHashes, headDigest: headDigest(), input: translation.body.input,
-    headBytes: Buffer.byteLength(JSON.stringify([translation.body.tools ?? [], instructions])), now: now(),
+    headBytes: Buffer.byteLength(JSON.stringify([translation.body.tools ?? [], wireInstructions])), now: now(),
   }, previous)
   const forecast = cache.phase==='first' ? forecastBirth(cacheHeader.value,placement,translation.body.input,raw.length,cache.estimatedTotal,load.readings()) : undefined
   // Compare only the actual selected serialization. In particular do not
@@ -730,6 +736,9 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   const meter = (usage: { input_tokens: number; output_tokens: number; cached_tokens: number }, durationMs: number, droppedReasoning = 0) => {
     // toAnthropicUsage deliberately bills a missing cache counter as fresh.
     // Keep that conservative accounting separate from evidence of a zero hit.
+    // Fresh input includes uncached instructions. Never infer cache writes
+    // from it when the subscription endpoint omits the write counter.
+    const writes = final?.usage?.input_tokens_details?.cache_write_tokens
     const rawCached = final?.usage?.input_tokens_details?.cached_tokens
     const cacheCounter: 'reported' | 'missing' | 'invalid' = rawCached === undefined ? 'missing'
       : Number.isSafeInteger(rawCached) && rawCached >= 0 && rawCached <= (final?.usage?.input_tokens ?? -1)
@@ -762,6 +771,10 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       provider: providerReceipt(upstream, final),
       cache, headChanged, approved, trunk, placement, inventory, requestSha256, forecast, reconciliation:reconcile(forecast,cacheCounter,usage.cached_tokens),
       at: new Date((deps.now ?? Date.now)()).toISOString(), model: body.model, sessionId: sessionId ?? null,
+      ...(typeof writes==='number' && Number.isSafeInteger(writes) && writes>=0 && writes<=(final?.usage?.input_tokens??-1)
+        ? {cacheWriteTokens:writes} : {}),
+      instructionBytes: Buffer.byteLength(wireInstructions),
+      developerBytes: Buffer.byteLength(instructions===wireInstructions?'':instructions),
       freshIn: usage.input_tokens, cachedIn: usage.cached_tokens, cacheCounter, out: usage.output_tokens,
       reasoning: final?.usage?.output_tokens_details?.reasoning_tokens ?? null,
       weekPct: week && week.usedFraction !== null ? Math.round(week.usedFraction * 100) : null,

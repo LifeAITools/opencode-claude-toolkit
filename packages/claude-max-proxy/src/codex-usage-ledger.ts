@@ -28,6 +28,9 @@ export interface CodexUsageRow {
   freshIn: number
   cachedIn: number
   /** Absent on legacy rows. Only reported + zero proves an explicit upstream miss. */
+  cacheWriteTokens?: number
+  instructionBytes?: number
+  developerBytes?: number
   cacheCounter?: 'reported' | 'missing' | 'invalid'
   out: number
   reasoning: number | null

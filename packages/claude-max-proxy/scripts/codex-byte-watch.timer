@@ -1,0 +1,8 @@
+[Unit]
+Description=Audit each Codex usage ledger entry
+[Timer]
+OnStartupSec=10
+OnUnitInactiveSec=15
+AccuracySec=2
+[Install]
+WantedBy=timers.target

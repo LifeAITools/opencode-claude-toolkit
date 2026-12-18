@@ -1,0 +1,12 @@
+[Unit]
+Description=Compare local Codex request bytes against provider cache receipts
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.claude-local/codex-byte-watch
+Nice=10
+TimeoutStartSec=5min
+ExecStart=%h/.local/opt/node-24/bin/node %h/projects/vibe/claude-code-sdk/packages/claude-max-proxy/scripts/codex-byte-watch.ts scan

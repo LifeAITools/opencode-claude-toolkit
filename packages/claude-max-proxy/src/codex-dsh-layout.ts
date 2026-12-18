@@ -1,3 +1,4 @@
+import {liftCatalog} from './catalog-layout.js'
 import { createHash } from 'node:crypto'
 import type { ResponsesRequest } from './spark-translate.js'
 
@@ -70,9 +71,10 @@ export function splitFamily(account: string, body: ResponsesRequest, version: 3|
   ])).digest('hex').slice(0,24)
 }
 
-export function layoutForBucket(body: ResponsesRequest, key: string): ResponsesRequest {
+export function layoutForBucket(body: ResponsesRequest, key: string, catalog?:string): ResponsesRequest {
   if (!splitBucket(key)) return {...body,prompt_cache_key:key}
-  const input = splitOrganisation(body.input)
+  const split = splitOrganisation(body.input)
+  const input = split !== body.input && key.includes(':v4-') && body.instructions ? liftCatalog(split,catalog) : split
   const base = {...body,...(body.tools && {tools:orderedTools(body.tools)!}),input,prompt_cache_key:key}
   if (!key.includes(':v4-') || !body.instructions || !/^gpt-6\.(?:3-astra|2-sol)$/.test(body.model)) return base
   // GPT-6.2+ renders top-level instructions AFTER the final cache breakpoint.

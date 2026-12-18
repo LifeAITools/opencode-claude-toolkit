@@ -39,6 +39,7 @@ import { consumeConsent, loadKeepaliveConfig } from '@life-ai-tools/claude-code-
 import { assessCodexInput, COLD_LIMIT, recentCodexTurns } from '../codex-cold-guard.js'
 import { appendCodexUsage, roleFromInstructions, type CodexUsageRow } from '../codex-usage-ledger.js'
 import { forecastBirth, reconcile, compareLive } from '../codex-forecast'
+import { catalogDigest, CatalogVotes, pinnedCatalog } from '../catalog-layout.js'
 import { layoutForBucket, splitFamily, splitBucket } from '../codex-dsh-layout.js'
 import { commonBucket, commonFamily, chooseCacheSessionHeader, SharedNameLoad, type Lineage, type CacheArm } from '../codex-cache-header.js'
 import { isCodexEffort, resolveCodexEffort, type CodexEffort } from '../codex-effort.js'
@@ -84,7 +85,7 @@ function approxTokens(body: unknown): number {
 
 // ─── Birth registry ────────────────────────────────────────────────────────────────────────────────
 
-type PinnedHead = { digest: string; trunk?: string }
+type PinnedHead = { catalog?: string; digest: string; trunk?: string }
 
 export function readLineage(dir: string | undefined, session: string): Lineage | undefined {
   if (!dir) return
@@ -501,15 +502,21 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   // Score the actual bytes for each candidate key. The winner's serialization
   // is then used unchanged for the guard, dump and POST. Never change the
   // durable caller id used by grants, session journals or provider accounting.
+  const pinned = deps.births.headOf?.(sessionId)
+  const catalog = knownBefore ? pinned?.catalog : family?.startsWith('v4-') && !previous && isFirstTurn(body)
+    ? catalogDigest(translation.body.input,pinnedCatalog(join(homedir(),'.dsh-stand','session-pin'),sessionId))
+    : undefined
+  const votes=new CatalogVotes()
   const variants = new Map<string,{body:typeof translation.body;wireBody:string;raw:Buffer<ArrayBuffer>}>()
-  const variant = (name:string) => {
+  const variant = (name:string,packed=false) => {
     const key = commonBucket(name) ? name : sessionId
-    let row = variants.get(key)
+    const slot = packed ? 'catalog/'+key : key
+    let row = variants.get(slot)
     if (!row) {
-      const body = key === sessionId ? translation.body : layoutForBucket(translation.body,key)
+      const body = key === sessionId ? translation.body : layoutForBucket(translation.body,key,packed ? catalog : undefined)
       const wireBody = JSON.stringify(body)
       row = {body,wireBody,raw:Buffer.from(wireBody)}
-      variants.set(key,row)
+      variants.set(slot,row)
     }
     return row
   }
@@ -525,18 +532,29 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
       bornAfterEnable: !knownBefore && !previous && isFirstTurn(body), approxTokens: approxTokens(body),
       toolsHash: family ?? headHashes.toolsHash, buckets: cfg.codexSharedBuckets ?? 1,
       pickBucket: (prefix) => {
+        // A recheck after waiting for capacity must discard expired neighbors.
+        votes.reset()
         const approved = deps.decisions?.armedBucket(sessionId, prefix, splitBucket(prefix + ":0") ? ceiling : buckets)
         return load.pickBucket(prefix, buckets, cap, instructions, lineage, view => { placement = view },
           (ref,name) => {
             const v = variant(name)
-            return matchCapture(ref, v.raw, v.body, deps.activeBytes)
+            const normal=matchCapture(ref, v.raw, v.body, deps.activeBytes)
+            if (!catalog || !normal || !name.includes(':v4-')) return normal
+            const other=variant(name,true)
+            const packed=matchCapture(ref, other.raw, other.body, deps.activeBytes)
+            if (!packed) return normal
+            return votes.sample(name,normal.sharedMessageBytes,packed.sharedMessageBytes) ? packed : normal
           },
           createHash('sha256').update(auth.accountId!).digest('hex'), approved, ceiling)
       },
     })
     return choice
   })()
-  const selected = variant(cacheHeader.arm === 'shared' ? cacheHeader.value : '')
+  const sharedName = cacheHeader.arm === 'shared' ? cacheHeader.value : ''
+  const useCatalog = !!catalog && sharedName.includes(':v4-') && votes.use(sharedName)
+  if (placement && catalog && sharedName.includes(':v4-'))
+    Object.assign(placement,{catalogLayout:votes.report(sharedName)})
+  const selected = variant(sharedName,useCatalog)
   // Hash exactly what the guard, receipts, and upstream POST see after v3 ordering.
   if (selected.body.tools !== translation.body.tools)
     headHashes.toolsHash = shortHash(JSON.stringify(selected.body.tools ?? []))
@@ -562,7 +580,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
     ref=>matchCapture(ref,raw,translation.body,deps.activeBytes)) : undefined
   const requestSha256 = sha256Bytes(raw)
   const limit = cache.limit ?? COLD_LIMIT
-  const pinned = deps.births.headOf?.(sessionId)
+
   const headChanged = pinned ? pinned.digest !== headDigest()
     : cache.risk.some(r => ['tools_changed', 'instructions_changed', 'model_changed', 'head_changed'].includes(r))
   const trunk = pinned?.trunk ?? lineage?.trunk
@@ -617,7 +635,7 @@ export async function serveCodexRequest(body: MessagesRequest, wire: CodexWire, 
   // Pin only after the guard. No asynchronous work between choosing a bucket and recording it.
   if (!knownBefore && deps.births.armOf(sessionId) === undefined) {
     deps.births.setArm(sessionId, cacheHeader.arm, cacheHeader.arm === 'shared' ? cacheHeader.value : undefined,
-      { digest: headDigest(), trunk })
+      { digest: headDigest(), trunk, ...(useCatalog && {catalog}) })
   }
   if (cacheHeader.arm === 'shared') {
     load.record(cacheHeader.value,sessionId,placement?.startup?.expected,instructions)
